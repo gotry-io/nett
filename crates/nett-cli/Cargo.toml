@@ -52,15 +52,18 @@ nett-relay.workspace = true
 nett-transport.workspace = true
 # system and fs: on Synology DSM, `nett install` loads the kernel's TUN driver and creates its device
 # itself, without modprobe or mknod (design/dsm.md section 6.2)
-rustix = { workspace = true, features = ["thread", "process", "system", "fs"] }
+rustix = { workspace = true, features = ["thread", "process", "system", "fs", "event"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 # The mesh process carries the TLS transport on macOS (ADR 0013)
 nett-transport.workspace = true
-rustix = { workspace = true, features = ["process"] }
+# event: the live views notice a terminal that hung up (design/top.md section 7)
+rustix = { workspace = true, features = ["process", "event"] }
 
 [dev-dependencies]
+# A pseudo-terminal whose far end closes, as a terminal that hangs up
+rustix = { workspace = true, features = ["pty", "event"] }
 # Test directories removed when a test ends
 tempfile.workspace = true
 

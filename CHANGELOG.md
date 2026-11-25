@@ -4,6 +4,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- `nett top` and `nett site top` end when their terminal hangs up, as when the screen or tmux
+  session holding them closes; they kept a CPU busy until killed.
+
 ## [0.12.0] - 2026-11-25
 
 - `nett top` shows this machine and its peers live, refreshed every second: state, path, traffic

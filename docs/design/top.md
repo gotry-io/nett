@@ -115,13 +115,13 @@ The two views share one screen, built with ratatui (section 8):
 - The details of a peer or link: its path with the time and reason of the switch, its quality and traffic in all, the charts of round-trip time and of each direction's rate over the history, its candidate paths as in `nett status <peer>` (status.md section 7.2), and its events;
 - The command line's rules apply (architecture.md section 14.3): no colors and no emoji, units on every value, relative times, `-` where there is no value. The selected row is shown in reverse video; the charts are Unicode block characters;
 - Below 80 columns the chart column is left out, below 60 the screen asks for a wider terminal; the screen follows resizes;
-- Both views need a terminal on standard input and output; otherwise they end with exit code 1 and name the command for programs (`nett status --json`, `nett site status --json`). The screen is restored on exit, on `ctrl-c` and after a panic.
+- Both views need a terminal on standard input and output; otherwise they end with exit code 1 and name the command for programs (`nett status --json`, `nett site status --json`). The screen is restored on exit, on `ctrl-c` and after a panic. When the terminal hangs up, as when the screen or tmux session holding the view closes, the view ends with exit code 0, as a command whose reader has gone (architecture.md section 14.3), whether SIGHUP reaches it or not.
 
 ## 8. The terminal library
 
 ratatui 0.30 with its crossterm 0.29 backend (both MIT), `default-features = false` with only that backend:
 
-- It does the parts a full-screen view needs and that are easy to get wrong by hand: raw input and its restoration, resizing, layout by constraints, tables, wide characters, and drawing only what changed. Written by hand on escape codes, the views would need all of these with no dependency;
+- It does the parts a full-screen view needs and that are easy to get wrong by hand: raw mode and its restoration, resizing, layout by constraints, tables, wide characters, and drawing only what changed. Written by hand on escape codes, the views would need all of these with no dependency. The keys are read by nett itself, with `poll` and `read` on the terminal: crossterm 0.29's event reader reads an input that ended in a loop it never leaves, so a view whose terminal hung up held a CPU;
 - Cost, measured with nett's release profile on aarch64-apple-darwin: the stripped program grows from 6,600,872 to 6,965,192 bytes (+364 KB, 5.5%) with the views, the stream and the reporting on change together. Of the code `cargo bloat` counts (+307 KiB), about 150 KiB is ratatui, crossterm and their helpers (ratatui-core 44, crossterm 30, ratatui-widgets 20, kasuari 17, unicode-segmentation 9) and 64 KiB nett's own. The build on macOS gains 37 crates, about half of them derive macros used only while compiling; `unicode-width` 0.2 sits beside the 0.1 nett already has;
 - Only `nett top` and `nett site top` run it. The daemon never executes it, so its private memory does not change; the program, which every machine carries, grows by its size.
 
