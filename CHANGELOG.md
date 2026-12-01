@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-01
+
 - `nett top` and `nett site top` end when their terminal hangs up, as when the screen or tmux
   session holding them closes; they kept a CPU busy until killed.
 - A relay sends what other machines send a `public` machine to the address the site gives it, also
