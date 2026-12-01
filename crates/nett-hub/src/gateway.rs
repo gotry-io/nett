@@ -163,44 +163,101 @@ fn is_shared(v4: std::net::Ipv4Addr) -> bool {
     a == 100 && (64..128).contains(&b)
 }
 
-/// Global unicast address: only this kind of address reported by a machine can be used directly as
-/// a public address.
+/// IPv4 blocks whose addresses are not globally reachable: the IANA IPv4 special-purpose address
+/// registry (2025-10-09), multicast and the limited broadcast address; in 192.0.0.0/24 only the
+/// two anycast addresses below are.
+const IPV4_NOT_GLOBAL: [([u8; 4], u32); 15] = [
+    ([0, 0, 0, 0], 8),
+    ([10, 0, 0, 0], 8),
+    ([100, 64, 0, 0], 10),
+    ([127, 0, 0, 0], 8),
+    ([169, 254, 0, 0], 16),
+    ([172, 16, 0, 0], 12),
+    ([192, 0, 0, 0], 24),
+    ([192, 0, 2, 0], 24),
+    ([192, 88, 99, 0], 24),
+    ([192, 168, 0, 0], 16),
+    ([198, 18, 0, 0], 15),
+    ([198, 51, 100, 0], 24),
+    ([203, 0, 113, 0], 24),
+    ([224, 0, 0, 0], 4),
+    ([240, 0, 0, 0], 4),
+];
+const IPV4_GLOBAL_WITHIN: [[u8; 4]; 2] = [[192, 0, 0, 9], [192, 0, 0, 10]];
+
+/// IPv6 blocks whose addresses are not globally reachable: the IANA IPv6 special-purpose address
+/// registry (2025-10-09) and multicast; within 2001::/23 the blocks below are.
+const IPV6_NOT_GLOBAL: [(u128, u32); 13] = [
+    (0, 128),
+    (1, 128),
+    (0xffff_0000_0000, 96),
+    (0x0064_ff9b_0001 << 80, 48),
+    // 100::/64 and 100:0:0:1::/64
+    (0x0100 << 112, 63),
+    (0x2001 << 112, 23),
+    (0x2001_0db8 << 96, 32),
+    (0x2002 << 112, 16),
+    (0x3fff << 112, 20),
+    (0x5f00 << 112, 16),
+    (0xfc00 << 112, 7),
+    (0xfe80 << 112, 10),
+    (0xff00 << 112, 8),
+];
+const IPV6_GLOBAL_WITHIN: [(u128, u32); 7] = [
+    ((0x2001_0001 << 96) | 1, 128),
+    ((0x2001_0001 << 96) | 2, 128),
+    ((0x2001_0001 << 96) | 3, 128),
+    (0x2001_0003 << 96, 32),
+    (0x2001_0004_0112 << 80, 48),
+    (0x2001_0020 << 96, 28),
+    (0x2001_0030 << 96, 28),
+];
+
+/// Whether `addr` lies in `net`/`len`, on addresses of `BITS` bits.
+fn within<const BITS: u32>(addr: u128, (net, len): (u128, u32)) -> bool {
+    len == 0 || addr >> (BITS - len) == net >> (BITS - len)
+}
+
+/// A globally reachable address, the only kind that can be a machine's public address: the IANA
+/// special-purpose registries decide, as no address on a machine says by itself whether it is one
+/// (a proxy app's tunnel takes 198.18.0.0/15, a container network may take any range).
 fn is_global(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            !(v4.is_unspecified()
-                || v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || is_shared(v4))
+            let a = u128::from(u32::from(v4));
+            let net = |n: [u8; 4], len| (u128::from(u32::from_be_bytes(n)), len);
+            IPV4_GLOBAL_WITHIN.contains(&v4.octets())
+                || !IPV4_NOT_GLOBAL
+                    .iter()
+                    .any(|(n, len)| within::<32>(a, net(*n, *len)))
         }
         IpAddr::V6(v6) => {
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local())
+            let a = u128::from(v6);
+            IPV6_GLOBAL_WITHIN.iter().any(|b| within::<128>(a, *b))
+                || !IPV6_NOT_GLOBAL.iter().any(|b| within::<128>(a, *b))
         }
     }
 }
 
-/// The public addresses of a machine, per address family: the machine's report when it is a global
-/// unicast address, otherwise the address the Hub sees; loopback addresses are not used.
+/// The public addresses of a machine, per address family (design/hub.md section 5): the address
+/// the Hub sees when it is global, as it is measured from outside where the machine's report is
+/// only its own socket's address; otherwise the machine's report when that is global, as when the
+/// Hub sees the machine from the same network; otherwise the address the Hub sees. Loopback
+/// addresses are not used.
 pub fn learn(reported: &[String], observed: Option<IpAddr>) -> Learned {
     let reported: Vec<IpAddr> = reported.iter().filter_map(|a| a.parse().ok()).collect();
     let pick = |v4: bool| {
         let family = |ip: &IpAddr| ip.is_ipv4() == v4;
-        reported
-            .iter()
-            .find(|ip| family(ip) && is_global(**ip))
-            .map(|ip| (*ip, AddressSource::Machine))
+        let seen = observed.filter(|ip| family(ip) && !ip.is_loopback() && !ip.is_unspecified());
+        seen.filter(|ip| is_global(*ip))
+            .map(|ip| (ip, AddressSource::Hub))
             .or_else(|| {
-                observed
-                    .filter(|ip| family(ip) && !ip.is_loopback() && !ip.is_unspecified())
-                    .map(|ip| (ip, AddressSource::Hub))
+                reported
+                    .iter()
+                    .find(|ip| family(ip) && is_global(**ip))
+                    .map(|ip| (*ip, AddressSource::Machine))
             })
+            .or_else(|| seen.map(|ip| (ip, AddressSource::Hub)))
     };
     Learned {
         ipv4: pick(true).and_then(|(ip, from)| match ip {
@@ -913,24 +970,40 @@ mod tests {
         assert_eq!(observed(None, &headers(&["192.0.2.9"])), None);
     }
 
+    /// The address the Hub sees is measured from outside and comes first; a machine's own report is
+    /// its socket's address, which a proxy app's tunnel on the machine can hold (design/hub.md
+    /// section 5).
     #[test]
-    fn the_machine_address_counts_only_when_it_is_global() {
+    fn the_address_the_hub_sees_comes_before_the_machines_report() {
         let one = |l: Learned| l.ipv4.map(|i| (i.ip.to_string(), i.from));
-        // Most VPSes: the network interface has the public address
+        // Most VPSes: the network interface has the public address the Hub sees
         assert_eq!(
-            one(learn(&["203.0.113.5".into()], Some(ip("203.0.113.5")))),
-            Some(("203.0.113.5".into(), AddressSource::Machine))
+            one(learn(&["1.2.3.4".into()], Some(ip("1.2.3.4")))),
+            Some(("1.2.3.4".into(), AddressSource::Hub))
         );
-        // A cloud host with 1:1 NAT: the interface has a private address, so use the one the Hub
-        // sees
+        // A cloud host with 1:1 NAT: the interface has a private address
         assert_eq!(
-            one(learn(&["172.16.0.5".into()], Some(ip("198.51.100.7")))),
-            Some(("198.51.100.7".into(), AddressSource::Hub))
+            one(learn(&["172.16.0.5".into()], Some(ip("1.2.3.7")))),
+            Some(("1.2.3.7".into(), AddressSource::Hub))
         );
-        // Mesh addresses and carrier-grade NAT are not public addresses
+        // A proxy app's tunnel holds the machine's route to the Hub (198.18.0.0/15, benchmarking),
+        // or another global address stands between: what the Hub sees counts
+        for tunnel in ["198.18.0.1", "1.2.3.9"] {
+            assert_eq!(
+                one(learn(&[tunnel.into()], Some(ip("1.2.3.7")))),
+                Some(("1.2.3.7".into(), AddressSource::Hub)),
+                "{tunnel}"
+            );
+        }
+        // The Hub sees the machine from the same network: the machine's global address
         assert_eq!(
-            one(learn(&["100.88.0.3".into()], Some(ip("198.51.100.7")))),
-            Some(("198.51.100.7".into(), AddressSource::Hub))
+            one(learn(&["1.2.3.4".into()], Some(ip("10.0.0.2")))),
+            Some(("1.2.3.4".into(), AddressSource::Machine))
+        );
+        // Neither is global (a lab, a LAN): the address the Hub sees
+        assert_eq!(
+            one(learn(&["198.18.0.1".into()], Some(ip("10.0.0.2")))),
+            Some(("10.0.0.2".into(), AddressSource::Hub))
         );
         // Loopback (a member on the Hub host connecting through the local machine): unknown
         assert_eq!(
@@ -938,15 +1011,80 @@ mod tests {
             Learned::default()
         );
         // The two address families are taken separately
-        let both = learn(&["2001:db8::5".into()], Some(ip("198.51.100.7")));
+        let both = learn(&["2400::5".into()], Some(ip("1.2.3.7")));
         assert_eq!(both.ipv4.map(|i| i.from), Some(AddressSource::Hub));
         assert_eq!(
             both.ipv6.map(|i| (i.ip.to_string(), i.from)),
-            Some(("2001:db8::5".into(), AddressSource::Machine))
+            Some(("2400::5".into(), AddressSource::Machine))
         );
         assert_eq!(
             learn(&["fd00::5".into(), "not an address".into()], None),
             Learned::default()
         );
+    }
+
+    /// Global addresses follow the IANA special-purpose address registries, row by row, with
+    /// multicast, whose registry is separate.
+    #[test]
+    fn global_addresses_follow_the_special_purpose_registries() {
+        let not_global = [
+            "0.1.2.3",
+            "10.1.2.3",
+            "100.64.0.1",
+            "100.88.0.3",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.5",
+            "192.0.0.1",
+            "192.0.0.170",
+            "192.0.2.5",
+            "192.88.99.2",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.7",
+            "203.0.113.5",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:1.2.3.4",
+            "64:ff9b:1::1",
+            "100::1",
+            "100:0:0:1::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:db8::5",
+            "2002::1",
+            "3fff::1",
+            "5f00::1",
+            "fc00::1",
+            "fd59::1",
+            "fe80::1",
+            "ff02::1",
+        ];
+        for a in not_global {
+            assert!(!is_global(ip(a)), "{a}");
+        }
+        let global = [
+            "1.2.3.4",
+            "192.0.0.9",
+            "192.0.0.10",
+            "198.17.255.255",
+            "198.20.0.0",
+            "223.255.255.254",
+            "64:ff9b::102:304",
+            "2001:1::1",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:20::1",
+            "2001:30::1",
+            "2400::5",
+            "2620:4f:8000::1",
+        ];
+        for a in global {
+            assert!(is_global(ip(a)), "{a}");
+        }
     }
 }

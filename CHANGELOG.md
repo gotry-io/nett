@@ -19,6 +19,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   wait its failures earn has passed, longer each time, as it already was when it is a better kind of
   path. A path whose probes passed while its handshakes failed was taken again every few minutes or
   sooner.
+- The Hub learns a machine's public address from where it sees the machine connect, before the
+  address the machine reports, and counts as public only an address the IANA special-purpose
+  registries call globally reachable. A machine whose route to the Hub goes through a proxy app's
+  tunnel reported the tunnel's address, such as 198.18.0.1, which the Hub took as public.
 
 ## [0.12.0] - 2026-11-25
 
