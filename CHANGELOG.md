@@ -12,6 +12,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   not ask for, and every handshake through the relay to it failed: a pair that tried the relay moved
   to it and back hundreds of times a day. The relay also keeps obfuscated addresses across its
   restarts, as it kept UDP ones.
+- A machine answers no probe that reaches it on a transport port no path of its uses, where it drops
+  WireGuard's packets: a peer measured a path through a relay as working while its handshakes there
+  failed.
 
 ## [0.12.0] - 2026-11-25
 

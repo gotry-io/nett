@@ -12,7 +12,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every measurement that chooses a path is taken on the port, transport and route the traffic it judges uses, and a reply counts only when it comes back the way its probe went. A path's state shown to the user is the measurement of that path as it carries traffic.
 
-**Breaks when** a probe leaves from another socket than the tunnel (a network can treat ports differently, mesh.md section 7.1); when one end's probes stand in for a leg only the other end sees (the leg from a relay to the peer); when a value measured before a switch is shown after it; when what the Hub sees of two machines stands in for whether a path between them works (the address each reaches it from says nothing once the Hub is on their network).
+**Breaks when** a probe leaves from another socket than the tunnel (a network can treat ports differently, mesh.md section 7.1); when one end's probes stand in for a leg only the other end sees (the leg from a relay to the peer); when a value measured before a switch is shown after it; when what the Hub sees of two machines stands in for whether a path between them works (the address each reaches it from says nothing once the Hub is on their network); when a probe passes a guard that WireGuard's packets do not.
 
 **Where it holds**
 
@@ -22,7 +22,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A path through a relay is measured end to end once a through probe has come back through that relay: the relay forwards it to the peer's WireGuard address and the peer answers, so neither the relay answering for its own leg nor a report of the peer's leg made before it broke makes the path look good; 30 seconds without a through reply while the relay answers, the path is judged from its segments again and held off as broken beyond the relay until the peer reports its leg working (mesh.md section 7.2, ADR 0029);
 - Judged from its segments, a path through a relay has a round trip only with the peer's leg: until the peer reports it, this end's probes show only that the relay answers, so the path is no better path to move to, and a failover takes it after the paths whose whole round trip is known, the relay on the peer's own machine among them (mesh.md section 7.2);
 - Whether a LAN path works is found by probing it: every LAN address a peer reports is a candidate whatever the Hub sees of the two, an authenticated probe is answered from any address, the address the peer's probes come from is learned when another NAT sits inside the LAN, and both `dial-only` ends probe their LAN paths (mesh.md sections 6 and 7);
-- A peer's obfuscated port is probed the way the tunnel reaches it, wrapped from the WireGuard port on the userspace data plane and through the obfuscated transport's loopback port on kernel WireGuard, and a reply counts only when it comes back that way; a probe on this machine's obfuscated port is answered through that port, so a peer that probes both of its ports measures each (obfuscation.md section 6).
+- A peer's obfuscated port is probed the way the tunnel reaches it, wrapped from the WireGuard port on the userspace data plane and through the obfuscated transport's loopback port on kernel WireGuard, and a reply counts only when it comes back that way; a probe on this machine's obfuscated port is answered through that port, so a peer that probes both of its ports measures each (obfuscation.md section 6);
+- A direct or through probe that comes in from a transport's loopback port the data plane guards gets no answer, as WireGuard gets nothing from there; the prober takes the guarded ports from the engine when the data plane takes them (mesh.md section 5.3).
 
 **Guards**
 
@@ -47,6 +48,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_peers_obfuscated_port_is_probed_the_way_the_tunnel_reaches_it`
 - `nett-mesh:a_probe_on_the_obfuscated_port_is_answered_through_it`
 - `nett-mesh:probes_go_back_through_the_port_they_came_in_on`
+- `nett-mesh:a_probe_from_a_guarded_loopback_port_is_not_answered`
+- `nett-mesh:guards_tls_ports_nobody_uses` (the prober goes along with the data plane's guard)
 - `lab:wgport`, `lab:relay-far-leg`, `lab:relay-port-block`
 
 ## 2. What is derived from a source follows it when it changes

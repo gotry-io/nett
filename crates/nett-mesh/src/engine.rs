@@ -588,11 +588,13 @@ impl<D: DataPlane> Engine<D> {
         self.reachability = desired.reachability;
         let (trusted, hub) = (self.clock_trusted, self.hub);
         let trust = &mut self.trust;
+        let guarded = self.tls_guarded.as_deref().unwrap_or_default();
         let prober = self.prober.get_or_insert_with(|| {
             let mut prober = Prober::new(&own_key);
             prober.set_clock_trusted(trusted);
             prober.set_hub(hub);
             prober.set_blocked(trust.blocked());
+            prober.set_guarded(guarded);
             prober
         });
         let inline = self.dataplane.inline_obfs();
@@ -984,7 +986,7 @@ impl<D: DataPlane> Engine<D> {
     /// first, and the port switched away from is blocked afterwards. On failure, retried on the next
     /// advance.
     fn guard_idle_tls(&mut self, events: &mut impl EventSink) {
-        let (Some(prober), Some(interface)) = (self.prober.as_ref(), self.interface.as_ref())
+        let (Some(prober), Some(interface)) = (self.prober.as_mut(), self.interface.as_ref())
         else {
             return;
         };
@@ -1003,8 +1005,12 @@ impl<D: DataPlane> Engine<D> {
             return;
         }
         match self.dataplane.guard_tls_ports(interface.listen_port, &idle) {
-            Ok(()) => self.tls_guarded = Some(idle),
+            Ok(()) => {
+                prober.set_guarded(&idle);
+                self.tls_guarded = Some(idle);
+            }
             Err(e) => {
+                prober.set_guarded(&[]);
                 self.tls_guarded = None;
                 events.emit(Event::DataPlaneFailed {
                     reason: e.to_string(),
@@ -2639,11 +2645,45 @@ mod tests {
             e.dataplane.tls_guards,
             vec![vec![crate::config::TLS_LOOPBACK_BASE]]
         );
+        // A through probe from 2 that comes in from the guarded port goes unanswered, as WireGuard
+        // drops what comes from there
+        let now_ms = 1_700_000_000_000;
+        let through = crate::probe::Through {
+            kind: crate::probe::THROUGH_PROBE,
+            sender: crate::probe::KeyId::of(mesh_key(2).as_bytes()),
+            seq: 1,
+            sent_ms: now_ms,
+            receiver: crate::probe::KeyId::of(mesh_key(1).as_bytes()),
+        }
+        .encode_probe(
+            // The key the pair shares, as 1 derives it
+            &crate::probe::ProbeKey::direct(&PrivateKey::from_bytes([1; 32]), &mesh_key(2))
+                .expect("key"),
+            &crate::probe::ProbeKey::from_token(&[9; 32]),
+        );
+        let from = SocketAddr::from(([127, 0, 0, 1], crate::config::TLS_LOOPBACK_BASE));
+        let answered = |e: &mut Engine<FakeDataPlane>| {
+            !e.on_packet(Incoming::WgPort, from, &through, Instant::now(), now_ms)
+                .is_empty()
+        };
+        assert!(!answered(&mut e));
+        let direct_port = SocketAddr::from(([192, 0, 2, 2], 41820));
+        assert!(
+            !e.on_packet(
+                Incoming::WgPort,
+                direct_port,
+                &through,
+                Instant::now(),
+                now_ms
+            )
+            .is_empty()
+        );
         // Only TLS candidates remain: it is the current path, open it
         doc.paths[0].candidates = vec![tls];
         e.apply(&validated(doc.clone()), &mut events)
             .expect("accepted");
         assert_eq!(e.dataplane.tls_guards.last(), Some(&vec![]));
+        assert!(answered(&mut e));
         // Nodes without TLS candidates set nothing
         let mut plain = engine(1);
         doc.paths[0].candidates = vec![direct];

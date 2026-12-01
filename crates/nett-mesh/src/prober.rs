@@ -304,6 +304,10 @@ pub struct Prober {
     restarted: Vec<(NodeId, u32)>,
     /// Events to be reported by the caller.
     events: Vec<Event>,
+    /// The transports' loopback ports whose packets the data plane drops before WireGuard
+    /// (design/mesh.md section 5.3): a probe that asks this machine to answer for a path is not
+    /// answered from them either, so a probe works where the tunnel does.
+    guarded: BTreeSet<u16>,
 }
 
 /// A probe of a relay. Over UDP it leaves from the WireGuard port, so it measures the addresses the
@@ -498,7 +502,13 @@ impl Prober {
             restart: random_u32(),
             restarted: Vec::new(),
             events: Vec::new(),
+            guarded: BTreeSet::new(),
         }
+    }
+
+    /// The transports' loopback ports the data plane guards now (design/mesh.md section 5.3).
+    pub fn set_guarded(&mut self, ports: &[u16]) {
+        self.guarded = ports.iter().copied().collect();
     }
 
     /// The notices that this machine restarted, through the Hub, to `peers` (design/mesh.md section
@@ -1340,6 +1350,15 @@ impl Prober {
                     o => o,
                 })
                 .collect();
+        }
+        // WireGuard does not hear from a guarded port, so neither does a peer asking whether a path
+        // through it works; replies to this machine's own probes still come back that way
+        if kind == Incoming::WgPort
+            && matches!(data.first(), Some(&DIRECT_PROBE | &THROUGH_PROBE))
+            && from.ip().is_loopback()
+            && self.guarded.contains(&from.port())
+        {
+            return Vec::new();
         }
         match (kind, data.first().copied()) {
             (Incoming::Tunnel, Some(probe::TUNNEL_PROBE)) => {
@@ -3092,6 +3111,43 @@ mod tests {
         );
         let replies = a.on_packet(Incoming::WgPort, from, &probe, Instant::now(), now_ms);
         assert!(matches!(replies[..], [Outgoing::WgPort { .. }]));
+    }
+
+    /// A probe that asks this machine to answer for a path is not answered when it comes in from a
+    /// transport's loopback port the data plane guards: WireGuard drops what comes from there, and
+    /// an answer would show a path working that the tunnel cannot use (design/mesh.md sections 5.3
+    /// and 7.2).
+    #[test]
+    fn a_probe_from_a_guarded_loopback_port_is_not_answered() {
+        let (mut a, key, key_id) = prober_of_one(Reachability::Public, vec![]);
+        let (_, a_pub) = keypair(1);
+        let now_ms = 1_700_000_000_000;
+        let through = Through {
+            kind: THROUGH_PROBE,
+            sender: key_id,
+            seq: 1,
+            sent_ms: now_ms,
+            receiver: KeyId::of(a_pub.as_bytes()),
+        }
+        .encode_probe(&key, &ProbeKey::from_token(&[9; 32]))
+        .to_vec();
+        let direct = probe_from_two(&key, key_id, 2, now_ms);
+        let (guarded, in_use) = (addr("127.0.0.1:41851"), addr("127.0.0.1:41850"));
+        a.set_guarded(&[41851]);
+        for probe in [&through, &direct] {
+            let mut answered = |from| {
+                !a.on_packet(Incoming::WgPort, from, probe, Instant::now(), now_ms)
+                    .is_empty()
+            };
+            assert!(!answered(guarded), "{:#x}", probe[0]);
+            assert!(answered(in_use), "{:#x}", probe[0]);
+        }
+        // A path uses the port again: it is answered there
+        a.set_guarded(&[]);
+        assert!(
+            !a.on_packet(Incoming::WgPort, guarded, &through, Instant::now(), now_ms)
+                .is_empty()
+        );
     }
 
     /// Member 2's direct probe, sent at `sent_ms`.
