@@ -466,6 +466,17 @@ impl Candidate {
         self.beyond
             .is_some_and(|t| now.saturating_duration_since(t) < FAILURE_MEMORY)
     }
+
+    /// The wait its recent failures earn has passed while it answered (section 8.2). Probes can
+    /// pass where WireGuard does not, so its replies alone do not bring back a path that keeps
+    /// failing: no rule that moves the pair to a better path takes it before then.
+    fn settled(&self, now: Instant) -> bool {
+        let wait = backoff(&self.failures, now);
+        wait.is_zero()
+            || self
+                .healthy_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= wait)
+    }
 }
 
 /// Reason for a switch, written into the path switch event.
@@ -1824,8 +1835,10 @@ impl PeerPaths {
     /// relays with `relays_only`, only those the loss check measured clean with `clean`) that answered
     /// since `fresh_since`, a path measured end to end before one
     /// measured only to its relay (section 7.2), then the best score; a path through a relay broken beyond
-    /// it only when nothing else answered. A candidate whose last reply came before the failure began is
-    /// not a target: it may have failed with the current path, and its probe since not yet timed out.
+    /// it, or one still waiting after its failures, only when nothing else answered, and for a loss,
+    /// which leaves a path that still carries the pair, not one still waiting. A candidate whose last
+    /// reply came before the failure began is not a target: it may have failed with the current path,
+    /// and its probe since not yet timed out.
     fn failover_target(
         &self,
         fresh_since: Instant,
@@ -1843,6 +1856,7 @@ impl PeerPaths {
                 .filter(|(i, _)| !clean || self.measured_clean(*i, fresh_since))
                 .filter(|(_, c)| !relays_only || matches!(c.route, Route::Relay { .. }))
                 .filter(|(_, c)| !others || !c.broken_beyond(now))
+                .filter(|(_, c)| !(others || clean) || c.settled(now))
                 .filter_map(|(i, c)| c.stats.score(c.kind).map(|s| (i, !self.whole(c), s)))
                 .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
                 .map(|(i, _, _)| i)
@@ -1905,9 +1919,8 @@ impl PeerPaths {
                     && self.whole(c)
                     && !c.broken_beyond(now)
                     && c.stats.consecutive_successes >= BETTER_TYPE_SUCCESSES
-                    && c.healthy_since.is_some_and(|t| {
-                        now.saturating_duration_since(t) >= backoff(&c.failures, now)
-                    })
+                    && c.healthy_since.is_some()
+                    && c.settled(now)
                     && c.loss_recovered()
                     && returns(c)
             })
@@ -1924,6 +1937,7 @@ impl PeerPaths {
             c.kind == current_kind
                 && paths.whole(c)
                 && !c.broken_beyond(now)
+                && c.settled(now)
                 && c.loss_recovered()
                 && c.last_reply
                     .is_some_and(|t| now.saturating_duration_since(t) <= 2 * CANDIDATE_INTERVAL)
@@ -1986,6 +2000,7 @@ impl PeerPaths {
             relay_kind(c.kind)
                 && c.far_leg
                 && !c.broken_beyond(now)
+                && c.settled(now)
                 && c.loss_recovered()
                 && c.stats.consecutive_successes >= BETTER_TYPE_SUCCESSES
                 && c.last_reply
@@ -2899,6 +2914,88 @@ mod tests {
         );
         assert!(
             waits.last().is_some_and(|w| *w >= Duration::from_secs(40)),
+            "{waits:?}"
+        );
+    }
+
+    /// When probes pass and WireGuard does not, the faster relay fails each time it is taken: it is
+    /// taken again for its score only after the wait its failures earn, longer each time, as a
+    /// path of a better type is (design/mesh.md section 8.2).
+    #[test]
+    fn a_relay_that_never_carries_traffic_is_not_retaken_for_its_score() {
+        let mut sim = Sim::new(vec![
+            (relay(1), PathKind::Relay),
+            (relay(2), PathKind::Relay),
+        ]);
+        sim.rtt[0] = 100 * MS;
+        sim.rtt[1] = 40 * MS;
+        sim.tunnel_broken[1] = true;
+        sim.fix_on_rehandshake = false;
+        // The peer's own leg to relay 2 works, and it says so: the relay is not held off as
+        // broken beyond it
+        sim.peer_reports = vec![(KeyId([2; 8]), 0.0)];
+        sim.run(Duration::from_secs(600));
+        let takes: Vec<Instant> = sim
+            .switches
+            .iter()
+            .filter(|s| s.1 == relay(2) && s.3 == SwitchReason::BetterScore)
+            .map(|s| s.0)
+            .collect();
+        let waits: Vec<Duration> = takes
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .collect();
+        assert!(
+            takes.len() <= 7,
+            "taken {} times in 10 minutes",
+            takes.len()
+        );
+        assert!(
+            waits.windows(2).skip(1).all(|w| w[1] > w[0]),
+            "waits must grow: {waits:?}"
+        );
+        assert_eq!(sim.paths.current(), relay(1));
+    }
+
+    /// A pair that leaves a lossy path goes only to a path that can carry it: a relay whose
+    /// handshakes keep failing is not taken again for the loss until its wait has passed, and while
+    /// it waits the pair stays where it is (design/mesh.md section 8.2).
+    #[test]
+    fn a_loss_does_not_keep_moving_the_pair_to_a_relay_that_never_carries_traffic() {
+        let mut sim = Sim::new(vec![
+            (direct(), PathKind::Direct),
+            (relay(1), PathKind::Relay),
+        ]);
+        sim.rtt[0] = 200 * MS;
+        sim.rtt[1] = 210 * MS;
+        sim.tunnel_broken[1] = true;
+        sim.fix_on_rehandshake = false;
+        sim.peer_reports = vec![(KeyId([1; 8]), 0.0)];
+        sim.loss[0] = 0.4;
+        sim.run(Duration::from_secs(600));
+        let takes: Vec<Instant> = sim
+            .switches
+            .iter()
+            .filter(|s| s.1 == relay(1) && s.3 == SwitchReason::HighLoss)
+            .map(|s| s.0)
+            .collect();
+        let waits: Vec<Duration> = takes
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .collect();
+        // The waits double up to 5 minutes: 8 times in 10 minutes at most, against one every
+        // 20 seconds or so without them
+        assert!(
+            takes.len() <= 8,
+            "taken {} times in 10 minutes",
+            takes.len()
+        );
+        assert!(
+            waits.windows(2).skip(1).all(|w| w[1] > w[0]),
+            "waits must grow: {waits:?}"
+        );
+        assert!(
+            waits.last().is_some_and(|w| *w >= Duration::from_secs(120)),
             "{waits:?}"
         );
     }

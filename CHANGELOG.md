@@ -15,6 +15,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 - A machine answers no probe that reaches it on a transport port no path of its uses, where it drops
   WireGuard's packets: a peer measured a path through a relay as working while its handshakes there
   failed.
+- A path that keeps failing is taken again, for being faster or to leave a lossy path, only once the
+  wait its failures earn has passed, longer each time, as it already was when it is a better kind of
+  path. A path whose probes passed while its handshakes failed was taken again every few minutes or
+  sooner.
 
 ## [0.12.0] - 2026-11-25
 
