@@ -26,6 +26,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 - The Hub, and `nett` in the container, show their own name in `ps`, `top` and systemd after running
   a newer version from their state directory, where they showed the number of the file descriptor it
   ran from, such as `3`.
+- On macOS the nett service hands the memory it has freed back to the system every 30 seconds. The
+  system's allocator kept it, and the service's footprint stayed around 9 MB, above its 8 MB budget,
+  with about 1.4 MB of it allocated.
 
 ## [0.12.0] - 2026-11-25
 

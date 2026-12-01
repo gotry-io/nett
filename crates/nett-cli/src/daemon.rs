@@ -45,6 +45,10 @@ pub const IDENTITY_KEY_FILE: &str = "identity.key";
 /// The relay's saved bindings, next to the daemon's sockets (design/mesh.md section 5.2).
 #[cfg(target_os = "linux")]
 const RELAY_STATE: &str = "relay-state.json";
+/// How often the free heap pages go back to the system on macOS (architecture.md section 13.1): a
+/// release takes about 0.1 ms, and the budget is measured after 10 minutes at rest.
+#[cfg(target_os = "macos")]
+const RELEASE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Args {
     /// The keys, the desired state, the Hub configuration and the trust store.
@@ -511,6 +515,16 @@ pub fn run(parser: lexopt::Parser) -> anyhow::Result<()> {
                 () = data_plane_changes => tracing::info!("nett exits to start on the other data plane"),
             }
         };
+        // macOS's allocator keeps the pages a burst freed until it is told to let them go
+        #[cfg(target_os = "macos")]
+        let release = tokio::spawn(async {
+            let mut every = tokio::time::interval(RELEASE_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                nett_mesh::macos::release_free_memory();
+            }
+        });
         let (stop_transport, stopped) = tokio::sync::oneshot::channel::<()>();
         let transport = tokio::spawn(async move {
             let stopped = async {
@@ -543,6 +557,8 @@ pub fn run(parser: lexopt::Parser) -> anyhow::Result<()> {
         }
         drop(stop_transport);
         let _ = transport.await;
+        #[cfg(target_os = "macos")]
+        release.abort();
         // A local socket's server joins its thread as it goes, which waits out the thread's poll:
         // on a blocking thread, so the relay on this runtime keeps forwarding meanwhile
         #[cfg(target_os = "linux")]

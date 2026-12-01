@@ -1,5 +1,6 @@
 //! macOS system calls rustix does not provide (design/userspace.md section 6): utun, interface addresses
-//! and MTU, binding sockets to interfaces, interface names and numbers, the routing table, clock error.
+//! and MTU, binding sockets to interfaces, interface names and numbers, the routing table, clock error,
+//! the allocator's free pages.
 //! `unsafe` is used only here (CLAUDE.md "Code rules"): it hands the kernel pointers to local data, and
 //! the kernel reads and writes them only during the call.
 #![allow(unsafe_code)]
@@ -355,6 +356,19 @@ pub(crate) fn route_socket() -> io::Result<OwnedFd> {
     let fd = socket(libc::PF_ROUTE, libc::SOCK_RAW, 0)?;
     rustix::io::fcntl_setfd(fd.as_fd(), rustix::io::FdFlags::CLOEXEC)?;
     Ok(fd)
+}
+
+unsafe extern "C" {
+    /// libmalloc (<malloc/malloc.h>): hands the free pages of `zone`, or of every zone when it is
+    /// null, back to the system, at least `goal` bytes or all it can when `goal` is 0. Returns a
+    /// count that stays 0 on current releases even as the footprint drops.
+    fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
+}
+
+/// Hands the pages the allocator holds free back to the system.
+pub(crate) fn release_free_pages() {
+    // SAFETY: a null zone asks libmalloc to go through its own zones; nothing of ours is passed
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
 }
 
 /// Effective user ID of the peer process of a Unix socket (connection check for local status, design/status.md

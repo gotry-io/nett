@@ -44,6 +44,15 @@ pub fn bind_to_interface(fd: BorrowedFd<'_>, index: u32, v6: bool) -> io::Result
     sys::bind_to_interface(fd, index, v6)
 }
 
+/// Hands the heap pages the system allocator holds free back to the system. libmalloc keeps the
+/// pages a burst of traffic freed, and they count in the process's physical footprint until it is
+/// told to let them go; Go's runtime does this for a Go program from its background scavenger
+/// (go1.25.0 `runtime/mgcscavenge.go`, `madvise(MADV_FREE_REUSABLE)` in `runtime/mem_darwin.go`).
+/// Only whole free pages go, so what is in use stays where it is (design/userspace.md section 6).
+pub fn release_free_memory() {
+    sys::release_free_pages();
+}
+
 /// System clock, synchronized while the kernel reports it so (`ntp_gettime`) and its maximum error
 /// is below the limit Linux keeps: the macOS kernel lets the bound grow without one.
 pub struct SystemClock;
