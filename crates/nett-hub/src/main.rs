@@ -55,6 +55,8 @@ const USAGE: &str = "usage: nett-hub <command> [--data <dir>]
 The data directory defaults to /var/lib/nett-hub.";
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    nett_node::launch::keep_name();
     logs().with_writer(std::io::stderr).init();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,

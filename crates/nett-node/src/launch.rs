@@ -265,6 +265,28 @@ pub fn installed() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Names this process after the installed program. [`exec`] runs the verified file through
+/// `/proc/self/fd/N`, and the kernel names a process after the last part of the path it started
+/// from, which shows it as `N` in `ps`, `top` and the service manager. Called first thing, before
+/// any thread copies the name.
+#[cfg(target_os = "linux")]
+pub fn keep_name() {
+    name_after(&installed());
+}
+
+/// Names the calling thread, the process's when it is the main one, after `program`'s file name, as
+/// much of it as the kernel keeps (15 bytes).
+#[cfg(target_os = "linux")]
+fn name_after(program: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(name) = program.file_name().map(OsStrExt::as_bytes) else {
+        return;
+    };
+    if let Ok(name) = std::ffi::CString::new(&name[..name.len().min(15)]) {
+        rustix::thread::set_name(&name).ok();
+    }
+}
+
 /// Runs the verified `file` in this process with this process's arguments, through the open file
 /// so that what runs is what was verified. Returns only when that fails.
 #[cfg(target_os = "linux")]
@@ -292,6 +314,27 @@ pub fn relaunch() -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    /// A program run through its open file keeps the name of the installed program, not the file
+    /// descriptor's number.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_run_through_its_file_keeps_its_name() {
+        let named = |program: &'static str| {
+            // On a thread of its own: the test harness's threads keep their names
+            std::thread::spawn(move || {
+                super::name_after(std::path::Path::new(program));
+                std::fs::read_to_string("/proc/thread-self/comm").expect("comm")
+            })
+            .join()
+            .expect("thread")
+        };
+        assert_eq!(named("/usr/local/bin/nett-hub"), "nett-hub\n");
+        assert_eq!(
+            named("/opt/a-program-with-a-long-name"),
+            "a-program-with-\n"
+        );
+    }
 
     use nett_trust::signing::ReleaseKeyPair;
 

@@ -23,6 +23,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   address the machine reports, and counts as public only an address the IANA special-purpose
   registries call globally reachable. A machine whose route to the Hub goes through a proxy app's
   tunnel reported the tunnel's address, such as 198.18.0.1, which the Hub took as public.
+- The Hub, and `nett` in the container, show their own name in `ps`, `top` and systemd after running
+  a newer version from their state directory, where they showed the number of the file descriptor it
+  ran from, such as `3`.
 
 ## [0.12.0] - 2026-11-25
 

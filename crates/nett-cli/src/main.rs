@@ -180,6 +180,9 @@ fn main() -> ExitCode {
     // starts; where unsupported, memory is only a bit higher
     #[cfg(target_os = "linux")]
     rustix::thread::disable_transparent_huge_pages(true).ok();
+    // In the container a newer version runs through its open file (ADR 0026)
+    #[cfg(target_os = "linux")]
+    nett_node::launch::keep_name();
     #[cfg(target_os = "macos")]
     let service = system_log::for_service();
     match run() {
