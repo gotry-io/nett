@@ -20,6 +20,12 @@ ignore = [
     # remove this entry once sqlx lifts the limit; the upgrade is required before restoring from
     # backup (design/hub.md section 9 H5)
     { id = "RUSTSEC-2026-0459", reason = "Hub opens only its own database; upgrade when sqlx allows libsqlite3-sys 0.39" },
+    # curve25519-dalek 4.1.3, which gotatun 0.10 (through x25519-dalek 2) and snow 0.10 (a test
+    # dependency) require: the AVX-512 backend miscomputes scalar multiplication, and 4.0-4.1.3
+    # select it only when built with a nightly compiler. nett builds with the stable one pinned in
+    # rust-toolchain.toml and uses curve25519-dalek only for X25519, which the advisory names
+    # unaffected. Remove this entry once gotatun moves to curve25519-dalek 5.1
+    { id = "RUSTSEC-2026-0620", reason = "4.1.3 only, built on stable for X25519; remove when gotatun moves to curve25519-dalek 5.1" },
 ]
 
 [licenses]
