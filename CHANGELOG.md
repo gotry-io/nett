@@ -6,6 +6,12 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 - `nett top` and `nett site top` end when their terminal hangs up, as when the screen or tmux
   session holding them closes; they kept a CPU busy until killed.
+- A relay sends what other machines send a `public` machine to the address the site gives it, also
+  after that machine took a path through the relay itself over the obfuscated or TLS transport. The
+  relay took that transport's socket for the machine's address, where the machine drops what it did
+  not ask for, and every handshake through the relay to it failed: a pair that tried the relay moved
+  to it and back hundreds of times a day. The relay also keeps obfuscated addresses across its
+  restarts, as it kept UDP ones.
 
 ## [0.12.0] - 2026-11-25
 

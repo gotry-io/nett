@@ -70,6 +70,9 @@ pub struct RelayState {
 pub struct Binding {
     pub public_key: X25519PublicKey,
     pub address: SocketAddr,
+    /// The address is a source on the obfuscated port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub obfs: bool,
     /// The member's address in the assignment when this was saved: the binding is restored only
     /// while the assignment still gives that address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +86,30 @@ pub struct SavedSession {
     pub owner: X25519PublicKey,
     /// How long it had been idle when saved.
     pub idle_ms: u64,
+    /// Where the owner gets this session's traffic, when not at its binding; a TLS connection
+    /// does not outlive a restart, so its sessions go to the binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<SocketAddr>,
+    /// `address` is a source on the obfuscated port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub obfs: bool,
+}
+
+/// A saved address, as a [`PeerAddr`] that outlives a restart.
+fn saved_addr(addr: PeerAddr) -> Option<(SocketAddr, bool)> {
+    match addr {
+        PeerAddr::Udp(a) => Some((a, false)),
+        PeerAddr::Obfs(a) => Some((a, true)),
+        PeerAddr::Tls(_) => None,
+    }
+}
+
+fn restored_addr(address: SocketAddr, obfs: bool) -> PeerAddr {
+    if obfs {
+        PeerAddr::Obfs(address)
+    } else {
+        PeerAddr::Udp(address)
+    }
 }
 
 /// A member in the relay's allocation (design/mesh.md section 5.2).
@@ -146,6 +173,9 @@ struct Member {
     probe_key: ProbeKey,
     /// The address of a `public` member in the assignment.
     assigned: Option<SocketAddr>,
+    /// Where the handshakes and through probes for this member go: a `public` member's assigned
+    /// address, the relay's own machine on loopback, and for a `dial-only` member the source of
+    /// its latest handshake (design/mesh.md section 5.2).
     bound: Option<PeerAddr>,
     /// The relay's own machine, assigned its WireGuard port on loopback (design/mesh.md section
     /// 5.1): no binding learned or saved before replaces that address.
@@ -154,6 +184,27 @@ struct Member {
     /// and the time of the change.
     unconfirmed: Option<(Option<PeerAddr>, Instant)>,
     last_change: Option<Instant>,
+}
+
+impl Member {
+    /// Whether the relay learns this member's address from its handshakes: only a `dial-only`
+    /// member's. A `public` member's address comes with the assignment, and a handshake it starts
+    /// from another socket, such as the transport it chose a path through, says where that session
+    /// goes, not where everyone else reaches it.
+    fn learns(&self) -> bool {
+        !self.local && self.assigned.is_none()
+    }
+}
+
+/// Where a session's owner gets the session's traffic (design/mesh.md section 5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionAddr {
+    /// At the owner's binding: the relay's own machine, and a session restored without its address.
+    Binding,
+    /// Where the owner's handshake message for this session came from.
+    At(PeerAddr),
+    /// The TLS connection it came over closed: back when the owner authenticates another.
+    Reconnecting,
 }
 
 struct Pending {
@@ -168,6 +219,7 @@ struct Pending {
 struct Session {
     owner: usize,
     at: Instant,
+    addr: SessionAddr,
 }
 
 pub struct Relay {
@@ -383,9 +435,9 @@ impl Relay {
         if self.sessions.len() + 2 > MAX_SESSIONS {
             return Outcome::Drop(Drop::TableFull);
         }
-        // The peer sent a response to the initiator's new address: update the initiator's binding,
-        // and when the responder has no address yet, bind it as well (rate limited, then confirmed
-        // later by data on the new address)
+        // The peer sent a response to the initiator's address: each end's session goes back to
+        // where its handshake message came from; a `dial-only` end is bound there as well (rate
+        // limited, then confirmed later by data on the new address)
         let new_addr = pending.src;
         if !self.may_bind(initiator, new_addr, now) || !self.may_bind(responder, from, now) {
             return Outcome::Drop(Drop::BindRateLimited);
@@ -393,26 +445,28 @@ impl Relay {
         self.bind(initiator, new_addr, now);
         self.bind(responder, from, now);
         self.pending.remove(&receiver);
-        self.sessions.insert(
-            receiver,
-            Session {
-                owner: initiator,
-                at: now,
+        let session = |members: &[Member], owner: usize, addr: PeerAddr| Session {
+            owner,
+            at: now,
+            addr: if members[owner].local {
+                SessionAddr::Binding
+            } else {
+                SessionAddr::At(addr)
             },
+        };
+        let (mine, theirs) = (
+            session(&self.members, initiator, new_addr),
+            session(&self.members, responder, from),
         );
-        self.sessions.insert(
-            sender,
-            Session {
-                owner: responder,
-                at: now,
-            },
-        );
+        self.sessions.insert(receiver, mine);
+        self.sessions.insert(sender, theirs);
         Outcome::Forward(new_addr)
     }
 
     fn may_bind(&self, member: usize, addr: PeerAddr, now: Instant) -> bool {
         let m = &self.members[member];
-        m.bound == Some(addr)
+        !m.learns()
+            || m.bound == Some(addr)
             || !m
                 .last_change
                 .is_some_and(|t| now.saturating_duration_since(t) < BIND_MIN_INTERVAL)
@@ -420,7 +474,7 @@ impl Relay {
 
     fn bind(&mut self, member: usize, addr: PeerAddr, now: Instant) {
         let m = &mut self.members[member];
-        if !m.local && m.bound != Some(addr) {
+        if m.learns() && m.bound != Some(addr) {
             m.unconfirmed = Some((m.bound, now));
             m.bound = Some(addr);
             m.last_change = Some(now);
@@ -432,9 +486,13 @@ impl Relay {
             return Outcome::Drop(Drop::UnknownIndex);
         };
         session.at = now;
-        match self.members[session.owner].bound {
-            Some(dest) => Outcome::Forward(dest),
-            None => Outcome::Drop(Drop::ReceiverUnbound),
+        match session.addr {
+            SessionAddr::At(dest) => Outcome::Forward(dest),
+            SessionAddr::Binding => match self.members[session.owner].bound {
+                Some(dest) => Outcome::Forward(dest),
+                None => Outcome::Drop(Drop::ReceiverUnbound),
+            },
+            SessionAddr::Reconnecting => Outcome::Drop(Drop::ReceiverUnbound),
         }
     }
 
@@ -536,7 +594,8 @@ impl Relay {
     /// The first message on a TLS connection (design/mesh.md section 5.3): it must be an
     /// authenticated relay probe, from which the member is identified. On success returns the probe
     /// reply; when this member has no address yet, its address is this connection (the token
-    /// already proves its identity).
+    /// already proves its identity). A member keeps one TLS connection to a relay: its sessions
+    /// over TLS move to the newest.
     pub fn authenticate(&mut self, conn: ConnId, packet: &[u8], now_ms: u64) -> Option<Vec<u8>> {
         if packet.first() != Some(&RELAY_PROBE) {
             return None;
@@ -546,11 +605,20 @@ impl Relay {
         if member.bound.is_none() {
             member.bound = Some(PeerAddr::Tls(conn));
         }
+        for s in self.sessions.values_mut().filter(|s| s.owner == index) {
+            if matches!(
+                s.addr,
+                SessionAddr::Reconnecting | SessionAddr::At(PeerAddr::Tls(_))
+            ) {
+                s.addr = SessionAddr::At(PeerAddr::Tls(conn));
+            }
+        }
         Some(reply)
     }
 
     /// A TLS connection closed: the member bound to it has no address, and is bound again when it
-    /// reconnects and authenticates or via a handshake response.
+    /// reconnects and authenticates or via a handshake response; the sessions over it wait for
+    /// its next connection.
     pub fn closed(&mut self, conn: ConnId) {
         let gone = Some(PeerAddr::Tls(conn));
         for m in &mut self.members {
@@ -560,6 +628,11 @@ impl Relay {
             }
             if m.unconfirmed.is_some_and(|(previous, _)| previous == gone) {
                 m.unconfirmed = None;
+            }
+        }
+        for s in self.sessions.values_mut() {
+            if s.addr == SessionAddr::At(PeerAddr::Tls(conn)) {
+                s.addr = SessionAddr::Reconnecting;
             }
         }
         self.pending.retain(|_, p| p.src != PeerAddr::Tls(conn));
@@ -583,40 +656,54 @@ impl Relay {
         }
     }
 
-    /// The state to save: address bindings and established entries (design/mesh.md section 5.2).
-    /// Only session indexes and addresses, no keys.
+    /// The state to save: learned bindings and established entries with where each goes
+    /// (design/mesh.md section 5.2). Only session indexes and addresses, no keys. TLS connections
+    /// do not exist after a restart, so only UDP and obfuscated addresses are saved.
     pub fn snapshot(&self, now: Instant) -> RelayState {
         RelayState {
             v: STATE_V1,
             bindings: self
                 .members
                 .iter()
-                // TLS connections do not exist after a restart, so only UDP addresses are saved
-                .filter_map(|m| match m.bound {
-                    Some(PeerAddr::Udp(addr)) => Some(Binding {
+                .filter(|m| m.learns())
+                .filter_map(|m| {
+                    let (address, obfs) = saved_addr(m.bound?)?;
+                    Some(Binding {
                         public_key: m.public_key,
-                        address: addr,
+                        address,
+                        obfs,
                         assigned: m.assigned,
-                    }),
-                    _ => None,
+                    })
                 })
                 .collect(),
             sessions: self
                 .sessions
                 .iter()
-                .map(|(index, s)| SavedSession {
-                    index: *index,
-                    owner: self.members[s.owner].public_key,
-                    idle_ms: u64::try_from(now.saturating_duration_since(s.at).as_millis())
-                        .unwrap_or(u64::MAX),
+                .map(|(index, s)| {
+                    // A session at its owner's binding follows the binding restored, or the
+                    // address the assignment gives then
+                    let saved = match s.addr {
+                        SessionAddr::At(addr) if self.members[s.owner].bound != Some(addr) => {
+                            saved_addr(addr)
+                        }
+                        _ => None,
+                    };
+                    SavedSession {
+                        index: *index,
+                        owner: self.members[s.owner].public_key,
+                        idle_ms: u64::try_from(now.saturating_duration_since(s.at).as_millis())
+                            .unwrap_or(u64::MAX),
+                        address: saved.map(|(a, _)| a),
+                        obfs: saved.is_some_and(|(_, obfs)| obfs),
+                    }
                 })
                 .collect(),
         }
     }
 
-    /// Restores saved state. Only members still in the allocation are restored, and their bindings
-    /// only while the allocation gives the address it gave when they were saved; expired or
-    /// conflicting entries are dropped.
+    /// Restores saved state. Only members still in the allocation are restored, a binding only for
+    /// a member whose address the relay learns and while the allocation gives the address it gave
+    /// when it was saved; expired or conflicting entries are dropped.
     pub fn restore(&mut self, state: &RelayState, now: Instant) {
         if state.v != STATE_V1 {
             return;
@@ -626,10 +713,10 @@ impl Relay {
         };
         for b in &state.bindings {
             if let Some(i) = find(&self.members, &b.public_key)
-                && !self.members[i].local
+                && self.members[i].learns()
                 && self.members[i].assigned == b.assigned
             {
-                self.members[i].bound = Some(PeerAddr::Udp(b.address));
+                self.members[i].bound = Some(restored_addr(b.address, b.obfs));
             }
         }
         for saved in &state.sessions {
@@ -644,7 +731,14 @@ impl Relay {
                 continue;
             }
             let at = now.checked_sub(idle).unwrap_or(now);
-            self.sessions.insert(saved.index, Session { owner, at });
+            let addr = match saved.address {
+                Some(a) if !self.members[owner].local => {
+                    SessionAddr::At(restored_addr(a, saved.obfs))
+                }
+                _ => SessionAddr::Binding,
+            };
+            self.sessions
+                .insert(saved.index, Session { owner, at, addr });
         }
     }
 
@@ -654,8 +748,9 @@ impl Relay {
 
     /// Applies a changed assignment in place (design/mesh.md section 5.2): members that remain keep
     /// their binding and their sessions, members that are gone lose theirs, and handshakes still
-    /// pending are dropped (WireGuard retries them). A member whose assigned address changed is bound
-    /// to the new one. An invalid assignment leaves the relay as it was.
+    /// pending are dropped (WireGuard retries them). A `public` member is bound where the
+    /// assignment puts it, and its sessions that went to its old address follow it there. An
+    /// invalid assignment leaves the relay as it was.
     pub fn reassign(
         &mut self,
         members: &[AssignedMember],
@@ -669,20 +764,23 @@ impl Relay {
             .map(|(i, m)| (m.public_key, i))
             .collect();
         let mut moved = HashMap::new();
+        // A `public` member whose address changed (section 5.5): its address before
+        let mut left: HashMap<usize, PeerAddr> = HashMap::new();
         for (i, m) in next.members.iter_mut().enumerate() {
             let Some(&o) = old.get(&m.public_key) else {
                 continue;
             };
             moved.insert(o, i);
             let before = &self.members[o];
-            // A binding learned from handshakes is newer than an address in the assignment, unless
-            // the assignment changed that address since: the member moved (section 5.5), and the
-            // relay would learn its new address only from a handshake it starts through this
-            // relay, which a member that only answers never does
-            if before.bound.is_some() && !m.local && before.assigned == m.assigned {
+            if m.learns() && before.bound.is_some() {
                 m.bound = before.bound;
                 m.unconfirmed = before.unconfirmed;
                 m.last_change = before.last_change;
+            } else if let Some(previous) = before.bound
+                && !before.learns()
+                && before.bound != m.bound
+            {
+                left.insert(o, previous);
             }
         }
         next.sessions = self
@@ -690,7 +788,18 @@ impl Relay {
             .drain()
             .filter_map(|(index, s)| {
                 let owner = *moved.get(&s.owner)?;
-                Some((index, Session { owner, at: s.at }))
+                let addr = match (s.addr, left.get(&s.owner)) {
+                    (SessionAddr::At(a), Some(previous)) if a == *previous => SessionAddr::Binding,
+                    (addr, _) => addr,
+                };
+                Some((
+                    index,
+                    Session {
+                        owner,
+                        at: s.at,
+                        addr,
+                    },
+                ))
             })
             .collect();
         *self = next;
@@ -1037,7 +1146,7 @@ mod tests {
 
     /// A `public` member that moves (design/mesh.md section 5.5) is bound where the new assignment
     /// puts it: it answers the handshakes forwarded to it, so no handshake would teach the relay
-    /// its new address.
+    /// its new address. A session it started from another socket stays there.
     #[test]
     fn a_member_whose_assigned_address_changed_is_bound_there() {
         let key = X25519PublicKey::from_bytes;
@@ -1052,17 +1161,17 @@ mod tests {
         let now = Instant::now();
         let b = "203.0.113.5:50000";
         handshake(&mut r, b, now, 11, 22);
-        // A starts a handshake from another address, which the relay learns
-        let gateway = "198.51.100.9:41820";
+        // A starts a handshake from another socket: that session goes back there
+        let socket = "198.51.100.1:50123";
         assert_eq!(
-            r.handle(addr(gateway), &initiation(33, &B), now, 0),
+            r.handle(addr(socket), &initiation(33, &B), now, 0),
             Outcome::Forward(addr(b))
         );
         assert_eq!(
             r.handle(addr(b), &response(44, 33, &A), now, 0),
-            Outcome::Forward(addr(gateway))
+            Outcome::Forward(addr(socket))
         );
-        // The same assigned address keeps what was learned
+        // The same assigned address changes nothing
         r.reassign(
             &[member(A, Some("198.51.100.1:41820")), member(B, None)],
             &links,
@@ -1070,15 +1179,24 @@ mod tests {
         .expect("reassigned");
         assert_eq!(
             r.handle(addr(b), &data(33), now, 0),
-            Outcome::Forward(addr(gateway))
+            Outcome::Forward(addr(socket))
         );
-        // A's WireGuard port moves: its sessions and the handshakes for it go to the new port
+        assert_eq!(
+            r.handle(addr(b), &data(22), now, 0),
+            Outcome::Forward(addr("198.51.100.1:41820"))
+        );
+        // A's WireGuard port moves: the sessions at its port and the handshakes for it go to the
+        // new port, the one from the other socket stays
         let moved = "198.51.100.1:41850";
         r.reassign(&[member(A, Some(moved)), member(B, None)], &links)
             .expect("reassigned");
         assert_eq!(
-            r.handle(addr(b), &data(33), now, 0),
+            r.handle(addr(b), &data(22), now, 0),
             Outcome::Forward(addr(moved))
+        );
+        assert_eq!(
+            r.handle(addr(b), &data(33), now, 0),
+            Outcome::Forward(addr(socket))
         );
         assert_eq!(
             r.handle(addr(b), &initiation(55, &A), now, 0),
@@ -1369,6 +1487,168 @@ mod tests {
                 .bindings
                 .iter()
                 .all(|b| b.public_key != X25519PublicKey::from_bytes(B))
+        );
+    }
+
+    /// A relay on D's machine; T is `public` with its own obfuscated port, V is `dial-only`; links
+    /// T-D and T-V.
+    fn obfs_relay() -> Relay {
+        let key = X25519PublicKey::from_bytes;
+        let member = |k: [u8; 32], a: Option<&str>, obfs: bool| AssignedMember {
+            public_key: key(k),
+            address: a.map(sock),
+            obfs,
+            token: [k[0]; 32],
+        };
+        Relay::new(
+            &[
+                member(D, Some("127.0.0.1:41820"), false),
+                member(C, Some(T_OBFS), true),
+                member(E, None, false),
+            ],
+            &[(key(C), key(D)), (key(C), key(E))],
+        )
+        .expect("assignment")
+    }
+
+    /// T's own obfuscated port, where the assignment puts it.
+    const T_OBFS: &str = "192.0.2.5:42101";
+
+    /// A `public` member that decides a path through the relay on its peer's machine starts that
+    /// handshake from its transport's own socket, not from its obfuscated port. That session's
+    /// traffic goes back to that socket, while what other members send it still goes to the port
+    /// the assignment gives: on the member, the transport's socket carries only the paths it chose
+    /// itself, and WireGuard drops what comes in on it while no path uses it (design/mesh.md
+    /// sections 5.2 and 5.3).
+    #[test]
+    fn a_session_a_public_member_starts_from_another_socket_leaves_its_binding() {
+        let (t, d, v) = (C, D, E);
+        let mut r = obfs_relay();
+        let now = Instant::now();
+        let t_own = PeerAddr::Obfs(sock(T_OBFS));
+        let t_socket = PeerAddr::Obfs(sock("192.0.2.5:51001"));
+        let local = addr("127.0.0.1:41820");
+        // T moves its link with D through D's relay: its handshake and the session's data come
+        // back to the socket it used
+        assert_eq!(
+            r.handle(t_socket, &initiation(1, &d), now, 0),
+            Outcome::Forward(local)
+        );
+        assert_eq!(
+            r.handle(local, &response(2, 1, &t), now, 0),
+            Outcome::Forward(t_socket)
+        );
+        assert_eq!(
+            r.handle(local, &data(1), now, 0),
+            Outcome::Forward(t_socket)
+        );
+        // V's handshake with T, its through probe and its data still go to T's own port, and T
+        // answers from there
+        let v_socket = PeerAddr::Obfs(sock("203.0.113.7:40001"));
+        assert_eq!(
+            r.handle(v_socket, &initiation(3, &t), now, 0),
+            Outcome::Forward(t_own)
+        );
+        assert_eq!(
+            r.handle(t_own, &response(4, 3, &v), now, 0),
+            Outcome::Forward(v_socket)
+        );
+        assert_eq!(
+            r.handle(v_socket, &data(4), now, 0),
+            Outcome::Forward(t_own)
+        );
+        assert_eq!(
+            r.handle(v_socket, &through(5, &v, &t, v[0]), now, 1_000),
+            Outcome::Forward(t_own)
+        );
+        // T's own session keeps its socket
+        assert_eq!(
+            r.handle(local, &data(1), now, 0),
+            Outcome::Forward(t_socket)
+        );
+    }
+
+    /// A `public` member's session over TLS waits while its connection is down and moves to the
+    /// next one it authenticates; others keep reaching it at its assigned address.
+    #[test]
+    fn a_public_members_tls_session_moves_to_its_next_connection() {
+        let (t, d, v) = (C, D, E);
+        let mut r = obfs_relay();
+        let now = Instant::now();
+        let local = addr("127.0.0.1:41820");
+        let probe = |seq| {
+            OuterProbe {
+                kind: RELAY_PROBE,
+                key_id: KeyId::of(&t),
+                seq,
+                sent_ms: 1_000,
+            }
+            .encode(&ProbeKey::from_token(&[t[0]; 32]))
+        };
+        let first = ConnId(1);
+        r.authenticate(first, &probe(1), 1_000)
+            .expect("authenticated");
+        r.handle(PeerAddr::Tls(first), &initiation(1, &d), now, 0);
+        assert_eq!(
+            r.handle(local, &response(2, 1, &t), now, 0),
+            Outcome::Forward(PeerAddr::Tls(first))
+        );
+        r.closed(first);
+        assert_eq!(
+            r.handle(local, &data(1), now, 0),
+            Outcome::Drop(Drop::ReceiverUnbound)
+        );
+        let second = ConnId(2);
+        r.authenticate(second, &probe(2), 1_000)
+            .expect("authenticated");
+        assert_eq!(
+            r.handle(local, &data(1), now, 0),
+            Outcome::Forward(PeerAddr::Tls(second))
+        );
+        let v_socket = PeerAddr::Obfs(sock("203.0.113.7:40001"));
+        assert_eq!(
+            r.handle(v_socket, &initiation(3, &t), now, 0),
+            Outcome::Forward(PeerAddr::Obfs(sock(T_OBFS)))
+        );
+        assert_eq!(
+            r.handle(PeerAddr::Obfs(sock(T_OBFS)), &response(4, 3, &v), now, 0),
+            Outcome::Forward(v_socket)
+        );
+    }
+
+    /// Obfuscated addresses outlive a restart as UDP ones do: a `dial-only` member's binding and a
+    /// session a `public` member started from its transport's socket (design/mesh.md section 5.2).
+    #[test]
+    fn obfuscated_addresses_survive_a_restart() {
+        let (t, d, v) = (C, D, E);
+        let mut r = obfs_relay();
+        let now = Instant::now();
+        let local = addr("127.0.0.1:41820");
+        let t_socket = PeerAddr::Obfs(sock("192.0.2.5:51001"));
+        let v_socket = PeerAddr::Obfs(sock("203.0.113.7:40001"));
+        r.handle(t_socket, &initiation(1, &d), now, 0);
+        r.handle(local, &response(2, 1, &t), now, 0);
+        r.handle(v_socket, &initiation(3, &t), now, 0);
+        r.handle(PeerAddr::Obfs(sock(T_OBFS)), &response(4, 3, &v), now, 0);
+        let text = serde_json::to_string(&r.snapshot(now)).expect("serialize");
+        let mut restarted = obfs_relay();
+        restarted.restore(&serde_json::from_str(&text).expect("parse"), now);
+        assert_eq!(
+            restarted.handle(local, &data(1), now, 0),
+            Outcome::Forward(t_socket)
+        );
+        assert_eq!(
+            restarted.handle(PeerAddr::Obfs(sock(T_OBFS)), &data(3), now, 0),
+            Outcome::Forward(v_socket)
+        );
+        assert_eq!(
+            restarted.handle(v_socket, &data(4), now, 0),
+            Outcome::Forward(PeerAddr::Obfs(sock(T_OBFS)))
+        );
+        // V's binding: a handshake T starts toward it reaches it
+        assert_eq!(
+            restarted.handle(PeerAddr::Obfs(sock(T_OBFS)), &initiation(5, &v), now, 0),
+            Outcome::Forward(v_socket)
         );
     }
 }

@@ -53,11 +53,11 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: whatever is computed, bound, opened or started from configuration or from the program is redone when that source changes, while running and across restarts, and redone until it succeeds when setting it up failed: what made it fail, such as a device the system provides later, can pass with no source changing. A saved or learned copy never outranks a newer source.
 
-**Breaks when** something is set up once at startup and the configuration changes later; saved state is restored over an assignment that changed while it was saved; a learned value is preferred to a configured one that has since changed, and the event that would teach the new value never comes; a helper process or a service manager keeps running the program or the unit it started with; a counter goes away with the artifact that carried it.
+**Breaks when** something is set up once at startup and the configuration changes later; saved state is restored over an assignment that changed while it was saved; a learned value is preferred to a configured one that has since changed, and the event that would teach the new value never comes; a member reaches one relay from two sockets, and the one it last used for a path of its own is taken for where every member reaches it; a helper process or a service manager keeps running the program or the unit it started with; a counter goes away with the artifact that carried it.
 
 **Where it holds**
 
-- A relay binds a `public` member where a changed assignment puts it, and restores a saved binding only while the assignment still gives the address it gave when saved; the relay's own machine stays on loopback over saved and learned bindings (mesh.md sections 5.1 and 5.2);
+- A relay keeps a `public` member at the address its assignment gives and moves it, with the sessions that went there, only when the assignment does; a handshake the member starts through the relay from another socket says where that session goes, not where the other members reach it. It restores a saved binding only for a member whose address it learns and while the assignment still gives the address it gave when saved, obfuscated addresses as UDP ones; the relay's own machine stays on loopback over saved and learned bindings (mesh.md sections 5.1 and 5.2);
 - On Linux, the probes on the WireGuard port move with the port when it changes (mesh.md section 5.5);
 - A desired state whose application hit a data plane failure is applied again, after 1 second and then twice as long each time up to 30 seconds, until it succeeds; the probe sockets and the DNS responder follow an interface that comes up later, and are retried the same way, as is a failure the mobile gateway's periodic check of its forwarding finds (mesh.md section 15, devices.md section 6);
 - After an upgrade settles, and after `sudo nett install` brings a new program, the relay restarts on it; after an upgrade the nett service rewrites a unit or launchd configuration that differs from its program's, starts again with its own changed unit on Linux, and launchd reads the rewritten configuration when it next loads the service (release.md sections 4 and 7);
@@ -76,6 +76,9 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-relay:a_member_whose_assigned_address_changed_is_bound_there`
 - `nett-relay:a_saved_binding_yields_to_a_changed_assignment`
 - `nett-relay:the_relays_own_machine_stays_on_loopback`
+- `nett-relay:a_session_a_public_member_starts_from_another_socket_leaves_its_binding`
+- `nett-relay:a_public_members_tls_session_moves_to_its_next_connection`
+- `nett-relay:obfuscated_addresses_survive_a_restart`
 - `nett-node:a_new_version_that_keeps_exiting_is_rolled_back` (the relay restarts once per settled upgrade)
 - `nett-transport:a_port_held_by_another_process_is_opened_once_free`
 - `nett-mesh:a_failed_interface_comes_up_on_a_retry`
