@@ -23,10 +23,11 @@ use nett_site::dir::{
     new_relay_key,
 };
 use nett_site::ops::{MachineChange, MachineOptions, NewDevice};
-use nett_site::sign::sign;
+use nett_site::sign::{sign, sign_changed};
 use nett_site::state::{
     DEFAULT_RELAY_PORT, DEFAULT_RELAY_TLS_PORT, NodeKeys, RelayRole, RuleId, Selector, State,
 };
+use nett_site::updates::{Applied, Updates};
 use nett_trust::encoding::Timestamp;
 use nett_trust::keys::X25519PublicKey;
 use nett_trust::payload::{PortRange, Protocol, ServedPort};
@@ -592,14 +593,9 @@ fn sync(dir: &Path, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
     };
     let site = SiteDir::open(dir)?;
     let stored = site.load()?;
-    let mut next = stored.clone();
-    let applied = updates
-        .apply(&mut next)
-        .context("recording what happened on the Hub")?;
-    if next == stored {
+    let Some((next, applied)) = record(&site, &stored, &updates, Timestamp::now())? else {
         return Ok(());
-    }
-    sign(&mut next, &site.recovery()?, Timestamp::now(), &[])?;
+    };
     say("From the Hub:".to_owned());
     for name in &applied.joined {
         say(format!("  + {name} joined through the Hub"));
@@ -619,6 +615,27 @@ fn sync(dir: &Path, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
     }
     say(String::new());
     Ok(())
+}
+
+/// The site state with the Hub's events recorded, and what they were; `None` when the site already
+/// has them. Only what the events changed is signed, which is narrowing: this runs before commands
+/// that ask nothing, so a node policy close to expiry waits for a modifying command (design/site.md
+/// section 7).
+fn record(
+    site: &SiteDir,
+    stored: &State,
+    updates: &Updates,
+    now: Timestamp,
+) -> anyhow::Result<Option<(State, Applied)>> {
+    let mut next = stored.clone();
+    let applied = updates
+        .apply(&mut next)
+        .context("recording what happened on the Hub")?;
+    if next == *stored {
+        return Ok(None);
+    }
+    sign_changed(&mut next, &site.recovery()?, now)?;
+    Ok(Some((next, applied)))
 }
 
 /// The desired state of every machine; if composition fails (the generated desired state is not
@@ -1205,6 +1222,9 @@ pub(crate) fn read_desired(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 mod tests {
     use super::*;
     use nett_mesh::key::PrivateKey;
+    use nett_site::sign::PAYLOAD_VALIDITY_SECS;
+    use nett_site::state::Learned;
+    use nett_site::updates::LearnedFor;
 
     /// A directory removed with everything in it when the returned guard is dropped; keep the
     /// guard for as long as the path is used.
@@ -1559,6 +1579,88 @@ mod tests {
                 .is_none()
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every command first records what happened on the Hub (design/hub.md section 4), the ones
+    /// that only show the site too, and that signs what the recording changes and nothing else: a
+    /// node policy close to expiry gets its new version from a modifying command, which lists it
+    /// and asks first (design/site.md section 7)
+    #[test]
+    fn recording_the_hubs_events_signs_only_what_they_change() {
+        let (_tmp, dir) = temp_dir("record");
+        site(&dir, &["init"]).expect("init");
+        let (_, vps) = keys();
+        site(
+            &dir,
+            &[
+                "add",
+                "vps",
+                "--keys",
+                &vps,
+                "--public",
+                "--ipv4",
+                "203.0.113.10",
+            ],
+        )
+        .expect("add vps");
+        for machine in ["mac", "nas"] {
+            let (_, keys) = keys();
+            site(&dir, &["add", machine, "--keys", &keys]).expect("add");
+        }
+        site(&dir, &["allow", "mac", "nas", "22/tcp"]).expect("allow");
+        let site_dir = SiteDir::open(&dir).expect("open");
+        let stored = site_dir.load().expect("load");
+        let id = |machine: &str| stored.machines[&name(machine)].node_id.clone();
+        let rules = |state: &State| state.access_rules.as_ref().map(|r| r.version);
+        // Six days before the node policies expire
+        let now = Timestamp::from_unix_seconds(
+            Timestamp::now().unix_seconds() + PAYLOAD_VALIDITY_SECS - 6 * 24 * 3600,
+        );
+
+        // What the Hub learned about a machine is in no signed artifact
+        let learned = Updates {
+            learned: vec![LearnedFor {
+                node_id: id("mac"),
+                learned: Learned {
+                    listen_port: Some(60796),
+                    ..Learned::default()
+                },
+            }],
+            ..Updates::default()
+        };
+        let (next, applied) = record(&site_dir, &stored, &learned, now)
+            .expect("recorded")
+            .expect("new to the site");
+        assert_eq!(applied.learned, vec![name("mac")]);
+        assert_eq!(
+            describe(&stored, &next),
+            vec!["~ mac: learned WireGuard port 60796".to_owned()]
+        );
+        for (machine, m) in &next.machines {
+            assert!(m.policy == stored.machines[machine].policy, "{machine}");
+        }
+        assert_eq!(rules(&next), rules(&stored));
+        // The site has it now: nothing to record
+        assert!(
+            record(&site_dir, &next, &learned, now)
+                .expect("recorded")
+                .is_none()
+        );
+
+        // A machine that left takes its rule out of the signed rule set: narrowing, signed with a
+        // new version
+        let left = Updates {
+            left: vec![id("nas")],
+            ..Updates::default()
+        };
+        let (next, applied) = record(&site_dir, &stored, &left, now)
+            .expect("recorded")
+            .expect("new to the site");
+        assert_eq!(applied.left, vec![name("nas")]);
+        assert!(rules(&next) > rules(&stored));
+        for (machine, m) in &next.machines {
+            assert!(m.policy == stored.machines[machine].policy, "{machine}");
+        }
     }
 
     #[test]

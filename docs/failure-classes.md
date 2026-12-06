@@ -421,3 +421,20 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_synchronized_clock_is_trusted_whatever_its_bound`
 
 **Not yet guarded**: reading the kernel's values, one system call on each platform beside the rule; the lab's clock scenario (17) sets whether a clock is trusted rather than reading it.
+
+## 13. The user's key signs what the user was shown
+
+**Holds**: a new version of an artifact that no change calls for is signed only by a modifying command, which lists what it signs and asks first (site.md section 7). A step that asks nothing signs only what it has to: the artifacts changed by what it records, which is narrowing (hub.md section 4).
+
+**Breaks when** a step that asks nothing calls the signing a modifying command uses, and so signs everything that command would: a command that only shows the site signs every node policy close to expiry again and pushes a new generation to every machine.
+
+**Where it holds**
+
+- A modifying command signs the artifacts its change touches and a new version of each node policy less than 7 days from expiry, lists them and asks before it saves or pushes (site.md section 7);
+- The fetch from the Hub that starts every `nett site` command signs only the artifacts its recording changed: the access rule set, when a machine that left took rules with it (hub.md section 4).
+
+**Guards**
+
+- `nett-cli:recording_the_hubs_events_signs_only_what_they_change`
+
+**Not yet guarded**: that a modifying command's listing names every artifact it signs. The listing has a line for each kind of artifact a member holds; the node policy of a machine still waiting to join, signed again close to expiry, has none, and by then the invitation it was signed for has ended.

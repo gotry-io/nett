@@ -1,8 +1,9 @@
 //! Signing (design/site.md section 7): an artifact whose content changed gets its version
-//! incremented and is re-signed; an unchanged one keeps its signature; a signed node policy less
-//! than 7 days from expiry is re-signed with a new version. Narrowing is also signed with a higher
-//! version: nodes reject older versions because versions only increase (design/mesh.md section
-//! 4.2), so replaying an old signed artifact cannot restore a narrowed permission.
+//! incremented and is re-signed; an unchanged one keeps its signature; a modifying command also
+//! re-signs, with a new version, a signed node policy less than 7 days from expiry. Narrowing is
+//! also signed with a higher version: nodes reject older versions because versions only increase
+//! (design/mesh.md section 4.2), so replaying an old signed artifact cannot restore a narrowed
+//! permission.
 
 use nett_core::id::NodeId;
 use nett_core::prefix::IpPrefix;
@@ -57,14 +58,39 @@ struct PendingInput {
     serve: Vec<ServedPort>,
 }
 
-/// Signs the artifacts in the site that changed. Machines in `force` get a new version of the node
-/// policy even if nothing changed and expiry is not near (`nett site invite`: the copy that had
-/// already expired before it was copied over).
+/// Signs for a modifying command, which lists what is signed and asks first: the artifacts in the
+/// site that changed, and a new version of every node policy close to expiry. Machines in `force`
+/// get a new version of the node policy even if nothing changed and expiry is not near (`nett site
+/// invite`: the copy that had already expired before it was copied over).
 pub fn sign(
     state: &mut State,
     recovery: &RecoveryKeyPair,
     now: Timestamp,
     force: &[NodeId],
+) -> Result<(), SiteError> {
+    sign_with(state, recovery, now, force, Some(RESIGN_BEFORE_SECS))
+}
+
+/// Signs only the artifacts in the site that changed: what recording the Hub's events needs
+/// (design/hub.md section 4), in commands that ask nothing. A node policy close to expiry keeps its
+/// signature here: the machine that runs on it checked the expiry when it accepted it, and a new
+/// version is for a modifying command to list.
+pub fn sign_changed(
+    state: &mut State,
+    recovery: &RecoveryKeyPair,
+    now: Timestamp,
+) -> Result<(), SiteError> {
+    sign_with(state, recovery, now, &[], None)
+}
+
+/// `renew_within`: an unchanged node policy closer to expiry than this many seconds gets a new
+/// version; `None` keeps every unchanged one.
+fn sign_with(
+    state: &mut State,
+    recovery: &RecoveryKeyPair,
+    now: Timestamp,
+    force: &[NodeId],
+    renew_within: Option<i64>,
 ) -> Result<(), SiteError> {
     if recovery.doc() != state.trust_anchors.recovery_key {
         return Err(SiteError::invalid(
@@ -81,7 +107,7 @@ pub fn sign(
             let keep = m.policy.as_ref().is_some_and(|p| {
                 p.input == hash
                     && !force.contains(&m.node_id)
-                    && !expiring(&p.material, now, RESIGN_BEFORE_SECS)
+                    && !renew_within.is_some_and(|within| expiring(&p.material, now, within))
             });
             if !keep {
                 let version = m.policy.as_ref().map_or(1, |p| p.version + 1);
@@ -106,7 +132,8 @@ pub fn sign(
             };
             let hash = hash_of(&input)?;
             let keep = e.policy.as_ref().is_some_and(|p| {
-                p.input == hash && !expiring_payload(&p.signed, now, RESIGN_BEFORE_SECS)
+                p.input == hash
+                    && !renew_within.is_some_and(|within| expiring_payload(&p.signed, now, within))
             });
             if !keep {
                 let version = e.policy.as_ref().map_or(1, |p| p.version + 1);
