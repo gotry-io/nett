@@ -13,7 +13,7 @@ use crate::changes::describe;
 use crate::compose::{connections, desired};
 use crate::dir::{SiteDir, new_device_ids, new_node_id};
 use crate::ops::{MachineChange, MachineOptions, NewDevice};
-use crate::sign::{RESIGN_BEFORE_SECS, expand_rules, sign};
+use crate::sign::{PAYLOAD_VALIDITY_SECS, RESIGN_BEFORE_SECS, expand_rules, sign};
 use crate::state::{NodeKeys, Part, RuleId, State};
 
 /// A directory removed with everything in it when the returned guard is dropped; keep the
@@ -575,6 +575,44 @@ fn joined(
             })
             .expect("proof"),
     }
+}
+
+/// What a modifying command signs is what it lists (design/site.md section 7). Close to expiry
+/// each member's node policy gets a new version and a line; the policy of a machine waiting to
+/// join is signed when it changes, since the token it was signed for ended 30 minutes after it was
+/// made and a new token brings a new policy
+#[test]
+fn every_policy_signed_again_before_it_expires_is_listed() {
+    let (_dir_tmp, dir) = temp_dir("renewal-listed");
+    let (site, mut state) = site(&dir);
+    let recovery = site.recovery().expect("recovery");
+    state
+        .add(
+            name("box"),
+            MachineOptions::default(),
+            new_node_id().expect("id"),
+        )
+        .expect("add");
+    awaiting(&mut state, "box");
+    let now = Timestamp::now();
+    sign(&mut state, &recovery, now, &[]).expect("signed");
+    let before = state.clone();
+    let later = Timestamp::from_unix_seconds(
+        now.unix_seconds() + PAYLOAD_VALIDITY_SECS - RESIGN_BEFORE_SECS + 60,
+    );
+    sign(&mut state, &recovery, later, &[]).expect("signed");
+    let members = ["edge-vps", "mac", "nas"];
+    assert_eq!(
+        describe(&before, &state),
+        members.map(|m| format!("~ {m}: node policy v1 -> v2, signed again before it expires"))
+    );
+    // Apart from the policies listed, the site is as it was: nothing is signed without a line
+    let mut listed = before.clone();
+    for m in members {
+        listed.machine_mut(&name(m)).expect("member").policy =
+            state.machine(&name(m)).expect("member").policy.clone();
+    }
+    assert!(state == listed, "something not listed was signed");
 }
 
 #[test]

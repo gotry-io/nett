@@ -426,15 +426,16 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: a new version of an artifact that no change calls for is signed only by a modifying command, which lists what it signs and asks first (site.md section 7). A step that asks nothing signs only what it has to: the artifacts changed by what it records, which is narrowing (hub.md section 4).
 
-**Breaks when** a step that asks nothing calls the signing a modifying command uses, and so signs everything that command would: a command that only shows the site signs every node policy close to expiry again and pushes a new generation to every machine.
+**Breaks when** a step that asks nothing calls the signing a modifying command uses, and so signs everything that command would: a command that only shows the site signs every node policy close to expiry again and pushes a new generation to every machine; when a modifying command signs an artifact the listing has no line for (the node policy of a machine waiting to join, signed again close to expiry).
 
 **Where it holds**
 
-- A modifying command signs the artifacts its change touches and a new version of each node policy less than 7 days from expiry, lists them and asks before it saves or pushes (site.md section 7);
+- A modifying command signs the artifacts its change touches and a new version of each member's node policy less than 7 days from expiry, lists them and asks before it saves or pushes; the node policy of a machine waiting to join is signed only when it changes (site.md section 7);
 - The fetch from the Hub that starts every `nett site` command signs only the artifacts its recording changed: the access rule set, when a machine that left took rules with it (hub.md section 4).
 
 **Guards**
 
 - `nett-cli:recording_the_hubs_events_signs_only_what_they_change`
+- `nett-site:every_policy_signed_again_before_it_expires_is_listed`
 
-**Not yet guarded**: that a modifying command's listing names every artifact it signs. The listing has a line for each kind of artifact a member holds; the node policy of a machine still waiting to join, signed again close to expiry, has none, and by then the invitation it was signed for has ended.
+**Not yet guarded**: the line of a kind of signed artifact added later. The listing compares each kind it knows, and each kind signed today has its line; a new kind needs one, with a test like the one above that the site is otherwise as it was.

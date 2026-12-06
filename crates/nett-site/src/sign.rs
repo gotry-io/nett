@@ -1,9 +1,9 @@
 //! Signing (design/site.md section 7): an artifact whose content changed gets its version
 //! incremented and is re-signed; an unchanged one keeps its signature; a modifying command also
-//! re-signs, with a new version, a signed node policy less than 7 days from expiry. Narrowing is
-//! also signed with a higher version: nodes reject older versions because versions only increase
-//! (design/mesh.md section 4.2), so replaying an old signed artifact cannot restore a narrowed
-//! permission.
+//! re-signs, with a new version, a member's signed node policy less than 7 days from expiry.
+//! Narrowing is also signed with a higher version: nodes reject older versions because versions
+//! only increase (design/mesh.md section 4.2), so replaying an old signed artifact cannot restore
+//! a narrowed permission.
 
 use nett_core::id::NodeId;
 use nett_core::prefix::IpPrefix;
@@ -16,7 +16,6 @@ use nett_trust::payload::{
     MAX_RULE_PREFIXES, MeshAddresses, Module, NodeAddresses, NodePolicy, Payload, PayloadDoc, Role,
     RuleAction, ServedPort,
 };
-use nett_trust::signed::SignedPayload;
 use nett_trust::signing::{EnrollmentKeyPair, RecoveryKeyPair};
 use serde::Serialize;
 
@@ -25,7 +24,7 @@ use crate::state::{Machine, NodeKeys, Part, Selector, SignedPolicy, SignedVersio
 
 /// Expiry time of a signed payload: 30 days after generation (design/local-signing.md section 5).
 pub const PAYLOAD_VALIDITY_SECS: i64 = 30 * 24 * 3600;
-/// A signed node policy closer to expiry than this is re-signed with a new version.
+/// A member's signed node policy closer to expiry than this is re-signed with a new version.
 pub const RESIGN_BEFORE_SECS: i64 = 7 * 24 * 3600;
 
 /// Inputs that generate the node policy and admission proof; when their hash is unchanged, the
@@ -59,9 +58,9 @@ struct PendingInput {
 }
 
 /// Signs for a modifying command, which lists what is signed and asks first: the artifacts in the
-/// site that changed, and a new version of every node policy close to expiry. Machines in `force`
-/// get a new version of the node policy even if nothing changed and expiry is not near (`nett site
-/// invite`: the copy that had already expired before it was copied over).
+/// site that changed, and a new version of every member's node policy close to expiry. Machines in
+/// `force` get a new version of the node policy even if nothing changed and expiry is not near
+/// (`nett site invite`: the copy that had already expired before it was copied over).
 pub fn sign(
     state: &mut State,
     recovery: &RecoveryKeyPair,
@@ -83,8 +82,8 @@ pub fn sign_changed(
     sign_with(state, recovery, now, &[], None)
 }
 
-/// `renew_within`: an unchanged node policy closer to expiry than this many seconds gets a new
-/// version; `None` keeps every unchanged one.
+/// `renew_within`: a member's unchanged node policy closer to expiry than this many seconds gets a
+/// new version; `None` keeps every unchanged one.
 fn sign_with(
     state: &mut State,
     recovery: &RecoveryKeyPair,
@@ -119,7 +118,9 @@ fn sign_with(
             }
         } else if let Some(e) = &m.enrollment {
             // Waiting to join: the policy carries the enrollment public key, and the admission
-            // proof is signed by the machine when it joins (design/hub.md section 6)
+            // proof is signed by the machine when it joins (design/hub.md section 6). It is signed
+            // again only when it changes: the token it was signed for lasts 30 minutes, and a new
+            // token changes the enrollment key
             let input = PendingInput {
                 enrollment_key: e.public_key,
                 roles: roles(m, gateway),
@@ -131,10 +132,7 @@ fn sign_with(
                 serve: m.serve.clone(),
             };
             let hash = hash_of(&input)?;
-            let keep = e.policy.as_ref().is_some_and(|p| {
-                p.input == hash
-                    && !renew_within.is_some_and(|within| expiring_payload(&p.signed, now, within))
-            });
+            let keep = e.policy.as_ref().is_some_and(|p| p.input == hash);
             if !keep {
                 let version = e.policy.as_ref().map_or(1, |p| p.version + 1);
                 let signed = recovery
@@ -325,12 +323,8 @@ fn sign_node(
 }
 
 /// The signed node policy expires within `within` seconds (or its expiry time cannot be read).
-pub fn expiring(material: &AdmissionMaterial, now: Timestamp, within: i64) -> bool {
-    expiring_payload(&material.policy, now, within)
-}
-
-fn expiring_payload(signed: &SignedPayload, now: Timestamp, within: i64) -> bool {
-    Payload::parse(&signed.payload).map_or(true, |p| {
+fn expiring(material: &AdmissionMaterial, now: Timestamp, within: i64) -> bool {
+    Payload::parse(&material.policy.payload).map_or(true, |p| {
         p.expires_at().unix_seconds() < now.unix_seconds() + within
     })
 }

@@ -8,6 +8,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   command, which lists it and asks first. Every `nett site` command, `nett site status` too, signed
   it while recording what happened on the Hub, without listing it or asking, and pushed a new
   generation to every machine.
+- The node policy of a machine waiting to join is signed again only when it changes, as with the new
+  token `nett site invite` prints. Less than 7 days before it expired, a modifying command signed it
+  again without a line in its listing, for a token that had ended 30 minutes after it was made.
 
 ## [0.12.1] - 2026-12-01
 
