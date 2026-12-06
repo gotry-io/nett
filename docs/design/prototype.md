@@ -186,7 +186,7 @@ The gate passes when items 1-22 all reach their criteria (for items that only re
 
 Filled in while the gate is in progress: one row per scenario, giving nett's and Tailscale's measured values, whether it passed, the environment (machine specifications, kernel version, network type, Tailscale version and configuration), and the design changes made as a result.
 
-**Conclusion: the gate passes.** Items 1-21 reach their criteria; item 22 reaches its criteria on paths of 1 Gbps and below, while the full-speed comparison of direct paths across the public internet and the 1 vCPU relay's maximum forwarding throughput were not measured and are left to M1 acceptance (roadmap M1); item 23 is recorded.
+**Conclusion: the gate passes.** Items 1-21 reach their criteria; item 22 reaches its criteria on paths of 1 Gbps and below; the full-speed comparison of direct paths across the public internet and the 1 vCPU relay's maximum forwarding throughput were not measured in lab B, whose public paths carry less than a relay or a data plane can, and M1 acceptance takes lab A's figures for them (roadmap M1); item 23 is recorded.
 
 | # | nett measured | Tailscale | Conclusion | Environment |
 |---|---|---|---|---|

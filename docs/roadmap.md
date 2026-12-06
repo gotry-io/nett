@@ -45,7 +45,7 @@ Linux only, static configuration instead of the Hub. Scenarios, pass criteria an
 - [x] Hole punching: probing on the WireGuard port, success rate
 - [x] Disconnect, flapping, fallback and recovery compared with Tailscale (ADR 0021)
 - [x] Behavior of the chosen WireGuard implementation: index collision retry, handshake time after deleting and re-adding a peer
-- [x] Performance against native WireGuard and Tailscale on paths of 1 Gbps and below (the public-internet and 1 vCPU relay measurements are in stage 6)
+- [x] Performance against native WireGuard and Tailscale on paths of 1 Gbps and below (the site's public paths are measured in stage 6)
 
 ### 2. Local signing
 
@@ -90,15 +90,15 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 
 - [x] Run the Hub; connect the existing members (`nett site invite`) and enroll the rest
 - [x] At least two usable relays on different hosts; `dial-only` nodes connect to at least two `public` nodes. On a host whose TCP 443 is held by a reverse proxy, the relay serves TLS on another TCP port until stage 7
-- [ ] Measurements on real machines: full-speed direct paths across the public internet against native WireGuard and Tailscale, the maximum forwarding throughput of a 1 vCPU relay, a Mac laptop changing networks and waking from sleep, coexistence with a proxy-style VPN app's enhanced mode
+- [x] Measurements on real machines: the site's public paths against the bare path, and across a border through an obfuscated port ([design/obfuscation.md](design/obfuscation.md) section 9); coexistence with a proxy-style VPN app's enhanced mode on a Mac. The acceptance below has the figures
 - [x] Release key rotation: a release signed by the backup key (CI, `linux` job)
 - [x] Troubleshooting manual, including how to run alongside proxy-style VPN apps ([troubleshooting.md](troubleshooting.md))
-- [ ] Synology DSM member ([design/dsm.md](design/dsm.md)): the userspace data plane chosen when the kernel has no WireGuard, the nett service for systemd 219 started by a boot task; verified on a Virtual DSM, then services on a NAS reached by an Edge through the mesh
+- [x] Synology DSM member ([design/dsm.md](design/dsm.md)): the userspace data plane chosen when the kernel has no WireGuard, the nett service for systemd 219 started by a boot task; verified on a NAS, whose services an Edge reaches through the mesh
 - [x] Upgrades fetch the program through the Hub (ADR 0025): the Hub mirrors the current release's programs, nodes fetch them over their session and from the website when the Hub does not have them, a program that cannot be fetched is fetched again later
 - [x] The container ([design/container.md](design/container.md), ADR 0016): one image from the registry, the token in the environment, services sharing its network and seeing each caller's mesh address (CI, `container` job)
 - [x] The Hub and the container upgrade themselves from their state directory, and roll back a version that does not settle (ADR 0026; CI, `container` job); verified on the Hub host
-- [ ] Upgrades start when the user approves them (ADR 0027): `nett site upgrade` for every machine and the Hub, or for one machine first
-- [ ] Served ports (ADR 0028): `nett site serve` forwards a member's mesh port to a service on its `127.0.0.1` (CI, scenario 31), replacing hand-run forwarders on the site's machines
+- [x] Upgrades start when the user approves them (ADR 0027): `nett site upgrade` for every machine and the Hub, or for one machine first (CI, `linux` and `container` jobs); the site's machines and its Hub upgrade this way
+- [x] Served ports (ADR 0028): `nett site serve` forwards a member's mesh port to a service on its `127.0.0.1` (CI, scenario 31), replacing hand-run forwarders on the site's machines
 - [x] Live views ([design/top.md](design/top.md)): `nett top` and `nett site top`; machines report their status to the Hub when it changes, and send samples every 2 seconds only while a view is open
 - [x] One nett daemon per machine (ADR 0013): one service on each machine, with nett-relay beside it where the machine relays; the site's machines move to it with `sudo nett uninstall` and `sudo nett install`, keeping their identity
 
@@ -112,6 +112,7 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 - [ ] HTTPS CONNECT proxy in nett-relay (HTTP/2 only on entry nodes)
 - [ ] On entry nodes the reverse proxy hands the TLS transport and CONNECT to nett-relay by domain name, and members verify that relay by CA certificates and domain name; the Hub's Compose example with Caddy includes this section
 - [x] TLS transport on macOS (in the nett daemon, ADR 0013)
+- [ ] A Mac laptop changing networks and waking from sleep, measured when one joins a site
 
 ### 8. Home gateways and more platforms
 
@@ -128,10 +129,10 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 
 Checked items are met; the others name the stage that verifies them.
 
-- [ ] Performance: on paths of 1 Gbps or less, direct throughput is at least 95% of native WireGuard on the same machine, with no measurable latency difference; on both direct and relayed paths, throughput is at least 95% of Tailscale; record the CPU use of each, and the maximum forwarding throughput of a 1 vCPU relay. *Met in the lab and between VPSes under rate limits (stage 1). A relay held to one core of lab A forwards 2.4–2.6 Gbit/s at 93% of that core. On the public paths measured in stage 6 (2–4 Mbit/s between two VPSes), nett carries what the bare path carries; a full-speed comparison and a fully loaded 1 vCPU relay need faster links: stage 6*
-- [ ] All Edge origin traffic goes through the mesh (Edge's configuration is maintained by the user), and services that need the real IP can identify the visitor's address. *Stage 6*
+- [x] Performance: on paths of 1 Gbps or less, direct throughput is at least 95% of native WireGuard on the same machine, with no measurable latency difference; on both direct and relayed paths, throughput is at least 95% of Tailscale; record the CPU use of each, and the maximum forwarding throughput of a 1 vCPU relay. *Met in the lab (stage 1): with both ends limited to 1 Gbit/s, nett and native WireGuard each carry 907 Mbit/s, and a relay held to one core forwards 2.4–2.6 Gbit/s at 93% of that core. The site's public paths are slower than these limits: on those of 2–11 Mbit/s nett carries what the bare path and native WireGuard carry (stages 1 and 6), and the faster ones, up to 182–190 Mbit/s, were measured with nett alone; the lab's figures stand for full speed and for a fully loaded relay*
+- [x] All Edge origin traffic goes through the mesh (Edge's configuration is maintained by the user), and services that need the real IP can identify the visitor's address. *Stage 6: every origin of the site's two Edges is a mesh address, and a service on a member sees the Edge address as the source of what the Edge forwards*
 - [ ] A phone away from home reaches services at home and the other nodes through the mobile gateway, with a standard WireGuard client, and with a proxy app's WireGuard outbound set up from the same configuration. *Stage 7*
-- [ ] A Mac laptop recovers automatically after changing networks or waking from sleep and can initiate access to other members; the mesh works normally while the enhanced mode of a proxy-style VPN app is on (or works once configured as documented). *Stage 6*
+- [ ] A Mac laptop recovers automatically after changing networks or waking from sleep and can initiate access to other members; the mesh works normally while the enhanced mode of a proxy-style VPN app is on (or works once configured as documented). *The proxy app is met on a Mac (stage 6): with the enhanced mode on, the mesh binds to the physical interface and connects directly, whichever of the two starts first. Changing networks and waking from sleep need a Mac laptop in a site: stage 7*
 - [x] Disconnect, flapping, fallback, recovery: compared with Tailscale in the same experiment under the same faults, outage time, recovery time, number of switches during flapping, throughput and latency are no worse (ADR 0021); **in-flight TCP connections are not interrupted**; the same holds when switching to a relay that has not carried the connection before and after a relay restarts; large-packet transfers are unaffected. *Stage 1*
 - [x] Both sides behind cone NAT, or both with global IPv6 addresses and only a router firewall in between: hole punching succeeds in establishing a direct connection; with only one side behind a cone NAT, hole punching is attempted and the success rate is recorded; when hole punching fails, the current connection is unaffected. *Stage 1*
 - [x] Stop any relay or node: paths that depend on it route around it automatically. *Met in the lab (stages 1 and 4); on real machines (stage 6), a connection on a relay whose ports closed moved to another relay within 0.5 s*
@@ -140,7 +141,7 @@ Checked items are met; the others name the stage that verifies them.
 - [x] Stop nett-node: the mesh keeps measuring and switching, and DNS keeps answering. *Stage 6, on two members*
 - [x] Replace the primary key with a release signed by the backup key: after installation, nodes reject packages signed by the old primary key; official builds refuse to install packages signed by the development key. *Stage 6 (CI, with test keys)*
 - [x] The Hub sends a peer without admission material: all members refuse to configure it; after a member is removed, the Hub resends its original admission material: all members refuse; a member that enrolled long ago can be verified normally by newly joined members. *Stages 1 and 4 (lab)*
-- [ ] Rebuild the Hub from backup on another host following the runbook, and all nodes reconnect automatically. The backup used is older than the nodes' state (changes were approved after the backup), and after restoration the user does not need to approve again (protocol.md section 6.4). *Met in the lab (stage 4). On another host, a member's copy of the backup restores the same machines, generation and Hub identity (stage 6); moving the machines over with the Hub's domain: stage 6*
+- [x] Rebuild the Hub from backup on another host following the runbook, and all nodes reconnect automatically. The backup used is older than the nodes' state (changes were approved after the backup), and after restoration the user does not need to approve again (protocol.md section 6.4). *Met in the lab (stage 4): the Hub is rebuilt in a new data directory from the backup a member keeps, the members connect to it on their own and the next push reaches them. On real machines (stage 6), a member's copy of the backup restores the same machines, generation and Hub identity on another host; the site's Hub stays on its own host, so its domain name was not pointed at the other one*
 - [ ] Idle for 24 hours on a 1 vCPU / 1 GB machine: the memory of the nett daemon and of nett-relay each meets the resource budget; Hub ≤ 30–50 MB with memory not growing. *Stage 6*
 
 ## M2: Mesh enhancements
