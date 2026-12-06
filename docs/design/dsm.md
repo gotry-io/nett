@@ -28,7 +28,7 @@ The design rests on these properties of DSM 7 (7.4 is the reference; section 10 
 - DSM's firewall filters traffic on every interface, a TUN interface included, and DSM rewrites the whole iptables filter table when its settings change and when containers start or stop;
 - DSM loads the kernel's TUN driver (`/lib/modules/tun.ko`) only for packages that need it, such as Virtual Machine Manager, so at boot it can come after nett, or never;
 - The journal is kept in memory only (`Storage=volatile`) and is small: the log of a boot is gone within minutes. A data plane failure stays visible in `nett status` and `nett site status` while it lasts (mesh.md section 15);
-- Volumes survive DSM updates; for custom files under `/etc` and `/usr/local`, section 10 measures it.
+- Volumes survive DSM updates, and so did `/etc/nett`, the program under `/usr/local` and the boot task across an update of DSM 7.4.1 (section 10).
 
 ## 4. Installation
 
@@ -74,7 +74,7 @@ As on Linux (release.md section 7): nett-node verifies the release, replaces `/u
 
 ## 9. DSM's firewall
 
-DSM's firewall applies to `nett0`. When it drops what the mesh lets in, other members see the NAS as unreachable, the same as a host firewall on Linux that denies incoming connections (troubleshooting.md). nett does not change DSM's firewall settings: `nett doctor` and `sudo nett install` read them from `/usr/syno/etc/firewall.d/` and say when they are in the way and which rule to add in Control Panel → Security → Firewall.
+DSM's firewall applies to `nett0`. When it drops what the mesh lets in, other members see the NAS as unreachable, the same as a host firewall on Linux that denies incoming connections (troubleshooting.md). nett leaves DSM's firewall to the user: it neither changes nor reads its settings, and the user adds an allow rule for the mesh prefixes in Control Panel → Security → Firewall (troubleshooting.md). Tailscale does the same on DSM: its guide for Synology, as validated on 2026-01-05, has the user add a rule for its address range and does nothing to the firewall itself.
 
 ## 10. Verification
 
@@ -82,10 +82,12 @@ DSM's firewall applies to `nett0`. When it drops what the mesh lets in, other me
 |---|---|---|
 | Unit tests | Preparing TUN (nothing to do, load the driver, create the device, stop when it still does not open); the choice of data plane (a missing WireGuard family means userspace, any other failure stays an error); the DSM unit contains only directives systemd 219 implements, from a list taken from its source, and the units for current systemd fail that check; the DSM unit's capability set and read-only view; the boot task's command and how the task list is read | CI |
 | Lab scenarios | The userspace data plane runs the lab scenarios (userspace.md section 8) | Linux, CI |
-| Virtual DSM | Install from a published release; reboot; the bounded capability set in `/proc/<pid>/status`; routes on `nett0` stay after setup; DSM's firewall with and without an allow rule; two upgrades in a row; a DSM update: what remains of the program, the unit, the boot task and `/etc/nett`; uninstall, then leave, leaves nothing; idle private memory and PSS of the nett daemon (hard rule 14); throughput to another member | A Virtual DSM on Synology hardware |
+| On a NAS | Installing a published release; a restart of the NAS: the boot task prepares TUN and starts the service; the bounded capability set in `/proc/<pid>/status`; routes on `nett0` stay after setup; DSM's firewall on with no rules; upgrades in a row through the Hub; an update of DSM 7.4.1: `/etc/nett`, the program and the boot task remain, and the mesh address is back within a minute of the volumes; uninstall, which leaves `/etc/nett` alone, and install again; idle private memory and PSS of the nett daemon after days of running (hard rule 14); services on the NAS reached by an Edge through the mesh, which see the Edge address | A NAS on DSM 7.4.1 (Linux 4.4, x86_64) |
 
 ## 11. Open questions
 
 | Question | Notes |
 |---|---|
-| Where the identity lives | `/etc/nett`, as on Linux, unless the DSM update in section 10 removes it; then it moves to a volume, which DSM updates leave alone |
+| An upgrade to a later DSM version | An update within DSM 7.4.1 kept `/etc/nett` (section 10). Should a version upgrade remove it, the identity moves to a volume, which DSM updates leave alone |
+| DSM's firewall when it denies what no rule allows | Not measured: the firewall of the NAS in section 10 allows what no rule matches. Section 9 follows from DSM's firewall applying to every interface (section 3) |
+| `sudo nett leave` on DSM | It is the Linux code, which CI runs, and it deletes the boot task as `sudo nett uninstall` does, which section 10 ran; it has not run on a NAS |
