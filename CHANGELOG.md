@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-07
+
 - A node policy less than 7 days from expiry is signed again only by a modifying `nett site`
   command, which lists it and asks first. Every `nett site` command, `nett site status` too, signed
   it while recording what happened on the Hub, without listing it or asking, and pushed a new
