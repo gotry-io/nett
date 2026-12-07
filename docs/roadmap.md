@@ -18,8 +18,8 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 | M1 | 3. Userspace data plane and the macOS native member | Done |
 | M1 | 4. Hub | Done; several signing devices are stage 9 |
 | M1 | 5. Names and diagnostics | Done |
-| M1 | 6. A real site on the Hub | **Current** |
-| M1 | 7. Phones and restricted networks | To do |
+| M1 | 6. A real site on the Hub | Done; a Mac laptop changing networks and waking from sleep is stage 7 |
+| M1 | 7. Phones and restricted networks | **Current** |
 | M1 | 8. Home gateways and more platforms | To do |
 | M1 | 9. Several signing devices | To do |
 | M2 | Mesh enhancements | Directions |
@@ -142,7 +142,7 @@ Checked items are met; the others name the stage that verifies them.
 - [x] Replace the primary key with a release signed by the backup key: after installation, nodes reject packages signed by the old primary key; official builds refuse to install packages signed by the development key. *Stage 6 (CI, with test keys)*
 - [x] The Hub sends a peer without admission material: all members refuse to configure it; after a member is removed, the Hub resends its original admission material: all members refuse; a member that enrolled long ago can be verified normally by newly joined members. *Stages 1 and 4 (lab)*
 - [x] Rebuild the Hub from backup on another host following the runbook, and all nodes reconnect automatically. The backup used is older than the nodes' state (changes were approved after the backup), and after restoration the user does not need to approve again (protocol.md section 6.4). *Met in the lab (stage 4): the Hub is rebuilt in a new data directory from the backup a member keeps, the members connect to it on their own and the next push reaches them. On real machines (stage 6), a member's copy of the backup restores the same machines, generation and Hub identity on another host; the site's Hub stays on its own host, so its domain name was not pointed at the other one*
-- [ ] Idle for 24 hours on a 1 vCPU / 1 GB machine: the memory of the nett daemon and of nett-relay each meets the resource budget; Hub ≤ 30–50 MB with memory not growing. *Stage 6*
+- [x] Idle for 24 hours on a 1 vCPU / 1 GB machine: the memory of the nett daemon and of nett-relay each meets the resource budget; Hub ≤ 30–50 MB with memory not growing. *Stage 6: a 1 vCPU / 1 GB machine of the site that runs a relay, under the site's ordinary traffic, read every 10 minutes from 6.6 to 24.3 hours after it started: the nett daemon holds 1.9 MB of private memory and nett-relay 1.2 MB, level throughout, and their PSS adds up to 9.4–9.6 MB. The Hub, on another machine and read over the same hours, holds 4.9–5.7 MB of private memory and 10.8–12.8 MB of RSS, and does not grow*
 
 ## M2: Mesh enhancements
 
