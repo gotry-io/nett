@@ -81,6 +81,47 @@ async fn expired_link_code_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+/// JSON that parses itself again at every layer: the key is the one serde_json gives a raw value it
+/// buffers, and the string under it holds the next layer under 120 arrays, inside the parser's
+/// depth limit each time.
+fn nested_without_bound(layers: usize) -> String {
+    let mut inner = "1".to_owned();
+    for _ in 0..layers {
+        let text = format!("{}{inner}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        inner = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    inner
+}
+
+/// The link route parses its request before it looks at the link code, so anyone who reaches the
+/// Hub can send it this. A parser that follows the layers without counting them overflows the
+/// stack, which ends the process.
+#[tokio::test]
+async fn a_link_request_nested_without_bound_is_refused() {
+    let (_dir_tmp, dir) = temp_dir("link-nested");
+    let (_site, state) = site(&dir.join("site"));
+    let app = nett_hub::api::router(hub(&dir, URL).await);
+    let secret = serde_json::to_string(&nett_proto::token::Bytes32(SECRET)).expect("secret");
+    let body = format!(
+        r#"{{"secret":{secret},"trust_anchors":{}}}"#,
+        nested_without_bound(200)
+    );
+    let (status, _) = call(&app, "POST", "/api/v1/link", None, body.into_bytes()).await;
+    assert!(status.is_client_error(), "{status}");
+    // The Hub still answers, and the link code is unused
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/v1/link",
+        None,
+        link_body(SECRET, &state),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn site_routes_need_the_owner_token() {
     let (_hub, app, token, _site, state, _linked_tmp) = linked("token", URL).await;

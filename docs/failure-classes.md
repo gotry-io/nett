@@ -270,7 +270,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: configuration and files are validated at the boundary, against what the machine itself uses, before anything acts on them.
 
-**Breaks when** a value is valid on its own but collides with something nett uses (a port); a release starts reserving a port a site already gives a machine, and the machine then rejects the desired state it saved and starts without its mesh; or a file is checked and then opened, so what is opened is not what was checked.
+**Breaks when** a value is valid on its own but collides with something nett uses (a port); a release starts reserving a port a site already gives a machine, and the machine then rejects the desired state it saved and starts without its mesh; a file is checked and then opened, so what is opened is not what was checked; or a parser reads a value nested inside its input again without counting it against its depth limit, so a request anyone can send overflows the stack and ends the process.
 
 **Where it holds**
 
@@ -278,7 +278,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `sudo nett install`, running as root, opens the desired state from the user's directory without following links or blocking, and checks the file it opened;
 - The target names of a release manifest are checked before the Hub names files after them, and the version and target a node asks for are only compared with what the Hub holds, never used as a path (release.md section 7);
 - A TLS connection nett-relay hands to the relay in the daemon gets nothing forwarded and no answer until an authenticated probe identifies its member, and nett-relay closes one the relay has not answered within 30 seconds (mesh.md section 5.3);
-- Every datagram on a machine's obfuscated port is opened with its key before WireGuard or the mesh reads it, and what does not open, a replay among it, gets no answer; which port a peer is answered through is learned only from a packet WireGuard authenticated, so a forged source address moves no peer's replies between the ports (userspace.md section 4.1).
+- Every datagram on a machine's obfuscated port is opened with its key before WireGuard or the mesh reads it, and what does not open, a replay among it, gets no answer; which port a peer is answered through is learned only from a packet WireGuard authenticated, so a forged source address moves no peer's replies between the ports (userspace.md section 4.1);
+- JSON from outside is bounded in size before it is parsed and in depth while it is: the link request, which the Hub parses before it looks at the link code, a machine's status report and signed payloads go through one parser whose depth limit counts every level, those of a value it reads again included (hub.md sections 3.1 and 5, auth.md section 10.5).
 
 **Guards**
 
@@ -291,6 +292,9 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-relay:a_handed_over_tls_connection_authenticates_and_carries_its_member`
 - `nett-mesh:an_obfuscated_port_carries_the_tunnel_wrapped_both_ways`
 - `nett-mesh:an_obfuscated_port_carries_the_tunnel_and_the_probes`
+- `nett-hub:a_link_request_nested_without_bound_is_refused`
+
+**Not yet guarded**: a machine's status report and a signed payload nested the same way. They reach the one build of the parser the Hub links, so the link request's guard fails for them too when that parser stops counting the levels of a nested value.
 
 ## 8. Output says what happened and what to do
 

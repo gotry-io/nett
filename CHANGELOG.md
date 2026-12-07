@@ -11,6 +11,13 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 - The node policy of a machine waiting to join is signed again only when it changes, as with the new
   token `nett site invite` prints. Less than 7 days before it expired, a modifying command signed it
   again without a line in its listing, for a token that had ended 30 minutes after it was made.
+- The Hub refuses JSON nested to overflow its stack. serde_json up to 1.0.156 read a value nested
+  inside a string again without counting it against its depth limit (RUSTSEC-2026-0650), and the
+  Hub parses a link request before it looks at the link code: one request of about 130 KB from
+  anyone who reached the Hub's address ended the Hub, which its service then started again. The
+  same parser reads the status a machine of the site reports. The mesh kept working meanwhile;
+  changes to the site and machines joining waited for the Hub. `nett` is built without that part of
+  serde_json.
 
 ## [0.12.1] - 2026-12-01
 
