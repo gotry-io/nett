@@ -9,12 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Extension;
-use axum::extract::connect_info::Connected;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State as AxumState};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse as _, Response};
-use axum::serve::IncomingStream;
 use nett_core::id::NodeId;
 use nett_proto::frame::{self, Reassembler};
 use nett_proto::noise::{MAX_MESSAGE, Responder, Transport};
@@ -28,7 +26,6 @@ use prost::Message as _;
 
 use crate::hub::{EnrollError, Hub};
 use crate::now;
-use crate::tls::TlsListener;
 
 /// Handshake time limit.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,22 +74,9 @@ impl Budget {
     }
 }
 
-/// The peer address of a connection: recorded by axum when `serve` uses
-/// `into_make_service_with_connect_info::<Peer>()`.
+/// The peer address of a connection, which the listener adds to the connection's request.
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
-
-impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        Self(*stream.remote_addr())
-    }
-}
-
-impl Connected<IncomingStream<'_, TlsListener>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, TlsListener>) -> Self {
-        Self(*stream.remote_addr())
-    }
-}
 
 /// The node gateway (design/protocol.md): a WebSocket carrying Noise IK and Protobuf messages.
 /// Nodes authenticate with their identity key inside the Noise handshake, not with a token.

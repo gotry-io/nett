@@ -19,6 +19,10 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 futures-util.workspace = true
+# The Hub's own listener sets the connection limits (design/hub.md section 4); both are what axum
+# is built on
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["service"] }
 lexopt.workspace = true
 nett-core.workspace = true
 nett-mesh.workspace = true

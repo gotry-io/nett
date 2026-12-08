@@ -458,7 +458,7 @@ async fn serve(
             tracing::info!("Hub stopping");
         }
     };
-    nett_hub::serve(listener, acceptor, hub.clone(), shutdown).await?;
+    nett_hub::serve(listener, acceptor, hub.clone(), shutdown).await;
     let upgrade_to = upgrading
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

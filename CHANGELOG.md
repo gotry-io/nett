@@ -4,6 +4,15 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- The Hub handles 128 connections at a time besides the machines' sessions and closes one more as
+  it accepts it. A connection carries one request, whose head is at most 16 KiB and arrives within
+  30 seconds. The Hub kept any number of connections open for as long as their senders liked, each
+  with up to 400 KB of unfinished request head: 300 of them held 130 MB, more than the 128 MB its
+  service allows, so anyone who reached the Hub's port without a reverse proxy in front of it
+  could have it killed. Where the Hub terminates TLS itself, a connection that did not start its
+  handshake held up every other connection for 10 seconds, and a stopping Hub waited for such
+  connections without limit; a handshake now runs beside the others, and the requests being
+  answered get 5 seconds to finish.
 - The Hub takes a link request of at most 64 KiB, reads 4 of them at a time, waits 10 seconds for
   each, and checks the owner token before it reads a request's body. It read up to 4 MiB of any
   request before it looked at the link code or the token, and a link request of that size took

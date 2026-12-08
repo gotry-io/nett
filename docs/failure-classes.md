@@ -174,7 +174,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every wait has a total time limit, and a backoff starts over once things work again; a transfer whose length depends on the link instead stops when it makes no progress, and holds up nothing while it runs. A slow disk, a slow client or a flood never stalls forwarding or a server: costly work runs off the loop, and floods are capped per source before it. A process that stops lets its sessions finish and record their end.
 
-**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a request anyone can send is kept however many arrive and however slowly; a reconnect wait only grows; a command reports done while the service is still exiting; a server exits under its long-lived connections.
+**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a reconnect wait only grows; a command reports done while the service is still exiting; a server exits under its long-lived connections.
 
 **Where it holds**
 
@@ -182,7 +182,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The relay shares the nett daemon's runtime (ADR 0032): what the daemon does as it stops that waits (joining the local sockets' threads, which wait out their poll, and stopping the mesh's thread) runs on blocking threads, and the relay stops last, so a restart interrupts the connections through it only for the restart itself;
 - The local socket gives each request and the input after it a total time limit (status.md section 4);
 - The userspace data plane caps handshake messages per source and in total before the session layer (userspace.md section 4.1);
-- The Hub reads a few link requests at a time, each within a time limit (hub.md section 4, protocol.md section 11);
+- The Hub handles a bounded number of connections, each in a task of its own off the loop that accepts them, with a time limit on its TLS handshake and on its request head; a connection carries one request, so none is kept open idle; the Hub reads a few link requests at a time, each within a time limit; and when it stops, a connection that has sent nothing ends and the requests being answered get a bounded time (hub.md sections 4 and 8, protocol.md section 11);
 - nett-node's reconnect wait starts over after a session that outlasted the longest wait (protocol.md section 8);
 - nett-node runs on a thread of its own in the nett daemon: a panic there ends that run only, the mesh keeps working, and nett-node starts again after 5 seconds; stopping the service ends it and the wait before its next run (ADR 0013);
 - A program download is abandoned after 60 seconds without data, from the Hub or the website, and runs in its own task beside the session (release.md section 7);
@@ -197,6 +197,11 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_slow_client_cannot_hold_the_socket_past_the_time_limit`
 - `nett-mesh:handshake_floods_are_capped_per_source_and_in_total`
 - `nett-mesh:over_budget_handshakes_get_no_response`
+- `nett-hub:a_connection_that_says_nothing_holds_up_no_other`
+- `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
+- `nett-hub:a_request_head_that_does_not_arrive_ends_the_connection`
+- `nett-hub:a_connection_carries_one_request`
+- `nett-hub:stopping_does_not_wait_for_a_connection_that_says_nothing`
 - `nett-hub:link_requests_over_the_count_limit_are_refused`
 - `nett-hub:a_link_request_that_does_not_arrive_is_given_up`
 - `nett-node:reconnecting_starts_over_after_a_lasting_session`
@@ -283,7 +288,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A TLS connection nett-relay hands to the relay in the daemon gets nothing forwarded and no answer until an authenticated probe identifies its member, and nett-relay closes one the relay has not answered within 30 seconds (mesh.md section 5.3);
 - Every datagram on a machine's obfuscated port is opened with its key before WireGuard or the mesh reads it, and what does not open, a replay among it, gets no answer; which port a peer is answered through is learned only from a packet WireGuard authenticated, so a forged source address moves no peer's replies between the ports (userspace.md section 4.1);
 - JSON from outside is bounded in size before it is parsed and in depth while it is: the link request, which the Hub parses before it looks at the link code, a machine's status report and signed payloads go through one parser whose depth limit counts every level, those of a value it reads again included (hub.md sections 3.1 and 5, auth.md section 10.5);
-- What the Hub reads before it knows the sender is as large as that request gets: a link request is at most 64 KiB, and on every other route the Hub checks the owner token, which is in the headers, before it reads the body (hub.md section 4, protocol.md section 11).
+- What the Hub reads before it knows the sender is as large as that request gets: a request head is at most 16 KiB, a link request at most 64 KiB, and on every other route the Hub checks the owner token, which is in the headers, before it reads the body (hub.md section 4, protocol.md section 11).
 
 **Guards**
 
@@ -297,6 +302,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:an_obfuscated_port_carries_the_tunnel_wrapped_both_ways`
 - `nett-mesh:an_obfuscated_port_carries_the_tunnel_and_the_probes`
 - `nett-hub:a_link_request_nested_without_bound_is_refused`
+- `nett-hub:a_request_head_over_the_size_limit_is_refused`
 - `nett-hub:a_link_request_over_the_size_limit_is_refused_unparsed`
 - `nett-hub:a_site_request_without_the_token_is_refused_before_its_body_is_read`
 

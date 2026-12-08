@@ -266,9 +266,7 @@ pub async fn serve_until(
     )
     .expect("tls");
     let task = tokio::spawn(async move {
-        nett_hub::serve(listener, Some(acceptor), hub, stop)
-            .await
-            .expect("the Hub serves");
+        nett_hub::serve(listener, Some(acceptor), hub, stop).await;
     });
     (format!("https://127.0.0.1:{port}"), task)
 }

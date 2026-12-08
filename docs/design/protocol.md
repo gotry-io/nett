@@ -247,6 +247,7 @@ message Task {
 
 | Item | Hub-side limit |
 |---|---|
+| Connections | 128 handled at a time besides the node sessions; one more is closed as it is accepted. A connection carries one request, whose head is at most 16 KiB and arrives within 30 seconds; where the Hub terminates TLS, the handshake takes at most 10 seconds (hub.md section 4) |
 | Node connections | 256 at a time, the site's member limit; more are refused with HTTP 503 before the WebSocket upgrade |
 | Handshakes in progress | 16 at a time, each within 10 seconds; more are closed without a reply |
 | Link requests | 4 read at a time, each at most 64 KiB and within 10 seconds; a larger one is refused with HTTP 413 before it is parsed, and one more with HTTP 503 before its body is read (hub.md section 4) |
