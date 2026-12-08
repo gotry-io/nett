@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
@@ -15,14 +16,14 @@ use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_core::transport::CertFingerprint;
-use nett_mesh::config::{DesiredMeshDoc, MAX_MEMBERS, Reachability};
-use nett_site::changes::{describe, path_kind, ports_text};
+use nett_mesh::config::{AliasTarget, DesiredMeshDoc, MAX_MEMBERS, Reachability};
+use nett_site::changes::{alias_text, describe, path_kind, ports_text};
 use nett_site::compose::{connections, desired};
 use nett_site::dir::{
     DESIRED_FILE, NODES_DIR, SiteDir, new_device_ids, new_node_id, new_obfs_padding, new_obfs_port,
     new_relay_key,
 };
-use nett_site::ops::{MachineChange, MachineOptions, NewDevice};
+use nett_site::ops::{AliasTo, MachineChange, MachineOptions, NewDevice};
 use nett_site::sign::{sign, sign_changed};
 use nett_site::state::{
     DEFAULT_RELAY_PORT, DEFAULT_RELAY_TLS_PORT, NodeKeys, RelayRole, RuleId, Selector, State,
@@ -40,6 +41,9 @@ use crate::layout::{key_values, table};
 const OBFS_SINCE: &str = "0.10.0";
 /// The first release that knows a machine's own obfuscated port (ADR 0031).
 const MACHINE_OBFS_SINCE: &str = "0.11.0";
+/// The first release that knows aliases and forwards its devices' DNS queries (design/site.md
+/// section 4.2, names-and-diagnostics.md section 2.1).
+const NAMES_SINCE: &str = "0.13.0";
 const DEFAULT_ORIGIN: &str = "https://nett.invalid";
 
 pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
@@ -78,12 +82,18 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
   upgrade [<name>...] [--hub]          approve the release the Hub holds: for the Hub and every
                                        machine, for the machines named, or with --hub for the Hub;
                                        nothing upgrades before it is approved
-  device add <name> [--gateway <machine>] [--limited] [--out <dir>]
+  alias <name> <machine> | <address> | --none
+                                       the name <name>.nett.internal for a machine, or for an
+                                       address inside the routes a machine advertises
+  aliases [--json]                     list the aliases
+  device add <name> [--gateway <machine>] [--limited] [--dns] [--out <dir>]
                                        add a phone or computer that runs no nett, and write its
                                        WireGuard configuration. It joins through the
                                        public Linux machine --gateway names, which the first
                                        device needs and later ones reuse; it reaches every
-                                       machine, or with --limited only what rules allow
+                                       machine, or with --limited only what rules allow.
+                                       --dns makes the gateway its DNS server, for names
+                                       under nett.internal
   device remove <name>                 revoke a device; rules that name it go with it, and its
                                        gateway stops being one when no device is left on it
   devices [--json]                     list the devices
@@ -121,6 +131,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let (mut tls, mut no_tls, mut off, mut fingerprint) = (None::<String>, false, false, None);
     let (mut obfs, mut no_obfs, mut obfs_port) = (false, false, None::<String>);
     let (mut limited, mut gateway, mut out) = (false, None::<String>, None::<PathBuf>);
+    let mut dns = false;
     let mut hub_only = false;
     while let Some(arg) = parser.next()? {
         match arg {
@@ -145,6 +156,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             lexopt::Arg::Long("off") => off = true,
             lexopt::Arg::Long("fingerprint") => fingerprint = Some(parser.value()?.string()?),
             lexopt::Arg::Long("limited") => limited = true,
+            lexopt::Arg::Long("dns") => dns = true,
             lexopt::Arg::Long("gateway") => gateway = Some(parser.value()?.string()?),
             lexopt::Arg::Long("out") => out = Some(PathBuf::from(parser.value()?)),
             lexopt::Arg::Long("hub") => hub_only = true,
@@ -172,10 +184,33 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         ["top"] => return crate::top::site(&dir),
         ["rules"] => return rules(&dir, json),
         ["devices"] => return devices(&dir, json),
+        ["aliases"] => return aliases(&dir, json),
         ["device", "add", name] => {
             let gateway = gateway.as_deref().map(machine).transpose()?;
             let out = out.unwrap_or_else(|| PathBuf::from("."));
-            return device_add(&dir, machine(name)?, limited, gateway, &out, yes);
+            if dns {
+                require_release(&dir, NAMES_SINCE, "a device uses its gateway for DNS")?;
+            }
+            let options = DeviceOptions {
+                limited,
+                dns,
+                gateway,
+            };
+            return device_add(&dir, machine(name)?, options, &out, yes);
+        }
+        ["alias", name, rest @ ..] if rest.len() == usize::from(!none) => {
+            let name = machine(name)?;
+            let to = match rest.first() {
+                None => None,
+                Some(t) => Some(match t.parse::<IpAddr>() {
+                    Ok(ip) => AliasTo::Address(ip),
+                    Err(_) => AliasTo::Machine(machine(t)?),
+                }),
+            };
+            if to.is_some() {
+                require_release(&dir, NAMES_SINCE, "an alias is added")?;
+            }
+            Box::new(move |s| Ok(s.set_alias(name, to)?))
         }
         ["device", "remove", name] => {
             let name = machine(name)?;
@@ -489,17 +524,27 @@ fn upgrade(dir: &Path, names: Vec<NodeName>, hub_only: bool, yes: bool) -> anyho
     Ok(())
 }
 
+struct DeviceOptions {
+    limited: bool,
+    dns: bool,
+    gateway: Option<NodeName>,
+}
+
 /// `nett site device add` (design/devices.md section 3): the key pair is generated here, the
 /// configuration is written once the signed change is saved, and the private key is kept nowhere
 /// else.
 fn device_add(
     dir: &Path,
     name: NodeName,
-    limited: bool,
-    gateway: Option<NodeName>,
+    options: DeviceOptions,
     out: &Path,
     yes: bool,
 ) -> anyhow::Result<()> {
+    let DeviceOptions {
+        limited,
+        dns,
+        gateway,
+    } = options;
     {
         let state = SiteDir::open(dir)?.load()?;
         crate::device::gateway_for(&state, gateway.as_ref())?;
@@ -512,11 +557,12 @@ fn device_add(
         credential_id,
         public_key: key.public_key(),
         limited,
+        dns,
         gateway,
     };
     let target = name.clone();
     let terminal = std::io::stdout().is_terminal();
-    let saved = |state: &State| crate::device::export(state, &name, &key, &files, terminal);
+    let saved = |state: &State| crate::device::export(state, &name, &key, dns, &files, terminal);
     modify(
         dir,
         yes,
@@ -567,6 +613,44 @@ fn devices(dir: &Path, json: bool) -> anyhow::Result<()> {
             } else {
                 "every machine".to_owned()
             },
+        ]);
+    }
+    out!("{}", table(&rows));
+    Ok(())
+}
+
+fn aliases(dir: &Path, json: bool) -> anyhow::Result<()> {
+    let state = SiteDir::open(dir)?.load()?;
+    let target = |t: &AliasTarget| match t {
+        AliasTarget::Node(id) => (state.name_of(id), None),
+        AliasTarget::Address(ip) => (state.routed_by(*ip), Some(*ip)),
+    };
+    if json {
+        let list: Vec<serde_json::Value> = state
+            .aliases
+            .iter()
+            .map(|(name, t)| {
+                let (machine, address) = target(t);
+                serde_json::json!({
+                    "name": name,
+                    "fqdn": format!("{name}.{}", nett_mesh::dns::SUFFIX),
+                    "machine": machine,
+                    "address": address,
+                })
+            })
+            .collect();
+        outln!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    if state.aliases.is_empty() {
+        outln!("No aliases. `nett site alias <name> <machine>` adds one.");
+        return Ok(());
+    }
+    let mut rows = vec![["NAME", "POINTS AT"].map(String::from)];
+    for (name, t) in &state.aliases {
+        rows.push([
+            format!("{name}.{}", nett_mesh::dns::SUFFIX),
+            alias_text(&state, t),
         ]);
     }
     out!("{}", table(&rows));
@@ -1380,6 +1464,73 @@ mod tests {
         assert!(state.rules.is_empty());
         assert_eq!(state.revoked_credentials.len(), 1);
         assert!(!state.is_gateway(&state.machines[&name("gw")].node_id));
+    }
+
+    #[test]
+    fn a_device_with_dns_asks_its_gateway() {
+        let (dir_tmp, dir) = temp_dir("device-dns");
+        site(&dir, &["init"]).expect("init");
+        let (_, gw_keys) = keys();
+        site(
+            &dir,
+            &[
+                "add",
+                "gw",
+                "--keys",
+                &gw_keys,
+                "--public",
+                "--ipv4",
+                "203.0.113.10",
+            ],
+        )
+        .expect("add gw");
+        let out = dir_tmp.path().join("out");
+        std::fs::create_dir(&out).expect("out");
+        let out_arg = out.to_str().expect("utf-8");
+        site(
+            &dir,
+            &[
+                "device",
+                "add",
+                "phone",
+                "--gateway",
+                "gw",
+                "--dns",
+                "--out",
+                out_arg,
+            ],
+        )
+        .expect("device add");
+        let state = SiteDir::open(&dir).expect("open").load().expect("load");
+        let gw = state.machines[&name("gw")].mesh.ipv4;
+        let conf = std::fs::read_to_string(out.join("phone.conf")).expect("conf");
+        assert!(conf.contains(&format!("\nDNS = {gw}\n")), "{conf}");
+    }
+
+    #[test]
+    fn aliases_are_added_listed_and_removed() {
+        let (_tmp, dir) = temp_dir("aliases");
+        site(&dir, &["init"]).expect("init");
+        let (_, nas) = keys();
+        site(&dir, &["add", "nas", "--keys", &nas]).expect("add nas");
+        site(&dir, &["routes", "nas", "192.0.2.0/24"]).expect("routes");
+        site(&dir, &["alias", "grafana", "nas"]).expect("machine alias");
+        site(&dir, &["alias", "printer", "192.0.2.20"]).expect("address alias");
+        assert!(site(&dir, &["alias", "outside", "198.51.100.1"]).is_err());
+        // A target and --none do not go together, and one of them is needed
+        assert!(site(&dir, &["alias", "grafana", "nas", "--none"]).is_err());
+        assert!(site(&dir, &["alias", "grafana"]).is_err());
+        let state = SiteDir::open(&dir).expect("open").load().expect("load");
+        assert_eq!(state.aliases.len(), 2);
+        let doc: DesiredMeshDoc = serde_json::from_slice(
+            &std::fs::read(dir.join(NODES_DIR).join("nas").join(DESIRED_FILE)).expect("desired"),
+        )
+        .expect("doc");
+        assert_eq!(doc.aliases, state.aliases);
+        site(&dir, &["aliases"]).expect("list");
+        site(&dir, &["alias", "grafana", "--none"]).expect("remove");
+        let state = SiteDir::open(&dir).expect("open").load().expect("load");
+        assert_eq!(state.aliases.len(), 1);
     }
 
     #[test]

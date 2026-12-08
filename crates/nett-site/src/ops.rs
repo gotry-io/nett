@@ -8,9 +8,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use nett_core::id::{CredentialId, DeviceId, NodeId};
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
-use nett_mesh::config::{ObfsPadding, Reachability};
+use nett_mesh::config::{AliasTarget, ObfsPadding, Reachability};
 use nett_trust::keys::{Ed25519PublicKey, X25519PublicKey};
-use nett_trust::payload::{MeshAddresses, PortRange, ServedPort};
+use nett_trust::payload::{MeshAddresses, PortRange, Protocol, ServedPort};
 
 use crate::SiteError;
 use crate::state::{
@@ -26,9 +26,20 @@ pub struct NewDevice {
     pub credential_id: CredentialId,
     pub public_key: X25519PublicKey,
     pub limited: bool,
+    /// Uses its gateway as its DNS server (design/devices.md section 3): a limited device gets a
+    /// rule to the gateway's DNS port with it.
+    pub dns: bool,
     /// The `public` machine it comes through: required for the first device, and when devices come
     /// through more than one; otherwise the one in use.
     pub gateway: Option<NodeName>,
+}
+
+/// Where `nett site alias` points a name (design/site.md section 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AliasTo {
+    Machine(NodeName),
+    /// An address inside the routes a machine advertises.
+    Address(IpAddr),
 }
 
 /// Options when adding a machine.
@@ -196,6 +207,37 @@ impl State {
         self.attempt(|s| s.add_device_in(name, new))
     }
 
+    /// Points alias `name` at a machine or an address inside a machine's routes, or removes it with
+    /// `None` (design/site.md section 4.2).
+    pub fn set_alias(&mut self, name: NodeName, to: Option<AliasTo>) -> Result<(), SiteError> {
+        self.attempt(|s| {
+            let Some(to) = to else {
+                return s
+                    .aliases
+                    .remove(&name)
+                    .map(|_| ())
+                    .ok_or_else(|| SiteError::invalid(format!("there is no alias `{name}`")));
+            };
+            if s.machines.contains_key(&name) || s.devices.contains_key(&name) {
+                return Err(SiteError::invalid(format!(
+                    "`{name}` is a machine or a device; machines, devices and aliases share names"
+                )));
+            }
+            let target = match to {
+                AliasTo::Machine(m) => AliasTarget::Node(s.machine(&m)?.node_id.clone()),
+                AliasTo::Address(ip) if s.routed_by(ip).is_some() => AliasTarget::Address(ip),
+                AliasTo::Address(ip) => {
+                    return Err(SiteError::invalid(format!(
+                        "{ip} is inside no route a machine advertises: an alias points at a machine, \
+                         or at an address inside what `nett site routes` gives one"
+                    )));
+                }
+            };
+            s.aliases.insert(name, target);
+            s.check()
+        })
+    }
+
     /// Approves the upgrade to `version` (design/release.md section 7, ADR 0027) for `machines`,
     /// and for the Hub when `hub`: the Hub relays that release to them, and upgrades itself.
     pub fn approve_upgrade(
@@ -246,6 +288,7 @@ impl State {
                 "`{name}` is already in the site; machines and devices share names"
             )));
         }
+        self.name_not_alias(&name)?;
         if self
             .revoked_credentials
             .iter()
@@ -285,8 +328,9 @@ impl State {
             }
         };
         let addresses = self.allocate()?;
+        let gateway_name = self.name_of(&gateway).cloned();
         self.devices.insert(
-            name,
+            name.clone(),
             Device {
                 device_id: new.device_id,
                 limited: new.limited,
@@ -300,6 +344,23 @@ impl State {
             },
         );
         self.check()?;
+        // A limited device reaches its gateway's DNS port only by a rule (design/devices.md
+        // section 5)
+        if new.limited
+            && new.dns
+            && let Some(gateway) = gateway_name
+        {
+            self.allow_in(
+                &[name.to_string()],
+                &[gateway.to_string()],
+                vec![PortRange {
+                    protocol: Protocol::Udp,
+                    first: nett_mesh::dns::PORT,
+                    last: nett_mesh::dns::PORT,
+                }],
+                Some("DNS through its gateway".to_owned()),
+            )?;
+        }
         Ok(addresses)
     }
 
@@ -321,6 +382,7 @@ impl State {
                 "`{name}` is a device; machines and devices share names"
             )));
         }
+        self.name_not_alias(&name)?;
         if self.revoked.iter().any(|r| r.node_id == node_id) {
             return Err(SiteError::invalid("the new node ID was revoked before"));
         }
@@ -396,6 +458,9 @@ impl State {
             node_id: m.node_id.clone(),
         });
         self.strip(|s| s.node().is_some_and(|(n, _)| *n == m.node_id));
+        // Its aliases go with it (design/site.md section 4.2)
+        self.aliases
+            .retain(|_, t| *t != AliasTarget::Node(m.node_id.clone()));
         self.check()
     }
 
@@ -435,6 +500,16 @@ impl State {
         self.machine_mut(name)?.routes = routes;
         if empty {
             self.strip(|s| s.node() == Some((&node, Part::Routes)));
+        }
+        // Aliases to addresses that no route covers go with the routes (design/site.md section 4.2)
+        let gone: Vec<NodeName> = self
+            .aliases
+            .iter()
+            .filter(|(_, t)| matches!(t, AliasTarget::Address(ip) if self.routed_by(*ip).is_none()))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in gone {
+            self.aliases.remove(&n);
         }
         self.check()
     }
@@ -481,6 +556,15 @@ impl State {
             .remove(&id)
             .map(|_| ())
             .ok_or_else(|| SiteError::invalid(format!("there is no rule {id}")))
+    }
+
+    fn name_not_alias(&self, name: &NodeName) -> Result<(), SiteError> {
+        if self.aliases.contains_key(name) {
+            return Err(SiteError::invalid(format!(
+                "`{name}` is an alias; remove it first with `nett site alias {name} --none`"
+            )));
+        }
+        Ok(())
     }
 
     /// `mac`, `edge-vps.edge`, `mac-app.routes`, or a device's name.

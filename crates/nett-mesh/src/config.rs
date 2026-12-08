@@ -53,6 +53,9 @@ pub struct DesiredMeshDoc {
     /// Node name, not signed, used only for display (design/status.md section 5).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub names: BTreeMap<NodeId, NodeName>,
+    /// Aliases under the hostname suffix, not signed (design/mesh.md section 11).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<NodeName, AliasTarget>,
     /// The relay this machine runs, with the links assigned to it (design/mesh.md section 5.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayDoc>,
@@ -74,6 +77,15 @@ pub struct DeviceDoc {
     /// The device's name, not signed, used only for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<NodeName>,
+}
+
+/// Where an alias points (design/site.md section 4.2). The mesh resolves it only to what it
+/// verified: a member it admitted, or an address inside a route a member it admitted advertises.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AliasTarget {
+    Node(NodeId),
+    Address(IpAddr),
 }
 
 /// Relay assignment in the desired state (design/mesh.md section 5.2). Members are named by node ID;
@@ -205,6 +217,8 @@ pub const MAX_DESIRED_BYTES: u64 = 4 << 20;
 pub const MAX_MEMBERS: usize = 256;
 /// Upper limit on the number of device credentials in one desired state.
 pub const MAX_DEVICES: usize = 256;
+/// Upper limit on the number of aliases in one desired state.
+pub const MAX_ALIASES: usize = 256;
 /// Upper limit on the number of revocations: revocations are kept permanently, and each re-enrolled node
 /// leaves one.
 pub const MAX_REVOCATIONS: usize = 4096;
@@ -358,6 +372,7 @@ pub struct DesiredMesh {
     pub advertised_routes: Vec<SignedPayload>,
     pub devices: Vec<DeviceDoc>,
     pub names: BTreeMap<NodeId, NodeName>,
+    pub aliases: BTreeMap<NodeName, AliasTarget>,
     pub relay: Option<RelayDoc>,
     pub obfs: Option<ObfsPortDoc>,
     /// TLS targets of the TLS transport, coming from the same place as [`DesiredMesh::tls_endpoints`].
@@ -457,6 +472,7 @@ impl DesiredMesh {
                 MAX_MEMBERS,
             ),
             ("devices", doc.devices.len(), MAX_DEVICES),
+            ("aliases", doc.aliases.len(), MAX_ALIASES),
         ] {
             if len > max {
                 return Err(ConfigError::TooMany { what, max });
@@ -613,6 +629,7 @@ impl DesiredMesh {
             advertised_routes: doc.advertised_routes,
             devices: doc.devices,
             names: doc.names,
+            aliases: doc.aliases,
             relay: doc.relay,
             obfs: doc.obfs,
             tls_targets: targets,

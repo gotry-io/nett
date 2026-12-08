@@ -92,6 +92,8 @@ measurement helpers (started by the scenarios inside a node's network namespace)
   nett-lab tcp-sink --listen <addr:port> --out <file>
   nett-lab accept-log --listen <addr:port> --out <file>
   nett-lab connect --to <addr:port> --duration SECONDS
+  nett-lab dns-answer --listen <addr:port> --answer <ipv4>   answer every A query with <ipv4>
+  nett-lab resolve --to <addr:port> --name <name>            one A query: answer, rcode or no reply
   nett-lab bulk-send --to <addr:port> --bytes N
   nett-lab bulk-recv --listen <addr:port> --bytes N --out <file>
   nett-lab forge --to <addr:port>
@@ -126,6 +128,7 @@ fn run() -> anyhow::Result<bool> {
     let mut key = None::<String>;
     let mut userspace = Vec::new();
     let mut soak = None::<u64>;
+    let (mut query_name, mut answer) = (None::<String>, None::<std::net::Ipv4Addr>);
     while let Some(arg) = parser.next()? {
         match arg {
             Value(v) => words.push(v.string()?),
@@ -146,6 +149,8 @@ fn run() -> anyhow::Result<bool> {
             Long("key") => key = Some(parser.value()?.string()?),
             Long("userspace") => userspace.push(parser.value()?.string()?),
             Long("soak") => soak = Some(parser.value()?.string()?.parse()?),
+            Long("name") => query_name = Some(parser.value()?.string()?),
+            Long("answer") => answer = Some(parser.value()?.string()?.parse()?),
             Long("help") => {
                 outln!("{USAGE}");
                 return Ok(true);
@@ -175,6 +180,12 @@ fn run() -> anyhow::Result<bool> {
             std::time::Duration::from_secs(duration_s),
         )
         .map(|()| true),
+        ["dns-answer"] => {
+            measure::dns_answer(listen.context(USAGE)?, answer.context(USAGE)?).map(|()| true)
+        }
+        ["resolve"] => {
+            measure::resolve(to.context(USAGE)?, &query_name.context(USAGE)?).map(|()| true)
+        }
         ["forge"] => measure::forge(to.context(USAGE)?, 300).map(|()| true),
         ["flood"] => {
             let hex = key.context(USAGE)?;

@@ -330,12 +330,12 @@ The whole rule set is delivered as one versioned signed artifact (`auth.md` sect
 
 **`whois`** (query interface): `GET /api/v1/mesh/whois?address=…` looks up which node, device or Edge a mesh address belongs to, for the console to display (the "identity lookup" in roadmap M1). This is a statement by the Hub; when a service or agent needs to confirm who the other side is, it uses the local `nett whois` (the mesh answers from verified admission material, `mesh.md` section 11).
 
-**`hostnames`**: hostnames within the mesh. Nodes automatically get a hostname (the node name); users can add aliases.
+**`hostnames`**: hostnames within the mesh. Nodes and devices automatically get a hostname (their name); users can add aliases (site.md section 4.2).
 
 | Field | Description |
 |---|---|
 | `spec.name` | Hostname |
-| `spec.target` | The node it points to |
+| `spec.target` | The node it points to, or an address inside a route a node advertises |
 | `status.origin` | `auto` / `user` |
 
 ### 5.6 Changes

@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -231,6 +231,105 @@ pub fn connect(to: SocketAddr, timeout: Duration) -> anyhow::Result<()> {
     match TcpStream::connect_timeout(&to, timeout) {
         Ok(_) => outln!("connected"),
         Err(e) => outln!("blocked {:?}", e.kind()),
+    }
+    Ok(())
+}
+
+/// A DNS server outside the mesh, for a gateway to forward its devices' queries to: answers every A
+/// query with `answer` and other types with no records, until it is killed.
+pub fn dns_answer(listen: SocketAddr, answer: Ipv4Addr) -> anyhow::Result<()> {
+    let socket = UdpSocket::bind(listen).with_context(|| format!("binding {listen}"))?;
+    let mut buf = [0u8; 512];
+    loop {
+        let (len, from) = socket.recv_from(&mut buf).context("receiving a query")?;
+        if let Some(reply) = dns_reply(&buf[..len], answer) {
+            socket.send_to(&reply, from).ok();
+        }
+    }
+}
+
+fn dns_reply(query: &[u8], answer: Ipv4Addr) -> Option<Vec<u8>> {
+    if query.len() < 12 || query[2] & 0x80 != 0 {
+        return None;
+    }
+    let mut at = 12;
+    loop {
+        let len = usize::from(*query.get(at)?);
+        if len > 63 {
+            return None;
+        }
+        at += 1 + len;
+        if len == 0 {
+            break;
+        }
+    }
+    let is_a = query.get(at..at + 2)? == [0, 1];
+    let end = at + 4;
+    let question = query.get(12..end)?;
+    // The ID, a response that copies the recursion wish, one question and one answer or none
+    let mut reply = Vec::with_capacity(end + 16);
+    reply.extend_from_slice(&query[..2]);
+    reply.extend_from_slice(&[
+        0x80 | (query[2] & 0x01),
+        0x80,
+        0,
+        1,
+        0,
+        u8::from(is_a),
+        0,
+        0,
+        0,
+        0,
+    ]);
+    reply.extend_from_slice(question);
+    if is_a {
+        // A pointer to the question's name, type A, class IN, 60 seconds, four bytes
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        reply.extend_from_slice(&answer.octets());
+    }
+    Some(reply)
+}
+
+/// How long `resolve` waits for the reply.
+const RESOLVE_WAIT: Duration = Duration::from_secs(3);
+
+/// Asks `server` once for the IPv4 address of `name` and prints `answer <address>`, `rcode <n>`
+/// (5 is REFUSED, 2 SERVFAIL) or `no reply`.
+pub fn resolve(server: SocketAddr, name: &str) -> anyhow::Result<()> {
+    let socket = UdpSocket::bind(if server.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })
+    .context("binding a socket")?;
+    socket.set_read_timeout(Some(RESOLVE_WAIT))?;
+    let mut query = vec![0x6e, 0x6c, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.trim_end_matches('.').split('.') {
+        query.push(u8::try_from(label.len()).context("a label of at most 63 bytes")?);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    socket
+        .send_to(&query, server)
+        .context("sending the query")?;
+    let mut buf = [0u8; 4096];
+    let reply = match socket.recv_from(&mut buf) {
+        Ok((len, from)) if from == server && len >= query.len() && buf[..2] == query[..2] => {
+            &buf[..len]
+        }
+        _ => {
+            outln!("no reply");
+            return Ok(());
+        }
+    };
+    let rcode = reply[3] & 0x0f;
+    let answers = u16::from_be_bytes([reply[6], reply[7]]);
+    // The first answer: a pointer to the question's name, type, class, TTL, length, address
+    match reply.get(query.len()..query.len() + 16) {
+        Some(a) if rcode == 0 && answers > 0 && a[..4] == [0xc0, 0x0c, 0, 1] => {
+            outln!("answer {}", Ipv4Addr::new(a[12], a[13], a[14], a[15]));
+        }
+        _ => outln!("rcode {rcode}"),
     }
     Ok(())
 }
@@ -468,6 +567,26 @@ pub fn tcp_stats(file: &Path, from_ms: u64, to_ms: u64) -> anyhow::Result<TcpSta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_outside_server_answers_a_queries() {
+        let query = [
+            0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 3, b'o', b'u', b't', 7, b'e', b'x',
+            b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ];
+        let reply = dns_reply(&query, Ipv4Addr::new(192, 0, 2, 53)).expect("reply");
+        assert_eq!(reply[..2], [0x12, 0x34]);
+        assert_eq!(reply[2..4], [0x81, 0x80]);
+        assert_eq!(reply[6..8], [0, 1]);
+        assert_eq!(reply[reply.len() - 4..], [192, 0, 2, 53]);
+        let mut aaaa = query;
+        aaaa[30] = 28;
+        assert_eq!(
+            dns_reply(&aaaa, Ipv4Addr::LOCALHOST).expect("reply")[6..8],
+            [0, 0]
+        );
+        assert!(dns_reply(&query[..20], Ipv4Addr::LOCALHOST).is_none());
+    }
 
     #[test]
     fn a_sender_connects_once_its_receiver_appears() {

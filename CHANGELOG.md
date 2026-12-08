@@ -4,6 +4,21 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- Names for devices and aliases: every machine resolves `<device>.nett.internal`, and `nett site
+  alias <name> <machine or address>` gives a machine, or a host inside the routes a machine
+  advertises, one more name under `nett.internal`; `nett site aliases` lists them. A machine
+  resolves an alias only to a member it admitted or to an address inside a route it verified, so a
+  name the Hub delivers cannot point outside the mesh. An alias goes with its machine, or with the
+  routes that cover its address. The Hub and every machine need this release before the first
+  alias is added.
+- `nett site device add --dns` names the gateway as the device's DNS server in the configuration it
+  writes. The gateway answers names under `nett.internal` and forwards its devices' other queries
+  to the first server in its own `/etc/resolv.conf`, at most 256 at a time and 32 for one device,
+  answering `SERVFAIL` after 5 seconds without a reply. A limited device added with `--dns` gets a
+  rule to its gateway's DNS port. Like an alias, it needs this release on the Hub and every machine
+  first. A device added earlier can add `DNS = <the gateway's mesh IPv4>` to its configuration by
+  hand.
+
 ## [0.12.3] - 2026-12-08
 
 - The Hub handles 128 connections at a time besides the machines' sessions and closes one more as

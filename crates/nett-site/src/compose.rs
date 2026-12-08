@@ -529,6 +529,7 @@ pub fn desired(state: &State, name: &NodeName) -> Result<Option<DesiredMeshDoc>,
             })
             .collect(),
         names,
+        aliases: state.aliases.clone(),
         relay: relay_doc(state, me),
         obfs: own_obfs(state, me),
     };

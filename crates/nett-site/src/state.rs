@@ -12,7 +12,8 @@ use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_core::transport::CertFingerprint;
 use nett_mesh::config::{
-    MAX_DEVICES, MAX_MEMBERS, MeshPrefixes, ObfsPadding, Reachability, is_reserved_port,
+    AliasTarget, MAX_ALIASES, MAX_DEVICES, MAX_MEMBERS, MeshPrefixes, ObfsPadding, Reachability,
+    is_reserved_port,
 };
 use nett_mesh::lan::LanAddress;
 use nett_trust::admission::AdmissionMaterial;
@@ -75,6 +76,10 @@ pub struct State {
     /// allocated again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_credentials: Vec<RevokedCredential>,
+    /// Aliases under the hostname suffix (design/site.md section 4.2); they share one namespace
+    /// with machines and devices.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<NodeName, AliasTarget>,
     /// The release the user approved the Hub's upgrade to (design/release.md section 7, ADR 0027).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_upgrade_to: Option<Version>,
@@ -511,6 +516,7 @@ impl State {
             backup_key: None,
             devices: BTreeMap::new(),
             revoked_credentials: Vec::new(),
+            aliases: BTreeMap::new(),
             hub_upgrade_to: None,
             obfs_padding: None,
         }
@@ -768,6 +774,7 @@ impl State {
             }
         }
         self.check_devices()?;
+        self.check_aliases()?;
         for (id, rule) in &self.rules {
             if rule.from.is_empty() || rule.to.is_empty() {
                 return Err(SiteError::invalid(format!("rule {id} has an empty side")));
@@ -804,6 +811,45 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Aliases: their names are not machines' or devices' names, and each points at a machine in
+    /// the site or at an address inside the routes a machine advertises (design/site.md section 4.2).
+    fn check_aliases(&self) -> Result<(), SiteError> {
+        if self.aliases.len() > MAX_ALIASES {
+            return Err(SiteError::invalid(format!(
+                "a site holds at most {MAX_ALIASES} aliases"
+            )));
+        }
+        for (name, target) in &self.aliases {
+            if self.machines.contains_key(name) || self.devices.contains_key(name) {
+                return Err(SiteError::invalid(format!(
+                    "`{name}` is both an alias and a machine or device"
+                )));
+            }
+            match target {
+                AliasTarget::Node(node) if self.by_id(node).is_none() => {
+                    return Err(SiteError::invalid(format!(
+                        "alias `{name}` points at node {node}, which is not in the site"
+                    )));
+                }
+                AliasTarget::Address(ip) if self.routed_by(*ip).is_none() => {
+                    return Err(SiteError::invalid(format!(
+                        "alias `{name}` points at {ip}, which no machine's routes cover"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The machine whose advertised routes cover `ip`.
+    pub fn routed_by(&self, ip: std::net::IpAddr) -> Option<&NodeName> {
+        self.machines
+            .iter()
+            .find(|(_, m)| m.routes.iter().any(|p| p.contains(ip)))
+            .map(|(n, _)| n)
     }
 
     /// Devices: their names are not machines' names, their gateway is a `public` machine, and their

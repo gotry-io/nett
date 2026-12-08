@@ -397,6 +397,7 @@ async fn device_credentials_are_verified_and_revocations_kept() {
                 credential_id,
                 public_key: nett_trust::keys::X25519PublicKey::from_bytes([0x51; 32]),
                 limited: false,
+                dns: false,
                 gateway: Some("edge-vps".parse().expect("name")),
             },
         )
@@ -435,4 +436,37 @@ async fn device_credentials_are_verified_and_revocations_kept() {
     let (status, body) = push(&app, &token, &back).await;
     assert_eq!(status, StatusCode::CONFLICT, "revocation taken back");
     assert!(String::from_utf8_lossy(&body).contains("cannot come back"));
+}
+
+/// The Hub checks what aliases point at as the signing tool does (design/site.md section 4.2): a
+/// site whose alias points outside every route does not parse as a site.
+#[tokio::test]
+async fn aliases_point_only_at_machines_and_routes() {
+    let (_hub, app, token, site, mut state, _linked_tmp) = linked("aliases", URL).await;
+    state
+        .set_routes(
+            &"mac".parse().expect("name"),
+            vec!["192.0.2.0/24".parse().expect("prefix")],
+        )
+        .expect("routes");
+    state
+        .set_alias(
+            "printer".parse().expect("name"),
+            Some(nett_site::ops::AliasTo::Address(
+                "192.0.2.20".parse().expect("ip"),
+            )),
+        )
+        .expect("alias");
+    resign(&site, &mut state);
+    let (status, body) = push(&app, &token, &state).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let mut outside = state.clone();
+    outside.aliases.insert(
+        "outside".parse().expect("name"),
+        nett_mesh::config::AliasTarget::Address("198.51.100.1".parse().expect("ip")),
+    );
+    let (status, body) = push(&app, &token, &outside).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "alias outside every route");
+    assert!(String::from_utf8_lossy(&body).contains("outside"));
 }

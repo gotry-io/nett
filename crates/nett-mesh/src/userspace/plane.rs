@@ -715,8 +715,13 @@ mod tests {
     fn this_machines_own_dns_query_is_answered_in_the_data_plane() {
         let (mut a, _b) = pair(false);
         let at: Ipv4Addr = "100.88.0.2".parse().expect("ip");
-        a.plane
-            .set_names([("b".to_owned(), (at, "fd00:88::2".parse().expect("ip")))].into());
+        a.plane.set_names(
+            [(
+                "b".to_owned(),
+                crate::dns::Addrs::both(at, "fd00:88::2".parse().expect("ip")),
+            )]
+            .into(),
+        );
         let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         for label in ["b", "nett", "internal"] {
             query.push(u8::try_from(label.len()).expect("short"));

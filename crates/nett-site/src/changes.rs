@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
-use nett_mesh::config::Reachability;
+use nett_mesh::config::{AliasTarget, Reachability};
+use nett_mesh::dns::SUFFIX;
 use nett_trust::payload::{PortRange, Protocol, ServedPort};
 
 use crate::compose::{Pair, connections, relay_paths};
@@ -160,6 +161,27 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
                 "- {name} (device {}): its credential is revoked",
                 o.device_id
             ));
+        }
+    }
+    for (name, t) in &new.aliases {
+        match old.aliases.get(name) {
+            None => lines.push(format!("+ {name}.{SUFFIX} -> {}", alias_text(new, t))),
+            Some(o) if o != t => lines.push(format!("~ {name}.{SUFFIX} -> {}", alias_text(new, t))),
+            _ => {}
+        }
+    }
+    for (name, o) in &old.aliases {
+        if !new.aliases.contains_key(name) {
+            let why = match o {
+                AliasTarget::Node(id) if new.by_id(id).is_none() => {
+                    ": its machine leaves".to_owned()
+                }
+                AliasTarget::Address(ip) if new.routed_by(*ip).is_none() => {
+                    format!(": no route covers {ip}")
+                }
+                _ => String::new(),
+            };
+            lines.push(format!("- {name}.{SUFFIX}{why}"));
         }
     }
 
@@ -382,6 +404,19 @@ fn list(items: &[impl ToString]) -> String {
 }
 
 /// `edge-vps.edge (100.88.0.130) -> mac-app.routes (172.30.0.10/32)  8686/tcp  web app`
+/// What an alias points at: `nas`, or `192.0.2.20 (nas.routes)`.
+pub fn alias_text(state: &State, t: &AliasTarget) -> String {
+    match t {
+        AliasTarget::Node(id) => state
+            .name_of(id)
+            .map_or_else(|| id.to_string(), ToString::to_string),
+        AliasTarget::Address(ip) => match state.routed_by(*ip) {
+            Some(m) => format!("{ip} ({m}.routes)"),
+            None => ip.to_string(),
+        },
+    }
+}
+
 pub fn rule_text(state: &State, r: &Rule) -> String {
     let side = |sel: &[Selector]| {
         sel.iter()

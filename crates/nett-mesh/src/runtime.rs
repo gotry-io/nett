@@ -587,7 +587,7 @@ impl<D: DataPlane, E: EventSink> Worker<D, E> {
                 }
             }
             if let Some(dns) = &self.dns {
-                dns.set_names(names);
+                dns.set_names(names, self.engine.device_sources());
             }
         }
     }

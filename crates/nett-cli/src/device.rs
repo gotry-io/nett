@@ -3,7 +3,7 @@
 //! The device's private key exists only in these, and in memory, where it is zeroed.
 
 use std::io::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
@@ -70,11 +70,13 @@ impl Files {
 }
 
 /// Writes the configurations of device `name`, already added to `state`, and prints where they went
-/// and, on a terminal, the QR code.
+/// and, on a terminal, the QR code. With `dns`, the device uses its gateway as its DNS server
+/// (design/devices.md section 3).
 pub fn export(
     state: &State,
     name: &NodeName,
     key: &PrivateKey,
+    dns: bool,
     files: &Files,
     terminal: bool,
 ) -> anyhow::Result<()> {
@@ -95,6 +97,7 @@ pub fn export(
         gateway_key: STANDARD.encode(gateway_key.as_bytes()),
         endpoint,
         allowed: allowed_ips(state),
+        dns: dns.then_some(gateway.mesh.ipv4),
     };
     let wireguard = config.wireguard();
     write_new(&files.wireguard, &wireguard)?;
@@ -138,6 +141,7 @@ struct Config {
     gateway_key: String,
     endpoint: SocketAddr,
     allowed: Vec<IpPrefix>,
+    dns: Option<Ipv4Addr>,
 }
 
 impl Config {
@@ -151,11 +155,13 @@ impl Config {
 
     fn wireguard(&self) -> Zeroizing<String> {
         Zeroizing::new(format!(
-            "[Interface]\nPrivateKey = {}\nAddress = {}/32, {}/128\nMTU = {MESH_MTU}\n\n\
+            "[Interface]\nPrivateKey = {}\nAddress = {}/32, {}/128\nMTU = {MESH_MTU}\n{}\n\
              [Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}\nPersistentKeepalive = {KEEPALIVE_SECS}\n",
             self.private_key.as_str(),
             self.ipv4,
             self.ipv6,
+            self.dns
+                .map_or_else(String::new, |d| format!("DNS = {d}\n")),
             self.gateway_key,
             self.endpoint,
             self.allowed_list(),
@@ -222,6 +228,7 @@ mod tests {
                 "100.88.0.0/16".parse().expect("prefix"),
                 "fd00:88::/48".parse().expect("prefix"),
             ],
+            dns: None,
         }
     }
 
@@ -235,6 +242,17 @@ mod tests {
         assert!(text.contains("Endpoint = 203.0.113.10:41820\n"));
         assert!(text.contains("AllowedIPs = 100.88.0.0/16, fd00:88::/48\n"));
         assert!(text.contains("PersistentKeepalive = 25\n"));
+        assert!(!text.contains("DNS ="));
+    }
+
+    #[test]
+    fn with_dns_the_device_asks_its_gateway() {
+        let text = Config {
+            dns: Some("100.88.0.2".parse().expect("ip")),
+            ..config()
+        }
+        .wireguard();
+        assert!(text.contains("MTU = 1280\nDNS = 100.88.0.2\n\n[Peer]\n"));
     }
 
     #[test]

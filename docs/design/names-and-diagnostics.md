@@ -12,15 +12,30 @@ Everyday use on top of a working mesh:
 - See whether a peer answers right now, over which path and how fast (`nett ping`);
 - Find out what is wrong in plain words, with what to do about it (`nett doctor`).
 
-Hostnames, the responder's scope and the identity rule are decided in mesh.md section 11; this document is how they are built. Aliases (the `hostnames` resource) and forwarding for devices come with the mobile gateway (mesh.md section 13).
+Hostnames, the responder's scope and the identity rule are decided in mesh.md section 11; this document is how they are built. Aliases are added with `nett site alias` (site.md section 4.2).
 
 ## 2. The DNS responder
 
 - **Where**: the mesh answers on UDP port 53 of this machine's own mesh addresses (IPv4 and IPv6), and nowhere else (hard rule 2). With the userspace data plane, a query this machine sends to itself reaches the data plane, which answers it from the same names (userspace.md section 4). The socket is bound once the mesh interface has its addresses. The nett daemon runs as root; on Linux and in containers it keeps a few capabilities, `CAP_NET_BIND_SERVICE` among them for this port (ADR 0013). If the port cannot be bound, status lists a problem and the mesh keeps working;
-- **What**: `A` and `AAAA` for `<node name>.nett.internal`, for every admitted member: the name comes from the desired state (unsigned, mesh.md section 11), the addresses from the member's verified admission material, so a wrong name can only point at a real member, never at an address outside the mesh. Names are compared without regard to case;
-- **Answers**: an authoritative answer with a TTL of 60 seconds; a name under the suffix that is not a member, or a type other than `A`/`AAAA` for a member, gets an empty authoritative answer (`NXDOMAIN` for unknown names, `NOERROR` without records for other types); every other name gets `REFUSED`: the responder never forwards and never recurses. Malformed queries, responses, and anything but a standard query with one question get no reply;
-- **Bounds**: queries at most 512 bytes, replies at most 512 bytes (always enough for one name's two records), at most 1000 queries a second in total; above that, queries are dropped. Other members cannot reach it unless an access rule allows UDP 53, which no default does: each machine asks its own responder;
-- **One thread** with a blocking socket and a read timeout, owning a copy of the name table that the engine replaces after every applied desired state.
+- **What**: `A` and `AAAA` under `nett.internal`, for three kinds of names; the names come from the desired state (unsigned, mesh.md section 11) and the addresses from what this machine verified, so a wrong name can only point at a real member, device or advertised route, never at an address outside the mesh:
+  - `<node name>`, for every admitted member: its mesh addresses from its admission material;
+  - `<device name>`, for every device whose credential this machine accepted: the credential's addresses;
+  - `<alias>`, for every alias in the desired state that points at an admitted member (its mesh addresses) or at an address inside a prefix an admitted member advertises in its verified routes (that address, `A` or `AAAA` by its family). An alias pointing anywhere else, and an alias whose name a member or a device already has, does not resolve;
+- Names are compared without regard to case, and each is one label under the suffix;
+- **Answers**: an authoritative answer with a TTL of 60 seconds; a name under the suffix that resolves to nothing, or a type it has no address of, gets an empty authoritative answer (`NXDOMAIN` for unknown names, `NOERROR` without records for other types); every other name gets `REFUSED`, except from the devices of a mobile gateway (section 2.1): the responder never recurses. Malformed queries, responses, and anything but a standard query with one question get no reply;
+- **Bounds**: queries at most 512 bytes, its own replies at most 512 bytes (always enough for one name's two records), at most 1000 queries a second in total; above that, queries are dropped. Other members cannot reach it unless an access rule allows UDP 53, which no default does: each machine asks its own responder;
+- **One thread** that waits on its sockets with `poll` and a timeout, owning a copy of the name table that the engine replaces after every applied desired state.
+
+### 2.1 Forwarding for devices
+
+A device that runs a standard WireGuard client and lists its gateway as its DNS server sends every query there, not only names under the suffix: the WireGuard apps for iOS and macOS set the tunnel's DNS settings to match every domain (wireguard-apple 1.0.16-27 `PacketTunnelSettingsGenerator.swift`, `matchDomains = [""]`), Android's VPN interface has no per-domain DNS (`VpnService.Builder`), and the configuration format has no key for one. So the mobile gateway's responder forwards the rest for its devices, as a Tailscale exit node resolves for the clients that use it (v1.106.4 `ipn/ipnlocal/peerapi.go`, `handleDNSQuery`):
+
+- **Whose queries**: only queries whose source is an address of a device that comes through this machine, by the credentials it accepted; from anything else, names outside the suffix get `REFUSED` as before. Names under the suffix are answered from the name table for everyone;
+- **Where to**: the first `nameserver` in this machine's `/etc/resolv.conf` that is not one of its mesh addresses, read again at most every 10 seconds while forwarding; Tailscale's exit node takes the same one (v1.106.4 `net/dns/resolver/tsdns.go`, `stubResolverForOS`). Without one, the device gets `SERVFAIL`;
+- **How**: the query is sent on as it came, with a transaction ID of the gateway's own, from a socket connected to that server; a reply is taken only from that server, only for an ID in flight, and goes back to the device with the device's ID, as Tailscale's forwarder takes only replies from the queried address with the ID it sent (v1.106.4 `net/dns/resolver/forwarder.go`). A reply at most 4096 bytes long is passed on as it is, so the device's own EDNS size governs truncation;
+- **Bounds**: at most 256 queries in flight and 32 for one device; a query over either limit is dropped, and the device asks again. A query without a reply after 5 seconds, the time Tailscale's exit node allows a peer's query, is answered `SERVFAIL`. Tailscale and NetBird set no such limits (Tailscale's peer DNS skips the 256 in-flight limit of its local resolver; NetBird v0.85.0 `client/internal/dnsfwd`), and nett keeps a bound on every queue (hard rule 14);
+- **UDP only**: a device that gets a truncated reply and asks again over TCP gets no answer; such names, larger than the device's EDNS size, are rare among what phones look up;
+- The forwarding socket exists only while devices come through this machine, and it is the only thing the responder sends beyond the mesh.
 
 ## 3. Using the names on each platform
 
@@ -70,6 +85,6 @@ Network probes from outside (is my WireGuard port reachable from the internet) n
 
 | Level | Content |
 |---|---|
-| Unit tests | DNS: parsing and answers (member, other type, unknown name under the suffix, other domain refused, malformed and oversized ignored, case); the name table follows the admitted members; whois for mesh, Edge and routed addresses; ping's summary; each doctor check from a status document |
-| Lab | `hub-relay`: a member resolves another's name through its own responder and pings it, the path shown matches status; `nett doctor` is clean on a healthy member and names the cause when the relay is stopped |
+| Unit tests | DNS: parsing and answers (member, other type, unknown name under the suffix, other domain refused, malformed and oversized ignored, case); the name table follows the admitted members, the accepted devices and the aliases that point at a member or inside a verified route, and an alias never hides a member or a device; forwarding: only a gateway's devices are forwarded, a reply comes back with the device's ID only from the server and for an ID in flight, the limits on queries in flight hold, a query without a reply gets `SERVFAIL`; whois for mesh, Edge and routed addresses; ping's summary; each doctor check from a status document |
+| Lab | `hub-relay`: a member resolves another's name through its own responder and pings it, the path shown matches status; `nett doctor` is clean on a healthy member and names the cause when the relay is stopped. `access`: a member resolves an alias of a member and one of an address inside a route, and not one whose address no route covers. `devices`: through the gateway, a device resolves a member's and a device's name and a name outside the mesh, which the gateway refuses to answer for itself |
 | Real machines | the Mac resolves `<name>.nett.internal` through `/etc/resolver` |

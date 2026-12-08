@@ -239,6 +239,7 @@ impl Mesh {
                 .keys()
                 .map(|n| (node_id(*n), format!("node-{n}").parse().expect("name")))
                 .collect(),
+            aliases: BTreeMap::new(),
             relay: None,
             obfs: None,
         }

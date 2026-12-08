@@ -16,8 +16,8 @@ use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_core::transport::CertFingerprint;
 use nett_mesh::config::{
-    Candidate, DesiredMeshDoc, MeshPrefixes, ObfsPadding, ObfsPortDoc, ObfsSecret, PathDoc,
-    ProbeToken, Reachability, RelayDoc, RelayMemberDoc,
+    AliasTarget, Candidate, DesiredMeshDoc, MeshPrefixes, ObfsPadding, ObfsPortDoc, ObfsSecret,
+    PathDoc, ProbeToken, Reachability, RelayDoc, RelayMemberDoc,
 };
 use nett_trust::admission::{
     AdmissionMaterial, AdmissionProof, AdmissionProofDoc, AdmissionProofKind,
@@ -547,6 +547,27 @@ pub fn generate(
         .iter()
         .map(|n| Ok((n.node_id.clone(), n.name.parse()?)))
         .collect::<anyhow::Result<_>>()?;
+    // Aliases (design/site.md section 4.2): `<node>-host` for every node; for a node's service,
+    // `<node>-svc`, and `<node>-hidden` for the address after it, which no route covers, as a Hub
+    // could deliver: no member resolves that one
+    let mut aliases = BTreeMap::new();
+    for (node, generated) in topo.nodes.iter().zip(&nodes) {
+        aliases.insert(
+            format!("{}-host", node.name).parse()?,
+            AliasTarget::Node(generated.node_id.clone()),
+        );
+        if let Some(s) = &node.service {
+            aliases.insert(
+                format!("{}-svc", node.name).parse()?,
+                AliasTarget::Address(s.address.into()),
+            );
+            let beside = Ipv4Addr::from(u32::from(s.address) + 1);
+            aliases.insert(
+                format!("{}-hidden", node.name).parse()?,
+                AliasTarget::Address(beside.into()),
+            );
+        }
+    }
     let mut first_desired = None;
     for (i, node) in topo.nodes.iter().enumerate() {
         let mut members: Vec<AdmissionMaterial> = materials.values().cloned().collect();
@@ -661,6 +682,7 @@ pub fn generate(
             advertised_routes: routes.clone(),
             devices: vec![],
             names: names.clone(),
+            aliases: aliases.clone(),
             relay: relays.get(&node.name).cloned(),
             obfs: machine_port(&node.name),
         };

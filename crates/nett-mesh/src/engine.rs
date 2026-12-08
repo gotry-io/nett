@@ -147,6 +147,8 @@ pub struct Engine<D> {
     /// Node names in the most recently accepted desired state, and the time of acceptance (local status,
     /// design/status.md sections 5 and 6).
     names: BTreeMap<NodeId, NodeName>,
+    /// Aliases in the most recently accepted desired state (design/mesh.md section 11).
+    aliases: BTreeMap<NodeName, crate::config::AliasTarget>,
     applied_at: Option<Instant>,
     /// The desired state to apply again after a data plane failure; what the failure left closed stays
     /// closed until then (hard rule 6).
@@ -213,6 +215,7 @@ impl<D: DataPlane> Engine<D> {
             obfs: None,
             installed_routes: None,
             names: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             applied_at: None,
             retry: None,
             fit: None,
@@ -329,19 +332,54 @@ impl<D: DataPlane> Engine<D> {
         }
     }
 
-    /// What the DNS responder answers (design/names-and-diagnostics.md section 2): each admitted
-    /// member's name from the desired state, with the addresses from its verified admission material.
+    /// What the DNS responder answers (design/names-and-diagnostics.md section 2): the names in the
+    /// desired state, with the addresses this machine verified. Members come first, then devices,
+    /// then aliases, and a name taken stays with what took it, so an alias never hides a member.
     pub fn name_table(&self) -> crate::dns::NameTable {
-        self.members
-            .members()
-            .values()
-            .filter_map(|m| {
-                let name = self.names.get(&m.node_id)?;
-                Some((
+        use crate::config::AliasTarget;
+        use crate::dns::Addrs;
+        let mut table = crate::dns::NameTable::new();
+        let members = self.members.members();
+        for m in members.values() {
+            if let Some(name) = self.names.get(&m.node_id) {
+                table.insert(
                     name.as_str().to_ascii_lowercase(),
-                    (m.addresses.ipv4, m.addresses.ipv6),
-                ))
-            })
+                    Addrs::both(m.addresses.ipv4, m.addresses.ipv6),
+                );
+            }
+        }
+        for d in self.devices.all() {
+            if let Some(name) = &d.name {
+                table
+                    .entry(name.as_str().to_ascii_lowercase())
+                    .or_insert(Addrs::both(d.addresses.ipv4, d.addresses.ipv6));
+            }
+        }
+        for (alias, target) in &self.aliases {
+            let addrs = match target {
+                AliasTarget::Node(id) => members
+                    .get(id)
+                    .map(|m| Addrs::both(m.addresses.ipv4, m.addresses.ipv6)),
+                AliasTarget::Address(ip) => members
+                    .keys()
+                    .any(|id| self.routes.of(id).iter().any(|p| p.contains(*ip)))
+                    .then(|| Addrs::one(*ip)),
+            };
+            if let Some(addrs) = addrs {
+                table
+                    .entry(alias.as_str().to_ascii_lowercase())
+                    .or_insert(addrs);
+            }
+        }
+        table
+    }
+
+    /// The addresses of the devices that come through this machine: the DNS responder forwards
+    /// their queries (design/names-and-diagnostics.md section 2.1).
+    pub fn device_sources(&self) -> BTreeSet<IpAddr> {
+        self.devices
+            .served_by(&self.node_id)
+            .flat_map(Device::addrs)
             .collect()
     }
 
@@ -509,6 +547,7 @@ impl<D: DataPlane> Engine<D> {
         events: &mut impl EventSink,
     ) {
         self.names = desired.names.clone();
+        self.aliases = desired.aliases.clone();
         self.tls_relays = desired
             .tls_targets()
             .iter()
@@ -1693,6 +1732,86 @@ mod tests {
         );
     }
 
+    /// Devices and aliases resolve only to what this machine verified, and an alias never hides a
+    /// member or a device (design/names-and-diagnostics.md section 2); the gateway forwards for its
+    /// own devices only (section 2.1)
+    #[test]
+    fn devices_and_aliases_resolve_to_what_was_verified() {
+        use crate::config::AliasTarget;
+        use crate::dns::Addrs;
+        let mesh = Mesh::new(&[1, 2, 3]);
+        let mut doc = mesh.desired(
+            1,
+            vec![
+                mesh.gateway_material(1, 1),
+                mesh.router_material(2, 1),
+                mesh.material(3, 1),
+            ],
+        );
+        doc.advertised_routes = vec![mesh.sign(&mesh.routes_doc(2, 1, &["192.0.2.0/24"]))];
+        doc.devices = vec![mesh.device(20, 1)];
+        let alias = |n: &str| -> NodeName { n.parse().expect("name") };
+        doc.aliases = [
+            (alias("grafana"), AliasTarget::Node(node_id(2))),
+            (
+                alias("printer"),
+                AliasTarget::Address("192.0.2.10".parse().expect("ip")),
+            ),
+            (
+                alias("outside"),
+                AliasTarget::Address("198.51.100.1".parse().expect("ip")),
+            ),
+            (alias("ghost"), AliasTarget::Node(node_id(9))),
+            (alias("node-3"), AliasTarget::Node(node_id(2))),
+            (alias("device-20"), AliasTarget::Node(node_id(3))),
+        ]
+        .into();
+        let mut gateway = engine(1);
+        gateway
+            .apply(&validated(doc.clone()), &mut VecSink::default())
+            .expect("accepted");
+        let names = gateway.name_table();
+        let addrs = |n: u8| {
+            let m = gateway
+                .members()
+                .get(&node_id(n))
+                .expect("member")
+                .addresses;
+            Addrs::both(m.ipv4, m.ipv6)
+        };
+        let device = crate::testutil::device_addresses(20);
+        assert_eq!(names.get("grafana"), Some(&addrs(2)));
+        assert_eq!(
+            names.get("printer"),
+            Some(&Addrs::one("192.0.2.10".parse().expect("ip")))
+        );
+        assert_eq!(names.get("outside"), None, "outside every verified route");
+        assert_eq!(names.get("ghost"), None, "no admitted member");
+        assert_eq!(
+            names.get("node-3"),
+            Some(&addrs(3)),
+            "the member keeps its name"
+        );
+        assert_eq!(
+            names.get("device-20"),
+            Some(&Addrs::both(device.ipv4, device.ipv6)),
+            "the device keeps its name"
+        );
+        assert_eq!(
+            gateway.device_sources(),
+            [IpAddr::V4(device.ipv4), IpAddr::V6(device.ipv6)].into()
+        );
+
+        let mut other = doc;
+        other.node_id = node_id(3);
+        let mut member = engine(3);
+        member
+            .apply(&validated(other), &mut VecSink::default())
+            .expect("accepted");
+        assert!(member.device_sources().is_empty(), "not its devices");
+        assert_eq!(member.name_table().get("grafana"), Some(&addrs(2)));
+    }
+
     #[test]
     fn a_gateway_whose_forwarding_breaks_lists_it_until_a_retry_succeeds() {
         let mesh = Mesh::new(&[1, 2]);
@@ -2215,7 +2334,10 @@ mod tests {
             .expect("accepted");
         let names = e.name_table();
         let member2 = e.members().get(&node_id(2)).expect("member 2").addresses;
-        assert_eq!(names.get("node-2"), Some(&(member2.ipv4, member2.ipv6)));
+        assert_eq!(
+            names.get("node-2"),
+            Some(&crate::dns::Addrs::both(member2.ipv4, member2.ipv6))
+        );
         assert!(
             !names.contains_key("ghost"),
             "a name for no admitted member"

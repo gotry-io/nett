@@ -335,12 +335,13 @@ Candidate paths, relay assignments, admission material and keys are all kept loc
 ## 11. Hostnames
 
 - The suffix defaults to `nett.internal` (`.internal` is a top-level domain reserved for private networks) and can be changed when the Hub is initialized;
-- Each node automatically gets `<node name>.nett.internal`; users can add aliases (the `hostnames` resource), for example naming a service and pointing it to the member where it runs;
+- Each node automatically gets `<node name>.nett.internal`, and each device `<device name>.nett.internal`; users can add aliases (the `hostnames` resource), for example naming a service and pointing it to the member where it runs. Machines, devices and aliases share one namespace, so an alias never hides a machine's or a device's name;
 - Hosts on the LAN do not need nett installed; when a name is needed, the user adds an alias pointing to its LAN address within an advertised prefix;
+- **An alias resolves only to what the machine verified**: to a member's mesh addresses from its admission material, or to an address inside a prefix a member advertises in its signed routes; otherwise it does not resolve. Tailscale (v1.106.4 `ipn/ipnlocal/node_backend.go`, `dnsConfigForNetmap`), headscale (v0.29.8 `dns.extra_records`) and NetBird (v0.85.0 custom zones) accept any IP address for such a record and check nothing on the client; aliases are not signed here either, and this rule keeps a name the Hub delivers from pointing outside the mesh;
 - The mesh runs a minimal DNS responder only on the mesh address, answering names under that suffix (names-and-diagnostics.md section 2);
-- **Upstream forwarding**: only the mobile gateway forwards other queries for devices, accept queries only from device addresses, and rate-limit them, so they do not become open forwarders;
+- **Upstream forwarding**: only the mobile gateway forwards other queries, only for the devices that come through it, with limits on queries in flight, so it does not become an open forwarder (names-and-diagnostics.md section 2.1);
 - Local resolver configuration: on Linux, split-domain resolution for that suffix is set on `nett0` through systemd-resolved; on macOS, `/etc/resolver/<suffix>` is written;
-- Devices: the exported WireGuard configuration lists the mobile gateway's mesh address as its DNS server;
+- Devices: the configuration exported with `--dns` lists the mobile gateway's mesh address as its DNS server; without it the device uses mesh addresses (devices.md section 8);
 - Edge configuration uses mesh addresses and not hostnames: Edge often runs in a container, which by default uses the host's upstream DNS and cannot resolve the mesh suffix;
 - **Hostnames are only for locating and are not a basis for identity**: hostnames are delivered by the Hub and are not signed. When you need to confirm who the other side is, use the local identity query (`nett whois <address>`, and the interface of the same name on the local socket), which the mesh answers from verified admission material; the Hub's `whois` interface is for console display, and its result is a claim by the Hub.
 

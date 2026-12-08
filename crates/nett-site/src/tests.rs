@@ -12,7 +12,7 @@ use nett_trust::payload::{PortRange, Protocol};
 use crate::changes::describe;
 use crate::compose::{connections, desired};
 use crate::dir::{SiteDir, new_device_ids, new_node_id};
-use crate::ops::{MachineChange, MachineOptions, NewDevice};
+use crate::ops::{AliasTo, MachineChange, MachineOptions, NewDevice};
 use crate::sign::{PAYLOAD_VALIDITY_SECS, RESIGN_BEFORE_SECS, expand_rules, sign};
 use crate::state::{NodeKeys, Part, RuleId, State};
 
@@ -1740,6 +1740,7 @@ fn device_site(dir: &Path) -> (SiteDir, State) {
                     credential_id,
                     public_key: X25519PublicKey::from_bytes([k; 32]),
                     limited,
+                    dns: false,
                     // The first names it, the second reuses it
                     gateway: (n == "phone").then(|| name("edge-vps")),
                 },
@@ -1936,6 +1937,7 @@ fn a_gateway_is_a_gateway_while_devices_come_through_it() {
                     credential_id,
                     public_key: X25519PublicKey::from_bytes([9; 32]),
                     limited: false,
+                    dns: false,
                     gateway: None,
                 },
             )
@@ -1952,6 +1954,7 @@ fn a_gateway_is_a_gateway_while_devices_come_through_it() {
                     credential_id,
                     public_key: X25519PublicKey::from_bytes([9; 32]),
                     limited: false,
+                    dns: false,
                     gateway: Some(name("mac")),
                 },
             )
@@ -1968,6 +1971,149 @@ fn a_site_without_devices_serializes_as_before() {
     assert!(!json.contains("devices"));
     assert!(!json.contains("gateway"));
     assert!(!json.contains("revoked_credentials"));
+    assert!(!json.contains("aliases"));
+}
+
+#[test]
+fn a_limited_device_with_dns_gets_a_rule_to_its_gateway() {
+    let (_tmp, dir) = temp_dir("device-dns");
+    let (site, mut state) = site(&dir);
+    for (n, limited, k) in [("phone", false, 0x61), ("work", true, 0x62)] {
+        let (device_id, credential_id) = new_device_ids().expect("ids");
+        state
+            .add_device(
+                name(n),
+                NewDevice {
+                    device_id,
+                    credential_id,
+                    public_key: X25519PublicKey::from_bytes([k; 32]),
+                    limited,
+                    dns: true,
+                    gateway: Some(name("edge-vps")),
+                },
+            )
+            .expect("add device");
+    }
+    signed(&site, &mut state);
+    // phone reaches every machine already; work only by rules
+    assert_eq!(state.rules.len(), 1, "{:?}", state.rules);
+    let rule = state.rules.values().next().expect("rule");
+    let dns = PortRange {
+        protocol: Protocol::Udp,
+        first: 53,
+        last: 53,
+    };
+    assert_eq!(rule.ports, vec![dns]);
+    let rules = expand_rules(&state).expect("expanded");
+    let work = state.devices[&name("work")].credential.addresses.ipv4;
+    let gateway = state.machine(&name("edge-vps")).expect("gateway").mesh.ipv4;
+    let r = &rules[1];
+    assert!(
+        r.from
+            .contains(&nett_core::prefix::IpPrefix::host(work.into()))
+    );
+    assert!(r.to.contains(&nett_core::prefix::IpPrefix::host(gateway.into())));
+    // It goes with the device
+    state.remove_device(&name("work")).expect("removed");
+    assert!(state.rules.is_empty());
+}
+
+#[test]
+fn aliases_point_at_machines_and_routed_addresses_only() {
+    let (_tmp, dir) = temp_dir("aliases");
+    let (site, mut state) = site(&dir);
+    state
+        .set_routes(&name("nas"), vec!["192.0.2.0/24".parse().expect("prefix")])
+        .expect("routes");
+    signed(&site, &mut state);
+    let old = state.clone();
+    state
+        .set_alias(name("grafana"), Some(AliasTo::Machine(name("nas"))))
+        .expect("grafana");
+    state
+        .set_alias(
+            name("printer"),
+            Some(AliasTo::Address("192.0.2.20".parse().expect("ip"))),
+        )
+        .expect("printer");
+    let lines = describe(&old, &state);
+    assert!(
+        lines.contains(&"+ grafana.nett.internal -> nas".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"+ printer.nett.internal -> 192.0.2.20 (nas.routes)".to_owned()),
+        "{lines:?}"
+    );
+    // Outside every route, a machine's own name, a machine that is not there
+    let refused = [
+        (
+            "outside",
+            AliasTo::Address("198.51.100.1".parse().expect("ip")),
+        ),
+        ("mac", AliasTo::Machine(name("nas"))),
+        ("ghost", AliasTo::Machine(name("missing"))),
+    ];
+    for (n, to) in refused {
+        let before = state.clone();
+        assert!(state.set_alias(name(n), Some(to)).is_err(), "{n}");
+        assert_eq!(state, before, "{n}");
+    }
+    assert!(state.set_alias(name("ghost"), None).is_err());
+    // Names are shared with machines and devices
+    assert!(
+        state
+            .add(
+                name("grafana"),
+                MachineOptions::default(),
+                new_node_id().expect("id")
+            )
+            .is_err()
+    );
+    let (device_id, credential_id) = new_device_ids().expect("ids");
+    assert!(
+        state
+            .add_device(
+                name("printer"),
+                NewDevice {
+                    device_id,
+                    credential_id,
+                    public_key: X25519PublicKey::from_bytes([0x71; 32]),
+                    limited: false,
+                    dns: false,
+                    gateway: Some(name("edge-vps")),
+                },
+            )
+            .is_err()
+    );
+    // Every machine's desired state carries them, and the mesh accepts it
+    signed(&site, &mut state);
+    let doc = desired(&state, &name("mac"))
+        .expect("composed")
+        .expect("signed");
+    assert_eq!(doc.aliases.len(), 2);
+    DesiredMesh::from_doc(doc).expect("valid");
+    // Routes that no longer cover an alias take it, and so does its machine leaving
+    let old = state.clone();
+    state
+        .set_routes(
+            &name("nas"),
+            vec!["198.51.100.0/24".parse().expect("prefix")],
+        )
+        .expect("routes");
+    let lines = describe(&old, &state);
+    assert!(
+        lines.contains(&"- printer.nett.internal: no route covers 192.0.2.20".to_owned()),
+        "{lines:?}"
+    );
+    let old = state.clone();
+    state.remove(&name("nas")).expect("removed");
+    let lines = describe(&old, &state);
+    assert!(
+        lines.contains(&"- grafana.nett.internal: its machine leaves".to_owned()),
+        "{lines:?}"
+    );
+    assert!(state.aliases.is_empty());
 }
 
 #[test]

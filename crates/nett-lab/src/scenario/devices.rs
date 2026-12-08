@@ -9,6 +9,9 @@
 //! - phone reaches m's services and g; work reaches the allowed port on m and nothing else;
 //! - m cannot open a connection to phone, which no rule allows;
 //! - g's status lists both devices with a handshake;
+//! - phone, asking g as a device added with `--dns` does, resolves m's name, work's name and a name
+//!   outside the mesh, which g forwards to the server its resolv.conf names (a helper in h); g's own
+//!   query for that name, like a member's, is refused;
 //! - With IPv4 forwarding turned off on g, g lists the problem within its next check, and the
 //!   problem goes once forwarding is back on;
 //! - After `nett site device remove phone`, phone no longer reaches m;
@@ -36,6 +39,11 @@ const RETRY: Duration = Duration::from_secs(90);
 /// How long a connection attempt that should be blocked is given.
 const BLOCKED: Duration = Duration::from_secs(3);
 const COMMENT: &str = "nett: devices through this mobile gateway";
+/// A name outside the mesh, and what the server g forwards to answers for it.
+const OUTSIDE_NAME: &str = "outside.example.com";
+const OUTSIDE_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
+/// How long a name gets to resolve as expected: the gateway learns its devices with the change.
+const RESOLVE: Duration = Duration::from_secs(15);
 
 pub fn devices(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Report> {
     let topo = Topology::load(topology)?;
@@ -115,6 +123,19 @@ pub fn devices(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
         .to_owned();
     h.start_hub()?;
     h.site_cmd(&["link", &code])?;
+    // The DNS server outside the mesh, in h, which g's resolv.conf names
+    lab.helper_in(
+        &ns_h,
+        &[
+            "dns-answer",
+            "--listen",
+            "0.0.0.0:53",
+            "--answer",
+            &OUTSIDE_ANSWER.to_string(),
+        ],
+        &out.join("dns-answer.log"),
+    )?;
+    let _resolv_conf = NetnsResolvConf::write(&ns_g, hub_ip)?;
     let mut nodes = Vec::new();
     for (name, public) in [("g", true), ("m", false)] {
         let mut args = vec!["add", name, "--yes"];
@@ -318,6 +339,38 @@ pub fn devices(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
             |o| o.lines().last().unwrap_or_default().to_owned(),
         ),
     );
+    // Names through the gateway (design/names-and-diagnostics.md section 2.1)
+    let g_dns = SocketAddr::new(std::net::IpAddr::V4(g.mesh_ipv4), 53);
+    let resolve = |netns: &str, name: &str| -> String {
+        run_in(
+            netns,
+            &me.to_string_lossy(),
+            ["resolve", "--to", &g_dns.to_string(), "--name", name],
+        )
+        .map_or_else(|e| format!("error {e:#}"), |o| o.trim().to_owned())
+    };
+    for (name, want) in [
+        ("m.nett.internal", format!("answer {}", m.mesh_ipv4)),
+        ("work.nett.internal", format!("answer {}", addresses[1])),
+        (OUTSIDE_NAME, format!("answer {OUTSIDE_ANSWER}")),
+    ] {
+        let mut got = String::new();
+        let ok = until(RESOLVE, || {
+            got = resolve(phone_ns, name);
+            got == want
+        });
+        report.check(
+            &format!("names:phone-resolves:{name}"),
+            ok,
+            format!("phone asks g for {name}: {got}"),
+        );
+    }
+    let own = resolve(&ns_g, OUTSIDE_NAME);
+    report.check(
+        "names:only-devices-forwarded",
+        own == "rcode 5",
+        format!("g asks itself for {OUTSIDE_NAME}: {own}"),
+    );
     report.check(
         "work:reaches-allowed-port",
         reaches(work_ns, SocketAddr::new(m_ip, 8080)),
@@ -412,6 +465,30 @@ pub fn devices(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
     // The device namespaces go with the lab's other namespaces when it is dropped
     drop(lab);
     Ok(report)
+}
+
+/// g's `/etc/resolv.conf` as `ip netns exec` shows it to what it starts in g's namespace: the server
+/// g forwards its devices' queries to. Removed when dropped.
+struct NetnsResolvConf(PathBuf);
+
+impl NetnsResolvConf {
+    fn write(netns: &str, server: Ipv4Addr) -> anyhow::Result<Self> {
+        let dir = Path::new("/etc/netns").join(netns);
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let guard = Self(dir);
+        std::fs::write(
+            guard.0.join("resolv.conf"),
+            format!("nameserver {server}\n"),
+        )
+        .context("writing resolv.conf")?;
+        Ok(guard)
+    }
+}
+
+impl Drop for NetnsResolvConf {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
 }
 
 /// Sets up `wg0` in `netns` from an exported WireGuard configuration, as a WireGuard client would,

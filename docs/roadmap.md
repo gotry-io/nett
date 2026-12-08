@@ -108,7 +108,7 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 
 - [x] Device and credential model; mobile gateway ([design/devices.md](design/devices.md))
 - [x] Export of standard WireGuard configurations (configuration file and QR code)
-- [ ] Hostname aliases (`hostnames`) and names for devices
+- [x] Hostname aliases (`hostnames`) and names for devices: `nett site alias`, and `nett site device add --dns` for names through the gateway ([design/names-and-diagnostics.md](design/names-and-diagnostics.md) section 2; CI, `access` and `devices` scenarios)
 - [ ] HTTPS CONNECT proxy in nett-relay (HTTP/2 only on entry nodes)
 - [ ] On entry nodes the reverse proxy hands the TLS transport and CONNECT to nett-relay by domain name, and members verify that relay by CA certificates and domain name; the Hub's Compose example with Caddy includes this section
 - [x] TLS transport on macOS (in the nett daemon, ADR 0013)

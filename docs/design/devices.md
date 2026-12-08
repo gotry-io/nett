@@ -14,7 +14,8 @@ A phone or a computer that does not run nett joins the mesh with a standard Wire
 |---|---|
 | Devices with one WireGuard credential each, added and removed with `nett site device` | More than one credential per device; CONNECT credentials (mesh.md section 5.4) |
 | The `gateway` role on a public Linux machine with kernel WireGuard | A gateway on the userspace data plane (DSM, macOS), and a second gateway a credential moves to (mesh.md section 13) |
-| Devices that reach every machine, and limited devices that reach only what rules allow (section 5) | Names for devices: the exported configuration carries no DNS server, and devices use mesh addresses |
+| Devices that reach every machine, and limited devices that reach only what rules allow (section 5) | |
+| Names: every machine resolves `<device>.nett.internal`; a device added with `--dns` uses its gateway as its DNS server, which forwards its other queries (names-and-diagnostics.md section 2.1) | DNS over TCP from devices |
 | Export of a standard WireGuard configuration (file and QR code) | Configurations in the formats of particular apps: a client that takes WireGuard settings in a format of its own, such as a proxy app's WireGuard outbound, is set up from the same fields |
 | The devices a gateway serves, with their last handshake, in that gateway's status | Devices in `nett site status` |
 
@@ -48,6 +49,7 @@ $ nett site device remove work
 ```
 
 - `nett site device add <name>` adds a device with one credential: the signing tool generates the key pair, assigns the next mesh address pair (mesh.md section 3), signs the credential, and writes the exported configuration (section 8). `--limited` makes it reach only what rules allow (section 5);
+- **`--dns`** writes the gateway's mesh address into the configuration as its DNS server, so the device resolves names under `nett.internal`. A standard WireGuard client then sends all its queries there, and the gateway forwards the others to its own resolver (names-and-diagnostics.md section 2.1): while the gateway is out of reach, the device resolves nothing until its tunnel is off. Without `--dns` the device keeps its own DNS and uses mesh addresses. With a Hub, the Hub and every machine run a release that forwards for devices before `--dns` is used. A device added earlier can use the gateway too: add `DNS = <the gateway's mesh IPv4>` to its `[Interface]`;
 - **The gateway is chosen with the device**: `--gateway <machine>` names the `public` machine the device joins through. The first device names one; later ones come through the same one unless they name another, and need to name one once devices come through more than one. A credential's gateway is fixed when it is created;
 - **A machine is a mobile gateway while devices come through it**: its node policy has the `gateway` role from the first device that names it, signed in the same change, until its last device is removed, when the role goes with it and nett's rule in the system's forwarding chain too (section 6). Machines do not go through gateways. A gateway cannot be removed, or become `dial-only`, while devices come through it;
 - `nett site device remove <name>` revokes the device's credential (identity revocation, auth.md section 10.4) and deletes the rules that name it, as `remove` does for a machine (site.md section 5.1);
@@ -79,7 +81,7 @@ $ nett site device remove work
 ## 5. Access
 
 - **Devices that reach every machine** (the default; mesh.md section 12): the signing tool expands them into one allow rule of the signed rule set, from the addresses of these devices to the mesh prefixes and every advertised route, on all ports. Machines enforce the signed rule set as they do now and need no notion of the user's devices;
-- **Limited devices** (`--limited`) get no such rule: like a member, a limited device reaches only what a rule names it in;
+- **Limited devices** (`--limited`) get no such rule: like a member, a limited device reaches only what a rule names it in. A limited device added with `--dns` gets one ordinary rule with it, to its gateway on `53/udp`, listed with the change and removable like any other;
 - **Towards devices**: connections to a device are denied unless a rule allows them, from members and from other devices alike;
 - `nett site rules` lists the expanded rule for devices first, without a number, so what devices reach is visible in the same list;
 - The rule set is installed on every machine (mesh.md section 12), so the gateway filters the device traffic it forwards and the machine it reaches filters it again.
@@ -109,6 +111,7 @@ The signing tool writes the file with mode `0600`, refusing to overwrite an exis
 PrivateKey = …
 Address = 100.88.0.9/32, fd…::9/128
 MTU = 1280
+DNS = <the gateway's mesh IPv4>   # only with --dns
 
 [Peer]
 PublicKey = <the gateway's mesh public key>
@@ -125,7 +128,7 @@ PersistentKeepalive = 25
 
 | Level | Content |
 |---|---|
-| Unit tests | Signing and verifying a credential; a revoked, overlapping or unsigned credential and one whose gateway lacks the role are rejected alone; the expanded rule for devices covers the mesh prefixes and the routes and leaves limited devices out; removing a device revokes it and strips its rules, and the last one takes its gateway's role; the exported files hold the right keys, addresses and endpoint and are written `0600` |
+| Unit tests | Signing and verifying a credential; a revoked, overlapping or unsigned credential and one whose gateway lacks the role are rejected alone; the expanded rule for devices covers the mesh prefixes and the routes and leaves limited devices out; removing a device revokes it and strips its rules, and the last one takes its gateway's role; a limited device added with `--dns` gets its rule to the gateway's `53/udp`; the exported files hold the right keys, addresses, endpoint and, with `--dns`, DNS server, and are written `0600` |
 | Hub integration tests | A push with a device verifies the credential; a revoked credential never comes back; a device disappears only with a revocation |
-| Lab scenario `devices` | Network namespaces with plain `wg` as the devices, a gateway with a Docker-style `filter FORWARD` chain that drops, and a member behind NAT: the device reaches the member and the gateway; a limited device reaches only its allowed port; the member cannot open a connection to the device; after `device remove` the device's traffic stops; with IPv4 forwarding off the gateway lists the problem; the rule added to the `FORWARD` chain goes with the gateway's last device |
+| Lab scenario `devices` | Network namespaces with plain `wg` as the devices, a gateway with a Docker-style `filter FORWARD` chain that drops, and a member behind NAT: the device reaches the member and the gateway; a limited device reaches only its allowed port; the member cannot open a connection to the device; after `device remove` the device's traffic stops; with IPv4 forwarding off the gateway lists the problem; the rule added to the `FORWARD` chain goes with the gateway's last device; through the gateway, a device resolves a member's and a device's name and a name outside the mesh, which the gateway refuses to answer for itself |
 | Real machines | gw as the gateway; the work computer reaches the admin console on gw and nothing else; the iPhone with the WireGuard app reaches services at home and the other machines |

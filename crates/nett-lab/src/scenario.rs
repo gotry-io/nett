@@ -4666,6 +4666,26 @@ pub fn access(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Report
         routes_on_edge.trim().replace('\n', "; "),
     );
 
+    // Aliases (design/site.md section 4.2), from edge's own responder: one that points at an
+    // address no route covers does not resolve
+    let edge_dns = format!("{}:{}", edge.mesh_ipv4, nett_mesh::dns::PORT);
+    for (name, want) in [
+        (
+            "app-host.nett.internal",
+            format!("answer {}", app.mesh_ipv4),
+        ),
+        ("app-svc.nett.internal", format!("answer {svc}")),
+        ("app-hidden.nett.internal", "rcode 3".to_owned()),
+    ] {
+        let got = run_in(
+            &ns_edge,
+            &me.to_string_lossy(),
+            ["resolve", "--to", edge_dns.as_str(), "--name", name],
+        )
+        .map_or_else(|e| format!("error {e:#}"), |o| o.trim().to_owned());
+        report.check(&format!("alias:{name}"), got == want, got);
+    }
+
     // Edge accesses the port the service allows: connects; the source the service sees is app's
     // address in the service network (Edge's source NAT takes effect before Docker's masquerade,
     // and app replaces it with its own address when forwarding)

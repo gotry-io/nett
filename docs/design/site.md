@@ -35,7 +35,9 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site edge <machine>` | Set this machine's Edge sources (section 5.2) |
 | `nett site routes <machine>` | Set the routes this machine advertises (section 5.2) |
 | `nett site serve <machine>` | Set the ports this machine serves to its services on `127.0.0.1` (section 5.3) |
-| `nett site device add <name>` | Add a device, which joins through the `public` machine `--gateway` names, and export its configuration; `nett site device remove <name>` revokes it (devices.md section 3) |
+| `nett site alias <name> <machine or address>` | Add or change an alias under `nett.internal`, or remove it with `--none` (section 4.2) |
+| `nett site aliases` | List aliases |
+| `nett site device add <name>` | Add a device, which joins through the `public` machine `--gateway` names, and export its configuration, with `--dns` naming the gateway as its DNS server; `nett site device remove <name>` revokes it (devices.md section 3) |
 | `nett site devices` | List devices |
 | `nett site allow` | Add an access rule (section 5.1) |
 | `nett site rules` | List access rules; `nett site rules remove <number>` deletes one |
@@ -45,8 +47,8 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site link` | Link with the Hub (hub.md section 3.1) |
 
 - Run only on the computer that holds the site, as an ordinary user, without `sudo`; the site directory defaults to `$XDG_CONFIG_HOME/nett` (`~/.config/nett` when unset), and `--dir` can place it elsewhere;
-- Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
-- Viewing commands (`rules`, `status`, `devices`) output the full content with `--json`.
+- Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `alias`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
+- Viewing commands (`rules`, `status`, `aliases`, `devices`) output the full content with `--json`.
 
 ## 4. Machines
 
@@ -90,6 +92,21 @@ Sign and push? [y/N] y
 - `--port` sets the UDP relay port (default `41822`); `--tls <port>` also serves the TLS transport on that TCP port (default `443`, mesh.md section 5.3), `--no-tls` serves UDP only. When a reverse proxy already holds 443 on the machine, pick another port (mesh.md section 5.3). `--obfs` also serves obfuscated UDP, for networks that block WireGuard, on a random port unless `--obfs-port` gives one, and `--no-obfs` stops it (design/obfuscation.md); the listing names the port to open in the machine's firewall or security group. Options not given keep their current value. `--off` stops the relay; the paths through it go away from every connection;
 - The relay creates its own TLS certificate the first time it starts; the members check it by fingerprint. With a Hub, the Hub learns the fingerprint from the machine's status, and the TLS candidates appear after that; without a Hub, give it with `--fingerprint` from `sudo nett status` on that machine;
 - Being a relay is not signed: a relay sees only ciphertext, and a wrong relay affects connectivity, not privileges. The probe token between each member and each relay (mesh.md section 7.2) is derived from the site's relay key (section 8), so the site and the Hub compute the same tokens and store none of them.
+
+### 4.2 Aliases
+
+```
+$ nett site alias grafana nas
++ grafana.nett.internal -> nas
+Sign and push? [y/N] y
+$ nett site alias printer 192.0.2.20
++ printer.nett.internal -> 192.0.2.20 (nas.routes)
+```
+
+- An alias is one more name under `nett.internal` (mesh.md section 11): `nett site alias <name> <machine>` points it at a machine's mesh addresses, `nett site alias <name> <address>` at one address inside the routes a machine advertises (section 5.2), for a LAN host that runs no nett. Running it again with the same name points the alias elsewhere; `--none` removes it, and `nett site aliases` lists them;
+- The name follows the rules for machine names and is not the name of a machine, a device or another alias: machines, devices and aliases share one namespace, so an alias never hides a machine. Adding a machine or a device with an alias's name is refused until the alias is removed;
+- An alias goes with what it points at: removing its machine, or advertised routes that no longer cover its address, removes the alias, and the change listing says so;
+- Aliases are not signed: a name only locates, and every machine resolves an alias only to a member it admitted or an address inside a route it verified (names-and-diagnostics.md section 2). Changing them signs nothing; they are listed, confirmed and delivered like the rest of the site (section 7). With a Hub, the Hub and every machine run a release that knows aliases before the first one is added.
 
 ## 5. Permissions
 
@@ -199,5 +216,5 @@ Next, for each machine:
 
 | Level | Content |
 |---|---|
-| Unit tests | The change each modifying command makes to the site state and the listed changes; no change when validation fails; numbers are not reused; when a machine is removed or an Edge or routes are removed, the rules that reference it are cleaned up, and a new machine with the same name gets a new node ID and address and none of the old rules; derivation of connections (every pair involved in a rule, `dial-only` to all `public`, candidate paths); the split between widening and narrowing; unchanged artifacts keep their original signature; no modification when not on a terminal and without `--yes`; the generated desired state is accepted by the mesh |
+| Unit tests | The change each modifying command makes to the site state and the listed changes; no change when validation fails; numbers are not reused; when a machine is removed or an Edge or routes are removed, the rules that reference it are cleaned up, and a new machine with the same name gets a new node ID and address and none of the old rules; an alias points only at a machine or inside its routes, shares names with machines and devices, and goes with its machine or with the routes that cover it; derivation of connections (every pair involved in a rule, `dial-only` to all `public`, candidate paths); the split between widening and narrowing; unchanged artifacts keep their original signature; no modification when not on a terminal and without `--yes`; the generated desired state is accepted by the mesh |
 | CI | The macOS install flow (release.md section 4) adds the local machine with `nett site add` |
