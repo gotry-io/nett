@@ -161,7 +161,11 @@ impl Config {
             self.ipv4,
             self.ipv6,
             self.dns
-                .map_or_else(String::new, |d| format!("DNS = {d}\n")),
+                // An entry that is not an address is a search domain to WireGuard clients
+                .map_or_else(String::new, |d| format!(
+                    "DNS = {d}, {}\n",
+                    nett_mesh::dns::SUFFIX
+                )),
             self.gateway_key,
             self.endpoint,
             self.allowed_list(),
@@ -252,7 +256,7 @@ mod tests {
             ..config()
         }
         .wireguard();
-        assert!(text.contains("MTU = 1280\nDNS = 100.88.0.2\n\n[Peer]\n"));
+        assert!(text.contains("MTU = 1280\nDNS = 100.88.0.2, nett.internal\n\n[Peer]\n"));
     }
 
     #[test]

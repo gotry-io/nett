@@ -403,13 +403,21 @@ impl Platform for MacTun {
 /// section 3).
 pub const RESOLVER_FILE: &str = "/etc/resolver/nett.internal";
 
+/// What [`RESOLVER_FILE`] holds: the responder at `ipv4`, and the suffix as a search domain, which
+/// macOS adds to the search list for names alone.
+fn resolver_file(ipv4: std::net::Ipv4Addr) -> String {
+    let suffix = crate::dns::SUFFIX;
+    format!(
+        "# Written by the nett service: names under {suffix} resolve through this machine's\n\
+         # mesh address, and a name alone, such as nas, is tried as nas.{suffix} first.\n\
+         nameserver {ipv4}\nsearch {suffix}\n"
+    )
+}
+
 /// Points the system resolver's `nett.internal` at `ipv4`, rewriting the file only when it differs. A
 /// failure leaves names unresolved by the system resolver and is logged.
 pub fn point_resolver(ipv4: std::net::Ipv4Addr) {
-    let content = format!(
-        "# Written by the nett service: names under nett.internal resolve through this machine's\n\
-         # mesh address.\nnameserver {ipv4}\n"
-    );
+    let content = resolver_file(ipv4);
     let written = (|| {
         use std::os::unix::fs::PermissionsExt as _;
         // Readable by everyone like the rest of /etc: the mesh's umask keeps its own files
@@ -435,6 +443,13 @@ pub fn point_resolver(ipv4: std::net::Ipv4Addr) {
 mod tests {
     use super::*;
     use crate::dataplane::MESH_MTU;
+
+    #[test]
+    fn the_resolver_file_names_the_responder_and_searches_the_suffix() {
+        let text = resolver_file(std::net::Ipv4Addr::new(100, 88, 0, 4));
+        let settings: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(settings, ["nameserver 100.88.0.4", "search nett.internal"]);
+    }
 
     #[test]
     fn underlay_follows_the_physical_interface_for_ipv4_too() {

@@ -12,12 +12,16 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   routes that cover its address. The Hub and every machine need this release before the first
   alias is added.
 - `nett site device add --dns` names the gateway as the device's DNS server in the configuration it
-  writes. The gateway answers names under `nett.internal` and forwards its devices' other queries
+  writes, with `nett.internal` as its search domain, so `nas` alone resolves on the device. The
+  gateway answers names under `nett.internal` and forwards its devices' other queries
   to the first server in its own `/etc/resolv.conf`, at most 256 at a time and 32 for one device,
   answering `SERVFAIL` after 5 seconds without a reply. A limited device added with `--dns` gets a
   rule to its gateway's DNS port. Like an alias, it needs this release on the Hub and every machine
-  first. A device added earlier can add `DNS = <the gateway's mesh IPv4>` to its configuration by
-  hand.
+  first. A device added earlier can add `DNS = <the gateway's mesh IPv4>, nett.internal` to its
+  configuration by hand.
+- `nett.internal` is a search domain on macOS and on Linux with systemd-resolved, so a machine's
+  name alone resolves: `ssh nas` reaches `nas.nett.internal`. Other names resolve as before. It
+  takes effect when the nett service starts again, as an upgrade does.
 
 ## [0.12.3] - 2026-12-08
 

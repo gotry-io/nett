@@ -1504,7 +1504,10 @@ mod tests {
         let state = SiteDir::open(&dir).expect("open").load().expect("load");
         let gw = state.machines[&name("gw")].mesh.ipv4;
         let conf = std::fs::read_to_string(out.join("phone.conf")).expect("conf");
-        assert!(conf.contains(&format!("\nDNS = {gw}\n")), "{conf}");
+        assert!(
+            conf.contains(&format!("\nDNS = {gw}, nett.internal\n")),
+            "{conf}"
+        );
     }
 
     #[test]

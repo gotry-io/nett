@@ -1,8 +1,9 @@
 //! `nett resolver` (design/names-and-diagnostics.md section 3): run by the nett unit after the
 //! service starts (`ExecStartPost=+`, with full privileges). It sends names under `nett.internal` to this
 //! machine's DNS responder through systemd-resolved: on `nett0`, the mesh IPv4 as its DNS server, the
-//! routing domain `~nett.internal`, and no default route. It never fails the unit: without
-//! systemd-resolved, or when `nett0` does not come up in time, it says so and exits 0.
+//! domain `nett.internal`, which also makes a name alone such as `nas` resolve, and no default
+//! route. It never fails the unit: without systemd-resolved, or when `nett0` does not come up in
+//! time, it says so and exits 0.
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -48,8 +49,9 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let ip = ipv4.to_string();
     let steps: [&[&str]; 3] = [
         &["dns", INTERFACE, &ip],
-        &["domain", INTERFACE, "~nett.internal"],
-        // Older versions do not know this setting; the routing domain alone keeps other names away
+        // Without `~`, systemd-resolved both sends names under it here and searches it
+        &["domain", INTERFACE, nett_mesh::dns::SUFFIX],
+        // Older versions do not know this setting; the domain alone keeps other names away
         &["default-route", INTERFACE, "false"],
     ];
     for args in steps {

@@ -33,8 +33,8 @@ dig @<this machine's mesh IPv4> <name>.nett.internal
 
 If that answers and programs still do not resolve the name, the system resolver does not send the suffix to it:
 
-- **macOS**: `/etc/resolver/nett.internal` should hold `nameserver <mesh IPv4>`; the nett service writes it. Check with `scutil --dns | grep -A3 nett.internal`.
-- **Linux with systemd-resolved**: `resolvectl status nett0` should list the mesh IPv4 as its DNS server and `~nett.internal` as its domain. Programs reach these settings only when `/etc/resolv.conf` points at systemd-resolved's stub (`nameserver 127.0.0.53`). Some images point it at the upstream servers instead; then only `resolvectl query <name>.nett.internal` resolves the names. To use them everywhere, point the file at the stub (this sends every program's queries through systemd-resolved):
+- **macOS**: `/etc/resolver/nett.internal` should hold `nameserver <mesh IPv4>` and `search nett.internal`; the nett service writes it. Check with `scutil --dns | grep -A3 nett.internal`.
+- **Linux with systemd-resolved**: `resolvectl status nett0` should list the mesh IPv4 as its DNS server and `nett.internal` as its domain. Programs reach these settings only when `/etc/resolv.conf` points at systemd-resolved's stub (`nameserver 127.0.0.53`). Some images point it at the upstream servers instead; then only `resolvectl query <name>.nett.internal` resolves the names. To use them everywhere, point the file at the stub (this sends every program's queries through systemd-resolved):
 
   ```
   sudo ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
