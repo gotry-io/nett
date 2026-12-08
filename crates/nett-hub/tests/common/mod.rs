@@ -151,6 +151,17 @@ pub async fn call(
     token: Option<&str>,
     body: Vec<u8>,
 ) -> (StatusCode, Vec<u8>) {
+    send(app, method, path, token, Body::from(body)).await
+}
+
+/// As `call`, with a body the test hands over as it likes: in parts, late or never.
+pub async fn send(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Body,
+) -> (StatusCode, Vec<u8>) {
     let mut req = Request::builder()
         .method(method)
         .uri(path)
@@ -160,7 +171,7 @@ pub async fn call(
     }
     let res = app
         .clone()
-        .oneshot(req.body(Body::from(body)).expect("request"))
+        .oneshot(req.body(body).expect("request"))
         .await
         .expect("response");
     let status = res.status();

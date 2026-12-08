@@ -380,6 +380,7 @@
   "paths": {
     "/api/v1/link": {
       "post": {
+        "description": "The Hub reads this request before it knows who sent it, so it reads few at a time, takes no\nmore than a link request holds and waits for it only so long (design/hub.md section 4).",
         "operationId": "link",
         "requestBody": {
           "content": {
@@ -410,7 +411,7 @@
                 }
               }
             },
-            "description": "The trust anchor list is not valid"
+            "description": "Not a link request, or its trust anchor list is not valid"
           },
           "403": {
             "content": {
@@ -421,6 +422,36 @@
               }
             },
             "description": "The link code is wrong, expired or used"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request did not arrive in time"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Larger than a link request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "As many link requests as the Hub reads at a time are in progress"
           }
         },
         "summary": "Links the site to this Hub with the one-time secret from the link code, and pins the site's\ntrust anchor list (design/hub.md section 3.1). Returns the site's owner token, once.",

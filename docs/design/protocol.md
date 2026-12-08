@@ -249,6 +249,8 @@ message Task {
 |---|---|
 | Node connections | 256 at a time, the site's member limit; more are refused with HTTP 503 before the WebSocket upgrade |
 | Handshakes in progress | 16 at a time, each within 10 seconds; more are closed without a reply |
+| Link requests | 4 read at a time, each at most 64 KiB and within 10 seconds; a larger one is refused with HTTP 413 before it is parsed, and one more with HTTP 503 before its body is read (hub.md section 4) |
+| Requests of the owner | The owner token is checked before the body is read; a pushed site is at most 4 MiB, as a desired state file is |
 | Messages per session | 50 per second on average, bursts of 200; a node above that gets `RATE_LIMITED` and the session closes |
 | `PathSwitch` queued for a node | 16; further ones are dropped |
 | Live views | 4 streams at a time, 64 messages queued for each; a full queue drops its oldest and tells the view to read the status again (top.md section 6) |

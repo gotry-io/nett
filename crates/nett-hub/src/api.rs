@@ -2,10 +2,12 @@
 //! `/node/v1/connect` is the node gateway.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{DefaultBodyLimit, State as AxumState};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State as AxumState};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Router, body::Bytes};
@@ -20,21 +22,33 @@ use nett_proto::api::{
 use nett_site::state::State;
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
 
-use crate::hub::{Hub, PushError};
+use crate::hub::{Hub, MAX_LINK_REQUESTS, PushError};
 use crate::{now, random, sha256};
 
+/// The largest link request. It holds the one-time secret and the trust anchor list, and a signed
+/// payload, the one that updates the list among them, is no larger than this.
+pub const MAX_LINK_BYTES: usize = nett_trust::canonical::MAX_DOCUMENT_BYTES;
+
+/// How long the Hub waits for the body of a link request.
+const LINK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The two routes that read a body each take what theirs holds (protocol.md section 11).
 pub fn router(hub: Arc<Hub>) -> Router {
+    let site_bytes = usize::try_from(MAX_DESIRED_BYTES).unwrap_or(usize::MAX);
     Router::new()
-        .route(LINK_PATH, post(link))
-        .route(SITE_PATH, put(push))
+        .route(
+            LINK_PATH,
+            post(link).layer(DefaultBodyLimit::max(MAX_LINK_BYTES)),
+        )
+        .route(
+            SITE_PATH,
+            put(push).layer(DefaultBodyLimit::max(site_bytes)),
+        )
         .route(STATUS_PATH, get(status))
         .route(UPDATES_PATH, get(updates))
         .route(EVENTS_PATH, get(events))
         .route(LINKS_STREAM_PATH, get(links_stream))
         .route(CONNECT_PATH, get(crate::gateway::connect))
-        .layer(DefaultBodyLimit::max(
-            usize::try_from(MAX_DESIRED_BYTES).unwrap_or(usize::MAX),
-        ))
         .with_state(hub)
 }
 
@@ -65,49 +79,88 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Returns the reply that rejects a request when it does not carry the site's owner token.
-async fn unauthorized(hub: &Hub, headers: &HeaderMap) -> Option<Response> {
-    let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return Some(problem(
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "a site token is needed",
-        ));
-    };
-    let stored = match hub.db.hub().await {
-        Ok(row) => row.and_then(|h| h.owner_token_hash),
-        Err(e) => return Some(internal(e)),
-    };
-    match stored {
-        Some(hash) if same(&hash, &sha256(token.as_bytes())) => None,
-        _ => Some(problem(
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "the site token is not valid",
-        )),
+/// The site's owner: a handler that takes this runs only for a request with the site's owner
+/// token. The token is in the headers, so a request without it is refused before the Hub reads
+/// its body.
+pub(crate) struct Owner;
+
+impl FromRequestParts<Arc<Hub>> for Owner {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, hub: &Arc<Hub>) -> Result<Self, Response> {
+        let Some(token) = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        else {
+            return Err(problem(
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized",
+                "a site token is needed",
+            ));
+        };
+        let stored = match hub.db.hub().await {
+            Ok(row) => row.and_then(|h| h.owner_token_hash),
+            Err(e) => return Err(internal(e)),
+        };
+        match stored {
+            Some(hash) if same(&hash, &sha256(token.as_bytes())) => Ok(Self),
+            _ => Err(problem(
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized",
+                "the site token is not valid",
+            )),
+        }
     }
 }
 
 /// Links the site to this Hub with the one-time secret from the link code, and pins the site's
 /// trust anchor list (design/hub.md section 3.1). Returns the site's owner token, once.
+///
+/// The Hub reads this request before it knows who sent it, so it reads few at a time, takes no
+/// more than a link request holds and waits for it only so long (design/hub.md section 4).
 #[utoipa::path(
     post, path = "/api/v1/link", tag = "site",
     request_body = LinkRequest,
     responses(
         (status = 200, description = "Linked", body = LinkResponse),
-        (status = 400, description = "The trust anchor list is not valid", body = Problem),
+        (status = 400, description = "Not a link request, or its trust anchor list is not valid", body = Problem),
         (status = 403, description = "The link code is wrong, expired or used", body = Problem),
+        (status = 408, description = "The request did not arrive in time", body = Problem),
+        (status = 413, description = "Larger than a link request", body = Problem),
+        (status = 503, description = "As many link requests as the Hub reads at a time are in progress", body = Problem),
     ),
     extensions(("x-nett-scope" = json!("link code")), ("x-nett-risk" = json!("high"))),
 )]
-pub(crate) async fn link(
-    AxumState(hub): AxumState<Arc<Hub>>,
-    Json(req): Json<LinkRequest>,
-) -> Response {
+pub(crate) async fn link(AxumState(hub): AxumState<Arc<Hub>>, request: Request) -> Response {
+    let Ok(_reading) = hub.links.try_acquire() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many link requests",
+            format!("the Hub reads {MAX_LINK_REQUESTS} link requests at a time; try again"),
+        );
+    };
+    let body =
+        match tokio::time::timeout(LINK_READ_TIMEOUT, Bytes::from_request(request, &())).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(e)) => return problem(e.status(), "Link request not read", e.body_text()),
+            Err(_) => {
+                return problem(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "Link request not read",
+                    format!(
+                        "the request did not arrive within {} seconds",
+                        LINK_READ_TIMEOUT.as_secs()
+                    ),
+                );
+            }
+        };
+    let req: LinkRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(e) => return problem(StatusCode::BAD_REQUEST, "Bad link request", e.to_string()),
+    };
+    drop(body);
     let anchors: TrustAnchorsDoc = match serde_json::from_value(req.trust_anchors) {
         Ok(a) => a,
         Err(e) => return problem(StatusCode::BAD_REQUEST, "Bad trust anchors", e.to_string()),
@@ -164,14 +217,7 @@ pub(crate) async fn link(
     security(("owner_token" = [])),
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("medium"))),
 )]
-pub(crate) async fn push(
-    AxumState(hub): AxumState<Arc<Hub>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Some(r) = unauthorized(&hub, &headers).await {
-        return r;
-    }
+pub(crate) async fn push(_: Owner, AxumState(hub): AxumState<Arc<Hub>>, body: Bytes) -> Response {
     let state = match State::from_json(&body) {
         Ok(s) => s,
         Err(e) => return problem(StatusCode::BAD_REQUEST, "Site not accepted", e.to_string()),
@@ -207,10 +253,7 @@ pub(crate) async fn push(
     security(("owner_token" = [])),
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),
 )]
-pub(crate) async fn updates(AxumState(hub): AxumState<Arc<Hub>>, headers: HeaderMap) -> Response {
-    if let Some(r) = unauthorized(&hub, &headers).await {
-        return r;
-    }
+pub(crate) async fn updates(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Response {
     match hub.updates().await {
         Ok(updates) => Json(updates).into_response(),
         Err(e) => internal(e),
@@ -232,15 +275,9 @@ pub(crate) async fn updates(AxumState(hub): AxumState<Arc<Hub>>, headers: Header
     security(("owner_token" = [])),
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),
 )]
-pub(crate) async fn links_stream(
-    AxumState(hub): AxumState<Arc<Hub>>,
-    headers: HeaderMap,
-) -> Response {
+pub(crate) async fn links_stream(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Response {
     use crate::live::{KEEP_ALIVE, MAX_STREAMS, Next};
     use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-    if let Some(r) = unauthorized(&hub, &headers).await {
-        return r;
-    }
     let Some(view) = hub.views.open() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -277,13 +314,10 @@ pub(crate) async fn links_stream(
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),
 )]
 pub(crate) async fn events(
+    _: Owner,
     AxumState(hub): AxumState<Arc<Hub>>,
-    headers: HeaderMap,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Response {
-    if let Some(r) = unauthorized(&hub, &headers).await {
-        return r;
-    }
     let query = query.unwrap_or_default();
     let param = |name: &str| {
         query
@@ -328,10 +362,7 @@ pub(crate) async fn events(
     security(("owner_token" = [])),
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),
 )]
-pub(crate) async fn status(AxumState(hub): AxumState<Arc<Hub>>, headers: HeaderMap) -> Response {
-    if let Some(r) = unauthorized(&hub, &headers).await {
-        return r;
-    }
+pub(crate) async fn status(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Response {
     let rows = match hub.db.nodes().await {
         Ok(rows) => rows,
         Err(e) => return internal(e),

@@ -174,7 +174,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every wait has a total time limit, and a backoff starts over once things work again; a transfer whose length depends on the link instead stops when it makes no progress, and holds up nothing while it runs. A slow disk, a slow client or a flood never stalls forwarding or a server: costly work runs off the loop, and floods are capped per source before it. A process that stops lets its sessions finish and record their end.
 
-**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a reconnect wait only grows; a command reports done while the service is still exiting; a server exits under its long-lived connections.
+**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a request anyone can send is kept however many arrive and however slowly; a reconnect wait only grows; a command reports done while the service is still exiting; a server exits under its long-lived connections.
 
 **Where it holds**
 
@@ -182,6 +182,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The relay shares the nett daemon's runtime (ADR 0032): what the daemon does as it stops that waits (joining the local sockets' threads, which wait out their poll, and stopping the mesh's thread) runs on blocking threads, and the relay stops last, so a restart interrupts the connections through it only for the restart itself;
 - The local socket gives each request and the input after it a total time limit (status.md section 4);
 - The userspace data plane caps handshake messages per source and in total before the session layer (userspace.md section 4.1);
+- The Hub reads a few link requests at a time, each within a time limit (hub.md section 4, protocol.md section 11);
 - nett-node's reconnect wait starts over after a session that outlasted the longest wait (protocol.md section 8);
 - nett-node runs on a thread of its own in the nett daemon: a panic there ends that run only, the mesh keeps working, and nett-node starts again after 5 seconds; stopping the service ends it and the wait before its next run (ADR 0013);
 - A program download is abandoned after 60 seconds without data, from the Hub or the website, and runs in its own task beside the session (release.md section 7);
@@ -196,6 +197,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_slow_client_cannot_hold_the_socket_past_the_time_limit`
 - `nett-mesh:handshake_floods_are_capped_per_source_and_in_total`
 - `nett-mesh:over_budget_handshakes_get_no_response`
+- `nett-hub:link_requests_over_the_count_limit_are_refused`
+- `nett-hub:a_link_request_that_does_not_arrive_is_given_up`
 - `nett-node:reconnecting_starts_over_after_a_lasting_session`
 - `nett-node:a_panicking_run_starts_again`
 - `nett-node:stopping_ends_a_run_and_the_wait_before_the_next`
@@ -270,7 +273,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: configuration and files are validated at the boundary, against what the machine itself uses, before anything acts on them.
 
-**Breaks when** a value is valid on its own but collides with something nett uses (a port); a release starts reserving a port a site already gives a machine, and the machine then rejects the desired state it saved and starts without its mesh; a file is checked and then opened, so what is opened is not what was checked; or a parser reads a value nested inside its input again without counting it against its depth limit, so a request anyone can send overflows the stack and ends the process.
+**Breaks when** a value is valid on its own but collides with something nett uses (a port); a release starts reserving a port a site already gives a machine, and the machine then rejects the desired state it saved and starts without its mesh; a file is checked and then opened, so what is opened is not what was checked; or a parser reads a value nested inside its input again without counting it against its depth limit, so a request anyone can send overflows the stack and ends the process; or the Hub reads a request up to the size its largest request has before it knows the sender, so a few such requests fill the memory its service allows and the Hub is killed.
 
 **Where it holds**
 
@@ -279,7 +282,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The target names of a release manifest are checked before the Hub names files after them, and the version and target a node asks for are only compared with what the Hub holds, never used as a path (release.md section 7);
 - A TLS connection nett-relay hands to the relay in the daemon gets nothing forwarded and no answer until an authenticated probe identifies its member, and nett-relay closes one the relay has not answered within 30 seconds (mesh.md section 5.3);
 - Every datagram on a machine's obfuscated port is opened with its key before WireGuard or the mesh reads it, and what does not open, a replay among it, gets no answer; which port a peer is answered through is learned only from a packet WireGuard authenticated, so a forged source address moves no peer's replies between the ports (userspace.md section 4.1);
-- JSON from outside is bounded in size before it is parsed and in depth while it is: the link request, which the Hub parses before it looks at the link code, a machine's status report and signed payloads go through one parser whose depth limit counts every level, those of a value it reads again included (hub.md sections 3.1 and 5, auth.md section 10.5).
+- JSON from outside is bounded in size before it is parsed and in depth while it is: the link request, which the Hub parses before it looks at the link code, a machine's status report and signed payloads go through one parser whose depth limit counts every level, those of a value it reads again included (hub.md sections 3.1 and 5, auth.md section 10.5);
+- What the Hub reads before it knows the sender is as large as that request gets: a link request is at most 64 KiB, and on every other route the Hub checks the owner token, which is in the headers, before it reads the body (hub.md section 4, protocol.md section 11).
 
 **Guards**
 
@@ -293,6 +297,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:an_obfuscated_port_carries_the_tunnel_wrapped_both_ways`
 - `nett-mesh:an_obfuscated_port_carries_the_tunnel_and_the_probes`
 - `nett-hub:a_link_request_nested_without_bound_is_refused`
+- `nett-hub:a_link_request_over_the_size_limit_is_refused_unparsed`
+- `nett-hub:a_site_request_without_the_token_is_refused_before_its_body_is_read`
 
 **Not yet guarded**: a machine's status report and a signed payload nested the same way. They reach the one build of the parser the Hub links, so the link request's guard fails for them too when that parser stops counting the levels of a nested value.
 

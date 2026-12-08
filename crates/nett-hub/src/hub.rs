@@ -83,6 +83,8 @@ pub struct Hub {
     /// Node connections and handshakes in progress (protocol.md section 11).
     pub connections: Arc<tokio::sync::Semaphore>,
     pub handshakes: Arc<tokio::sync::Semaphore>,
+    /// Link requests being read (protocol.md section 11).
+    pub links: tokio::sync::Semaphore,
     /// Set when the Hub stops: every node session then says goodbye and ends.
     stopping: watch::Sender<bool>,
     /// Where the database snapshot for a backup is made; no backups without it.
@@ -155,6 +157,8 @@ pub const SWITCH_QUEUE: usize = 16;
 pub const MAX_CONNECTIONS: usize = nett_mesh::config::MAX_MEMBERS;
 /// Handshakes in progress at a time.
 pub const MAX_HANDSHAKES: usize = 16;
+/// Link requests read at a time: anyone who reaches the Hub can send one, and a site links once.
+pub const MAX_LINK_REQUESTS: usize = 4;
 
 /// The reason an enrollment is rejected, told to that machine as is (protocol.md section 4.3).
 #[derive(Debug, thiserror::Error)]
@@ -201,6 +205,7 @@ impl Hub {
                 .map(|d| crate::mirror::Mirror::new(d, release_keys)),
             connections: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES)),
+            links: tokio::sync::Semaphore::new(MAX_LINK_REQUESTS),
             stopping: watch::channel(false).0,
             data,
             backup: Mutex::new(None),

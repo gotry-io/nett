@@ -6,7 +6,13 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::body::Body;
 use axum::http::StatusCode;
+use nett_hub::api::MAX_LINK_BYTES;
+use nett_hub::hub::MAX_LINK_REQUESTS;
 use nett_proto::api::{LinkResponse, PushResponse, StatusResponse};
 
 use common::*;
@@ -96,8 +102,8 @@ fn nested_without_bound(layers: usize) -> String {
 }
 
 /// The link route parses its request before it looks at the link code, so anyone who reaches the
-/// Hub can send it this. A parser that follows the layers without counting them overflows the
-/// stack, which ends the process.
+/// Hub can send it this, with as many layers as a link request has room for. A parser that follows
+/// the layers without counting them overflows the stack, which ends the process.
 #[tokio::test]
 async fn a_link_request_nested_without_bound_is_refused() {
     let (_dir_tmp, dir) = temp_dir("link-nested");
@@ -106,10 +112,11 @@ async fn a_link_request_nested_without_bound_is_refused() {
     let secret = serde_json::to_string(&nett_proto::token::Bytes32(SECRET)).expect("secret");
     let body = format!(
         r#"{{"secret":{secret},"trust_anchors":{}}}"#,
-        nested_without_bound(200)
+        nested_without_bound(60)
     );
+    assert!(body.len() <= MAX_LINK_BYTES, "the parser gets this request");
     let (status, _) = call(&app, "POST", "/api/v1/link", None, body.into_bytes()).await;
-    assert!(status.is_client_error(), "{status}");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     // The Hub still answers, and the link code is unused
     let (status, _) = call(
         &app,
@@ -120,6 +127,112 @@ async fn a_link_request_nested_without_bound_is_refused() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// Anyone who reaches the Hub can send a link request, so the Hub takes no more than one holds.
+/// This one is a valid request with spaces after it: a Hub that parsed it would link.
+#[tokio::test]
+async fn a_link_request_over_the_size_limit_is_refused_unparsed() {
+    let (_dir_tmp, dir) = temp_dir("link-large");
+    let (_site, state) = site(&dir.join("site"));
+    let app = nett_hub::api::router(hub(&dir, URL).await);
+    let mut body = link_body(SECRET, &state);
+    body.resize(MAX_LINK_BYTES + 1, b' ');
+    let (status, _) = call(&app, "POST", "/api/v1/link", None, body.clone()).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    // One byte less is a link request, and the link code is unused
+    body.truncate(MAX_LINK_BYTES);
+    let (status, _) = call(&app, "POST", "/api/v1/link", None, body).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// A body that never arrives.
+fn stalled() -> Body {
+    Body::from_stream(futures_util::stream::pending::<std::io::Result<Vec<u8>>>())
+}
+
+/// Slow senders hold the Hub's memory for as long as it reads them, so it reads a few link
+/// requests at a time and refuses one more before reading it.
+#[tokio::test]
+async fn link_requests_over_the_count_limit_are_refused() {
+    let (_dir_tmp, dir) = temp_dir("link-many");
+    let (_site, state) = site(&dir.join("site"));
+    let hub = hub(&dir, URL).await;
+    let app = nett_hub::api::router(hub.clone());
+    let slow: Vec<_> = (0..MAX_LINK_REQUESTS)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move { send(&app, "POST", "/api/v1/link", None, stalled()).await })
+        })
+        .collect();
+    while hub.links.available_permits() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let link = || {
+        call(
+            &app,
+            "POST",
+            "/api/v1/link",
+            None,
+            link_body(SECRET, &state),
+        )
+    };
+    let (status, _) = link().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // When the slow ones have gone the Hub reads the next, and the link code is unused
+    for request in slow {
+        request.abort();
+        let _ = request.await;
+    }
+    let (status, _) = link().await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// The Hub gives up on a link request whose body does not arrive, so a sender that says nothing
+/// holds its place only for a while.
+#[tokio::test]
+async fn a_link_request_that_does_not_arrive_is_given_up() {
+    let (_dir_tmp, dir) = temp_dir("link-stalled");
+    let (_site, state) = site(&dir.join("site"));
+    let app = nett_hub::api::router(hub(&dir, URL).await);
+    // Nothing else runs while the Hub waits, so the paused clock moves on to the Hub's limit
+    tokio::time::pause();
+    let (status, _) = send(&app, "POST", "/api/v1/link", None, stalled()).await;
+    tokio::time::resume();
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/v1/link",
+        None,
+        link_body(SECRET, &state),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// A request without the owner token is refused on its headers: the Hub reads no body from a
+/// sender it does not know.
+#[tokio::test]
+async fn a_site_request_without_the_token_is_refused_before_its_body_is_read() {
+    let (_hub, app, token, _site, state, _linked_tmp) = linked("token-first", URL).await;
+    let read = Arc::new(AtomicBool::new(false));
+    // The site, in a body that notes when the Hub asks for it
+    let body = || {
+        let (read, state) = (read.clone(), serde_json::to_vec(&state).expect("json"));
+        Body::from_stream(futures_util::stream::once(async move {
+            read.store(true, Ordering::Relaxed);
+            std::io::Result::Ok(state)
+        }))
+    };
+    for t in [None, Some("nett_tok_00_wrong")] {
+        let (status, _) = send(&app, "PUT", "/api/v1/site", t, body()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{t:?}");
+        assert!(!read.load(Ordering::Relaxed), "{t:?}");
+    }
+    let (status, _) = send(&app, "PUT", "/api/v1/site", Some(&token), body()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(read.load(Ordering::Relaxed), "the owner's push is read");
 }
 
 #[tokio::test]

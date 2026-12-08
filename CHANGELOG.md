@@ -4,6 +4,13 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- The Hub takes a link request of at most 64 KiB, reads 4 of them at a time, waits 10 seconds for
+  each, and checks the owner token before it reads a request's body. It read up to 4 MiB of any
+  request before it looked at the link code or the token, and a link request of that size took
+  about 70 MB to parse: four at once, from anyone who reached the Hub's address, passed the 128 MB
+  its service allows and the Hub was killed, which its service then started again. The mesh kept
+  working meanwhile; changes to the site and machines joining waited for the Hub.
+
 ## [0.12.2] - 2026-12-07
 
 - A node policy less than 7 days from expiry is signed again only by a modifying `nett site`
