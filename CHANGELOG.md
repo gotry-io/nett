@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-08
+
 - The Hub handles 128 connections at a time besides the machines' sessions and closes one more as
   it accepts it. A connection carries one request, whose head is at most 16 KiB and arrives within
   30 seconds. The Hub kept any number of connections open for as long as their senders liked, each
