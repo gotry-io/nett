@@ -75,6 +75,8 @@ enum Msg {
     ),
     /// The TLS transport asks for its configuration.
     Transport(SyncSender<Option<nett_core::transport::TransportConfig>>),
+    /// The TLS transport has a new connection through this loopback port, waiting for a probe.
+    TlsConnected(SocketAddr),
     /// From nett-node over the coordination connection (design/status.md section 4.2).
     Coordination(Inbound),
     /// Who an address belongs to (design/names-and-diagnostics.md section 4).
@@ -223,6 +225,14 @@ impl Runtime {
                         }
                         Ok(Msg::Transport(reply)) => {
                             let _ = reply.try_send(worker.engine.transport_config());
+                        }
+                        Ok(Msg::TlsConnected(listen)) => {
+                            let out = worker.engine.authenticate_tls(
+                                listen,
+                                Instant::now(),
+                                clock.now_ms(),
+                            );
+                            worker.send_all(out);
                         }
                         Ok(Msg::Whois(address, reply)) => {
                             let _ = reply.try_send(worker.engine.whois(address));
@@ -385,6 +395,10 @@ impl crate::helper::HelperSource for RuntimeStatus {
         let (reply, answer) = sync_channel(1);
         self.tx.try_send(Msg::Transport(reply)).ok()?;
         answer.recv_timeout(QUERY_TIMEOUT).ok()
+    }
+
+    fn tls_connected(&self, listen: SocketAddr) {
+        let _ = self.tx.try_send(Msg::TlsConnected(listen));
     }
 }
 

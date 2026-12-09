@@ -31,7 +31,7 @@ Members reach such a relay through the proxy on its machine, by the domain given
 - `UnknownIssuer`: the certificate does not come from a CA the member's system trusts, such as the proxy's own internal CA. Members check the certificate against their system's CA certificates and the domain only; a certificate from a public CA, which Caddy obtains by default, passes.
 - `502` in the WebSocket handshake: the proxy cannot reach nett-relay. On the relay's machine, `nett status` shows the address nett-relay listens on (`TLS 443 through the reverse proxy, to 100.88.0.1:41823`) and `journalctl -u nett-relay` whether it listens. A proxy in a container reaches that address through the host, so a host firewall that filters what containers send to the host must let the port through.
 
-Each reload of the proxy's configuration closes the relay's connections: members on that path pause for about two seconds while they connect again, and connections inside the mesh stay up.
+Each reload of the proxy's configuration closes the relay's connections: members on that path connect again at once, and connections inside the mesh stay up.
 
 ## Names under nett.internal do not resolve
 

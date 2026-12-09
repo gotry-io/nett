@@ -274,6 +274,21 @@ impl<D: DataPlane> Engine<D> {
         self.prober.as_mut()?.probe_now(peer, now)
     }
 
+    /// The probe that authenticates the TLS transport's new connection through `listen` (design/mesh.md
+    /// section 5.3).
+    pub fn authenticate_tls(
+        &mut self,
+        listen: SocketAddr,
+        now: Instant,
+        now_ms: u64,
+    ) -> Vec<Outgoing> {
+        self.prober
+            .as_mut()
+            .and_then(|p| p.authenticate_tls(listen, now, now_ms))
+            .into_iter()
+            .collect()
+    }
+
     /// Who `address` belongs to, from the verified admission material and the verified advertised routes
     /// only (design/names-and-diagnostics.md section 4).
     pub fn whois(&self, address: IpAddr) -> status::Whois {

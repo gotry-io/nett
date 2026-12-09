@@ -174,7 +174,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every wait has a total time limit, and a backoff starts over once things work again; a transfer whose length depends on the link instead stops when it makes no progress, and holds up nothing while it runs. A slow disk, a slow client or a flood never stalls forwarding or a server: costly work runs off the loop, and floods are capped per source before it. A process that stops lets its sessions finish and record their end.
 
-**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a reconnect wait only grows; a command reports done while the service is still exiting; a server exits under its long-lived connections.
+**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a reconnect wait only grows; a new connection waits for what another component sends on its own schedule; a command reports done while the service is still exiting; a server exits under its long-lived connections.
 
 **Where it holds**
 
@@ -184,6 +184,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The userspace data plane caps handshake messages per source and in total before the session layer (userspace.md section 4.1);
 - The Hub handles a bounded number of connections, each in a task of its own off the loop that accepts them, with a time limit on its TLS handshake and on its request head; a connection carries one request, so none is kept open idle; the Hub reads a few link requests at a time, each within a time limit; and when it stops, a connection that has sent nothing ends and the requests being answered get a bounded time (hub.md sections 4 and 8, protocol.md section 11);
 - nett-node's reconnect wait starts over after a session that outlasted the longest wait (protocol.md section 8);
+- A TLS relay connection that closes after it ran for more than a second is replaced with the next packet, and the mesh sends the probe that authenticates a new connection when the TLS transport asks, rather than at its next probe of that relay (mesh.md section 5.3);
 - nett-node runs on a thread of its own in the nett daemon: a panic there ends that run only, the mesh keeps working, and nett-node starts again after 5 seconds; stopping the service ends it and the wait before its next run (ADR 0013);
 - A program download is abandoned after 60 seconds without data, from the Hub or the website, and runs in its own task beside the session (release.md section 7);
 - `sudo nett uninstall` waits until launchd no longer has the service;
@@ -205,6 +206,9 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-hub:link_requests_over_the_count_limit_are_refused`
 - `nett-hub:a_link_request_that_does_not_arrive_is_given_up`
 - `nett-node:reconnecting_starts_over_after_a_lasting_session`
+- `nett-relay:a_closed_relay_connection_is_replaced_at_once_and_authenticated_on_request`
+- `nett-mesh:a_new_tls_connection_gets_its_probe_at_once`
+- `lab:relay-proxy` (a reload of the reverse proxy leaves no gap of 1 s in the probe stream)
 - `nett-node:a_panicking_run_starts_again`
 - `nett-node:stopping_ends_a_run_and_the_wait_before_the_next`
 - `nett-node:what_the_hub_does_not_deliver_is_unavailable`

@@ -7,7 +7,7 @@ hub.example.com {
 # When this host also runs a nett relay behind this proxy (`nett site relay <machine> --domain
 # relay.example.com`), forward the relay's domain to the address `nett site relay` prints: by
 # default the machine's mesh address, which this container reaches through the host. A reload of
-# this file closes the relay's connections, and members are back on them in about two seconds.
+# this file closes the relay's connections, and members connect again at once.
 #relay.example.com {
 #	reverse_proxy 100.88.0.1:41823
 #}

@@ -87,6 +87,11 @@ pub trait HelperSource: Send + 'static {
     /// The TLS transport's configuration (`None` inside before the interface is ready); `None` when
     /// the background thread is busy.
     fn transport(&self) -> Option<Option<TransportConfig>>;
+    /// The TLS transport has a new connection to the relay it reaches through its loopback port
+    /// `listen`, which forwards nothing until a probe authenticates it (design/mesh.md section 5.3):
+    /// the mesh sends that relay a probe now. Does not wait; while the background thread is busy, the
+    /// next probe of that relay authenticates the connection.
+    fn tls_connected(&self, listen: SocketAddr);
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,6 +298,8 @@ mod tests {
         fn transport(&self) -> Option<Option<TransportConfig>> {
             Some(None)
         }
+
+        fn tls_connected(&self, _: SocketAddr) {}
     }
 
     const PROXIED: &str = "100.88.0.1:41823";

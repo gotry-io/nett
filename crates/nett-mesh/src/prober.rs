@@ -255,7 +255,7 @@ enum Pending {
         relay: KeyId,
     },
     /// A probe of a relay outside path selection: over UDP it measures the relay for the peer, over TLS it
-    /// keeps the standby connection authenticated.
+    /// keeps the standby connection authenticated, or authenticates a new connection.
     Monitor {
         relay: KeyId,
         via: Via,
@@ -860,6 +860,49 @@ impl Prober {
             paths.probe_now();
         }
         Some(paths.probe_count())
+    }
+
+    /// A probe of the TLS relay reached through the loopback port `listen`, outside the schedule: the
+    /// TLS transport has a new connection there, which forwards nothing until a probe authenticates
+    /// it (design/mesh.md section 5.3). The transport asks once per connection, and connects at most
+    /// once a second. `None` when no candidate goes through that port.
+    pub fn authenticate_tls(
+        &mut self,
+        listen: SocketAddr,
+        now: Instant,
+        now_ms: u64,
+    ) -> Option<Outgoing> {
+        let (owner, relay, key) = self.peers.iter().find_map(|(id, p)| {
+            p.meta
+                .iter()
+                .zip(&p.routes)
+                .find_map(|(m, (route, _))| match (m, route) {
+                    (
+                        CandidateMeta::Relay {
+                            relay,
+                            key,
+                            via: Via::Tls,
+                        },
+                        Route::Relay { endpoint, .. },
+                    ) if *endpoint == listen => Some((id.clone(), *relay, key.clone())),
+                    _ => None,
+                })
+        })?;
+        let wire = self.remember(
+            &owner,
+            Pending::Monitor {
+                relay,
+                via: Via::Tls,
+            },
+            now,
+        )?;
+        let probe = OuterProbe {
+            kind: RELAY_PROBE,
+            key_id: self.own_key_id,
+            seq: wire,
+            sent_ms: now_ms,
+        };
+        Some(relay_probe(Via::Tls, listen, probe.encode(&key).to_vec()))
     }
 
     pub fn own_nat(&self, now: Instant) -> crate::punch::OwnInfo {
@@ -2976,6 +3019,43 @@ mod tests {
         );
         let decider = probes_to(1, &a_priv, &a_pub);
         assert!(decider.contains(&(true, loopback)), "{decider:?}");
+    }
+
+    /// A new TLS connection forwards nothing until a probe authenticates it, so the transport asks
+    /// for one as it connects (design/mesh.md section 5.3): the relay probe goes to the transport's
+    /// loopback port at once, with the relay's token, and a port no candidate goes through gets none.
+    #[test]
+    fn a_new_tls_connection_gets_its_probe_at_once() {
+        let loopback = addr("127.0.0.1:41830");
+        let tls: BTreeMap<NodeId, SocketAddr> = [(node_id(9), loopback)].into();
+        let (mut a, _, _) = prober_of_one_with(
+            Reachability::DialOnly,
+            vec![Candidate::RelayTls {
+                relay: node_id(9),
+                address: addr("198.51.100.9:443"),
+                fingerprint: Some(nett_core::transport::CertFingerprint([7; 32])),
+                domain: None,
+                token: ProbeToken(TOKEN_A),
+            }],
+            Loopbacks {
+                tls: &tls,
+                ..Loopbacks::NONE
+            },
+        );
+        let now = Instant::now();
+        let now_ms = 1_700_000_000_000;
+        let Some(Outgoing::Transport { to, data }) = a.authenticate_tls(loopback, now, now_ms)
+        else {
+            panic!("no probe through the transport's loopback port");
+        };
+        assert_eq!(to, loopback);
+        let probe = OuterProbe::verify(&data, &ProbeKey::from_token(&TOKEN_A), now_ms)
+            .expect("a probe with the relay's token");
+        assert_eq!(probe.kind, RELAY_PROBE);
+        assert!(
+            a.authenticate_tls(addr("127.0.0.1:41831"), now, now_ms)
+                .is_none()
+        );
     }
 
     /// A pair of admitted members, 1 and 2, as prober 1 sees them: 2 has `candidates`, and 1 is `own`.

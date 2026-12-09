@@ -2,7 +2,8 @@
 //! section 5.3): a stock Caddy holds r1's TCP 443 and forwards r1's domain to nett-relay, which
 //! listens on r1's mesh address. With all of a's UDP blocked, a reaches b over TLS through Caddy
 //! once Caddy serves a certificate for r1's domain, never while it serves one for another name; a
-//! reload of Caddy closes the connection, and a is back on it in about two seconds. Given an idle
+//! reload of Caddy closes the connection, and a is back on it within the handshakes' round trips.
+//! Given an idle
 //! period, the pair then rests on that path and every nett process's memory is measured, with the
 //! system's CA certificates loaded at each handshake as on a real machine.
 
@@ -37,11 +38,12 @@ const WRONG_NAME_HOLD: Duration = Duration::from_secs(20);
 const ONTO_TLS: Duration = Duration::from_secs(30);
 /// How long a has to connect again after a reload closed its connection.
 const RECONNECT: Duration = Duration::from_secs(10);
-/// The longest gap in the probe stream a reload of Caddy may cause: a reconnects a second after the
-/// connection closed, and the relay forwards once a probe of the path authenticates the new
-/// connection, which a sends when two in-tunnel probes a second apart go unanswered (design/mesh.md
-/// section 8.2): about two seconds, with the margin a slower machine needs.
-const RELOAD_GAP_MS: u64 = 5000;
+/// The longest gap in the probe stream a reload of Caddy may cause: a connects again with its next
+/// packet and the mesh sends the probe that authenticates the new connection at once (design/mesh.md
+/// section 5.3), so the gap is the probe stream's interval and the handshakes' round trips, with the
+/// margin a slower machine needs. Waiting for the mesh's own probes to find the path broken takes
+/// two in-tunnel probes a second apart (section 8.2), longer than this.
+const RELOAD_GAP_MS: u64 = 1000;
 /// The system's CA certificates on Debian and Ubuntu, which the CI runner and the lab image run.
 const SYSTEM_CA_FILE: &str = "/etc/ssl/certs/ca-certificates.crt";
 

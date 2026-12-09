@@ -433,4 +433,148 @@ mod tests {
             server.await.expect("task").expect("serve");
         });
     }
+
+    /// The mesh behind a member's TLS transport: it sends a relay probe to the transport's loopback
+    /// port each time the transport asks for one, numbered from 0.
+    struct ProbingMesh {
+        config: nett_core::transport::TransportConfig,
+        probes: std::net::UdpSocket,
+        asked: AtomicUsize,
+    }
+
+    impl nett_mesh::helper::HelperSource for ProbingMesh {
+        fn relay(&self) -> Option<Option<nett_mesh::helper::RelayAssignment>> {
+            Some(None)
+        }
+
+        fn tls_entry(
+            &self,
+            _: nett_core::transport::CertFingerprint,
+        ) -> Option<Option<nett_mesh::helper::EntryListen>> {
+            Some(None)
+        }
+
+        fn transport(&self) -> Option<Option<nett_core::transport::TransportConfig>> {
+            Some(Some(self.config.clone()))
+        }
+
+        fn tls_connected(&self, listen: SocketAddr) {
+            let n = self.asked.fetch_add(1, Ordering::AcqRel);
+            let probe = [
+                nett_core::transport::RELAY_PROBE,
+                u8::try_from(n).unwrap_or(u8::MAX),
+            ];
+            drop(self.probes.send_to(&probe, listen));
+        }
+    }
+
+    type ServerStream = WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
+
+    /// Sends `packet` to the transport's loopback port as WireGuard does, every 50 ms, until the
+    /// relay's side accepts a connection; returns when it did, and the connection once its
+    /// handshakes complete.
+    async fn next_connection(
+        listener: &TcpListener,
+        acceptor: &TlsAcceptor,
+        wireguard: &UdpSocket,
+        listen: SocketAddr,
+        packet: &[u8],
+    ) -> (std::time::Instant, ServerStream) {
+        let stream = loop {
+            wireguard.send_to(packet, listen).await.expect("send");
+            if let Ok(accepted) =
+                tokio::time::timeout(Duration::from_millis(50), listener.accept()).await
+            {
+                break accepted.expect("accepted").0;
+            }
+        };
+        let at = std::time::Instant::now();
+        let tls = acceptor.accept(stream).await.expect("TLS handshake");
+        let ws = tokio_tungstenite::accept_async(tls)
+            .await
+            .expect("WebSocket handshake");
+        (at, ws)
+    }
+
+    async fn next_message(ws: &mut ServerStream) -> Vec<u8> {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("in time")
+                .expect("a message")
+                .expect("ok");
+            if let Message::Binary(data) = message {
+                return data.to_vec();
+            }
+        }
+    }
+
+    /// A member's connection that the far end closes, as a reverse proxy in front of the relay does
+    /// when its configuration reloads, is replaced with the next packet, and each new connection
+    /// carries first the probe the mesh sends when the transport asks for it, then the packets held
+    /// for it (design/mesh.md section 5.3): the relay forwards for the member again within the
+    /// handshakes' round trips, rather than once the mesh's own probes find the path broken.
+    #[test]
+    fn a_closed_relay_connection_is_replaced_at_once_and_authenticated_on_request() {
+        use nett_core::transport::{RELAY_PROBE, TlsTarget, TransportConfig};
+        let (cert, _dir) = entry();
+        let acceptor = cert_acceptor(&cert).expect("acceptor");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+            let wireguard = UdpSocket::bind("127.0.0.1:0").await.expect("wireguard");
+            let listen = std::net::UdpSocket::bind("127.0.0.1:0")
+                .and_then(|s| s.local_addr())
+                .expect("free port");
+            let mesh = Arc::new(ProbingMesh {
+                config: TransportConfig {
+                    wireguard_port: wireguard.local_addr().expect("addr").port(),
+                    targets: vec![TlsTarget {
+                        listen,
+                        connect: listener.local_addr().expect("addr"),
+                        check: TlsCheck::Fingerprint(cert.fingerprint()),
+                    }],
+                    interface: None,
+                    obfs: vec![],
+                },
+                probes: std::net::UdpSocket::bind("127.0.0.1:0").expect("probes"),
+                asked: AtomicUsize::new(0),
+            });
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let forwarding = tokio::spawn(nett_transport::forward::run(
+                mesh.clone(),
+                Arc::default(),
+                async move {
+                    drop(stopped.await);
+                },
+            ));
+
+            let (_, mut ws) =
+                next_connection(&listener, &acceptor, &wireguard, listen, &[4, 1]).await;
+            assert_eq!(next_message(&mut ws).await, [RELAY_PROBE, 0]);
+            assert_eq!(next_message(&mut ws).await, [4, 1]);
+
+            // The connection outlasts the shortest wait between attempts, then the far end closes it
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            drop(ws.close(None).await);
+            drop(ws);
+            let closed = std::time::Instant::now();
+            let (accepted, mut ws) =
+                next_connection(&listener, &acceptor, &wireguard, listen, &[4, 2]).await;
+            let waited = accepted.saturating_duration_since(closed);
+            assert!(
+                waited < Duration::from_millis(700),
+                "the member connected again only after {waited:?}"
+            );
+            assert_eq!(next_message(&mut ws).await, [RELAY_PROBE, 1]);
+            assert_eq!(next_message(&mut ws).await, [4, 2]);
+            assert_eq!(mesh.asked.load(Ordering::Acquire), 2);
+
+            drop(stop);
+            forwarding.await.expect("task").expect("stopped cleanly");
+        });
+    }
 }

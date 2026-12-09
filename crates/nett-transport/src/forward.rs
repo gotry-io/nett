@@ -4,7 +4,8 @@
 //! TLS relay: it connects to the relay when the first packet arrives and stays connected afterwards
 //! (keepalive every 25 seconds, i.e. a standby connection), and reconnects when a packet arrives
 //! after a disconnect. The first message on a connection must be a relay probe sent by the mesh
-//! (the relay authenticates it from this); before then other packets are held in a bounded queue.
+//! (the relay authenticates it from this): a new connection with no probe waiting asks the mesh
+//! for one, and until it arrives other packets are held in a bounded queue.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -29,7 +30,9 @@ use crate::queue::{self, SEND_QUEUE};
 
 /// WebSocket keepalive interval (design/mesh.md section 5.3).
 pub const KEEPALIVE: Duration = Duration::from_secs(25);
-/// After a failed or dropped connection, wait at least this long before reconnecting.
+/// Connections to a relay start at most this often: one that closes after it ran for longer, as when
+/// a reverse proxy in front of the relay reloads, is replaced with the next packet, and one that
+/// failed is tried again no sooner.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 /// After a relay's loopback port failed, for example while another process still holds it, it is
 /// opened again after a delay that starts here and doubles up to [`REOPEN_MAX`].
@@ -98,7 +101,13 @@ pub async fn run(
                 stop(&mut obfs, |t| config.obfs.contains(t));
                 for t in &config.targets {
                     if !tls.iter().any(|(running, _)| running == t) {
-                        let task = target_or_log(t.clone(), wireguard, config.interface, ports.clone());
+                        let task = target_or_log(
+                            t.clone(),
+                            wireguard,
+                            config.interface,
+                            ports.clone(),
+                            mesh.clone(),
+                        );
                         tls.push((t.clone(), tokio::spawn(task)));
                     }
                 }
@@ -160,12 +169,14 @@ async fn target_or_log(
     wireguard: SocketAddr,
     interface: Option<u32>,
     ports: Arc<LoopbackPorts>,
+    mesh: Arc<dyn HelperSource + Sync>,
 ) {
     let listen = target.listen;
     let mut delay = REOPEN_DELAY;
     loop {
         let started = Instant::now();
-        if let Err(error) = target_loop(target.clone(), wireguard, interface, &ports).await {
+        if let Err(error) = target_loop(target.clone(), wireguard, interface, &ports, &*mesh).await
+        {
             // A port that worked for a while starts over from the shortest delay
             if started.elapsed() > REOPEN_MAX {
                 delay = REOPEN_DELAY;
@@ -199,6 +210,7 @@ async fn target_loop(
     wireguard: SocketAddr,
     interface: Option<u32>,
     ports: &LoopbackPorts,
+    mesh: &(dyn HelperSource + Sync),
 ) -> std::io::Result<()> {
     let udp = loopback_port(ports, target.listen).await?;
     let connector = client::connector(&target.check).map_err(std::io::Error::other)?;
@@ -235,8 +247,10 @@ async fn target_loop(
                     }
                     _ => {
                         hold(&mut held, data);
-                        if link.is_none() && !connecting && Instant::now() >= next_attempt {
+                        let now = Instant::now();
+                        if link.is_none() && !connecting && now >= next_attempt {
                             connecting = true;
+                            next_attempt = now + RECONNECT_DELAY;
                             tokio::spawn(connection(
                                 target.connect,
                                 target.check.clone(),
@@ -252,13 +266,17 @@ async fn target_loop(
                 Event::Connected(tx) => {
                     connecting = false;
                     let mut l = Link { tx, authenticated: false };
-                    // The first message is a held probe; the rest follow in arrival order
+                    // The first message is a held probe; the rest follow in arrival order. Without
+                    // one the relay forwards nothing yet, so the mesh sends one now rather than at
+                    // its next probe of this relay, which can be seconds away
                     if let Some(i) = held.iter().position(|d| d.first() == Some(&RELAY_PROBE))
                         && let Some(first) = held.remove(i)
                     {
                         l.tx.first(Out::Data(first));
                         l.authenticated = true;
                         flush(&l, &mut held);
+                    } else {
+                        mesh.tls_connected(target.listen);
                     }
                     link = Some(l);
                 }
@@ -271,7 +289,6 @@ async fn target_loop(
                 Event::Closed => {
                     connecting = false;
                     link = None;
-                    next_attempt = Instant::now() + RECONNECT_DELAY;
                 }
             },
             _ = keepalive.tick() => {
@@ -369,6 +386,8 @@ mod tests {
         fn transport(&self) -> Option<Option<TransportConfig>> {
             Some(Some(self.0.lock().expect("config").clone()))
         }
+
+        fn tls_connected(&self, _: SocketAddr) {}
     }
 
     /// Inside the mesh (macOS) the forwarding takes the mesh's configuration: a
