@@ -22,6 +22,14 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 - `nett.internal` is a search domain on macOS and on Linux with systemd-resolved, so a machine's
   name alone resolves: `ssh nas` reaches `nas.nett.internal`. Other names resolve as before. It
   takes effect when the nett service starts again, as an upgrade does.
+- A relay can sit behind the reverse proxy that holds its machine's TCP 443: `nett site relay
+  <machine> --domain relay.example.com` prints the section that forwards the domain to nett-relay,
+  which then listens on the machine's mesh address, port 41823 (`--listen` picks another local
+  address). Members dial the machine's address with the domain as SNI and `Host`, and check the
+  proxy's certificate against their system's CA certificates and the domain. A reload of the
+  proxy closes the relay's connections, and members are back on them in about two seconds.
+  `--domain none` moves the relay back to serving TLS itself. The Hub and every machine need this
+  release first.
 
 ## [0.12.3] - 2026-12-08
 

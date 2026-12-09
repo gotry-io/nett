@@ -54,12 +54,18 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
                     });
                 }
                 if o.relay != m.relay {
-                    lines.push(match m.relay {
+                    lines.push(match &m.relay {
                         Some(r) => format!(
                             "~ {name} runs a relay: UDP {}, {}{}",
                             r.port,
-                            r.tls_port
-                                .map_or_else(|| "no TLS".to_owned(), |p| format!("TLS {p}")),
+                            match (r.tls_port, &r.proxy) {
+                                (None, _) => "no TLS".to_owned(),
+                                (Some(p), None) => format!("TLS {p}"),
+                                (Some(p), Some(proxy)) => format!(
+                                    "TLS {p} through the reverse proxy for {}",
+                                    proxy.domain
+                                ),
+                            },
                             r.obfs_port
                                 .map_or_else(String::new, |p| format!(", obfuscated UDP {p}"))
                         ),

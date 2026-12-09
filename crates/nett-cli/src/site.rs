@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
@@ -15,7 +15,7 @@ use lexopt::ValueExt as _;
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
-use nett_core::transport::CertFingerprint;
+use nett_core::transport::{CertFingerprint, DomainName};
 use nett_mesh::config::{AliasTarget, DesiredMeshDoc, MAX_MEMBERS, Reachability};
 use nett_site::changes::{alias_text, describe, path_kind, ports_text};
 use nett_site::compose::{connections, desired};
@@ -26,7 +26,8 @@ use nett_site::dir::{
 use nett_site::ops::{AliasTo, MachineChange, MachineOptions, NewDevice};
 use nett_site::sign::{sign, sign_changed};
 use nett_site::state::{
-    DEFAULT_RELAY_PORT, DEFAULT_RELAY_TLS_PORT, NodeKeys, RelayRole, RuleId, Selector, State,
+    DEFAULT_RELAY_PORT, DEFAULT_RELAY_TLS_PORT, NodeKeys, RelayProxy, RelayRole, RuleId, Selector,
+    State,
 };
 use nett_site::updates::{Applied, Updates};
 use nett_trust::encoding::Timestamp;
@@ -44,6 +45,8 @@ const MACHINE_OBFS_SINCE: &str = "0.11.0";
 /// The first release that knows aliases and forwards its devices' DNS queries (design/site.md
 /// section 4.2, names-and-diagnostics.md section 2.1).
 const NAMES_SINCE: &str = "0.13.0";
+/// The first release that knows a relay behind a reverse proxy (design/mesh.md section 5.3).
+const PROXIED_RELAY_SINCE: &str = "0.13.0";
 const DEFAULT_ORIGIN: &str = "https://nett.invalid";
 
 pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
@@ -63,12 +66,16 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
                                        WireGuard port, on a random port unless given, for
                                        networks that block WireGuard
   relay <name> [--port <udp port>] [--tls <tcp port> | --no-tls] [--fingerprint <sha256:…>]
+             [--domain <name>|none [--listen <address:port>]]
              [--obfs [--obfs-port <udp port>] | --no-obfs]
                                        run a relay on this public Linux machine (UDP 41822 and
                                        TLS 443 unless given); --off stops it. Without a Hub, give
                                        the TLS fingerprint `nett status` shows on the machine.
-                                       --obfs also offers obfuscated UDP, on a random port unless
-                                       given, for networks that block WireGuard
+                                       --domain puts its TLS behind the machine's reverse proxy,
+                                       which serves the relay under that name and forwards it to
+                                       nett-relay on the machine's mesh address, TCP 41823, or on
+                                       --listen. --obfs also offers obfuscated UDP, on a random
+                                       port unless given, for networks that block WireGuard
   remove <name>                        remove a machine; rules that name it go with it
   invite <name>                        with a Hub: print the command that connects it to the Hub
                                        (a new token for a machine that has not joined yet);
@@ -129,6 +136,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         (None, None, None);
     let (mut keys, mut note) = (None, None);
     let (mut tls, mut no_tls, mut off, mut fingerprint) = (None::<String>, false, false, None);
+    let (mut domain, mut listen) = (None::<String>, None::<String>);
     let (mut obfs, mut no_obfs, mut obfs_port) = (false, false, None::<String>);
     let (mut limited, mut gateway, mut out) = (false, None::<String>, None::<PathBuf>);
     let mut dns = false;
@@ -155,6 +163,8 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             lexopt::Arg::Long("obfs-port") => obfs_port = Some(parser.value()?.string()?),
             lexopt::Arg::Long("off") => off = true,
             lexopt::Arg::Long("fingerprint") => fingerprint = Some(parser.value()?.string()?),
+            lexopt::Arg::Long("domain") => domain = Some(parser.value()?.string()?),
+            lexopt::Arg::Long("listen") => listen = Some(parser.value()?.string()?),
             lexopt::Arg::Long("limited") => limited = true,
             lexopt::Arg::Long("dns") => dns = true,
             lexopt::Arg::Long("gateway") => gateway = Some(parser.value()?.string()?),
@@ -331,6 +341,8 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     || tls.is_some()
                     || no_tls
                     || fingerprint.is_some()
+                    || domain.is_some()
+                    || listen.is_some()
                     || obfs
                     || no_obfs
                     || obfs_port.is_some())
@@ -339,6 +351,37 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             }
             if no_tls && tls.is_some() {
                 bail!("--tls and --no-tls do not go together");
+            }
+            // `none` goes back to serving TLS itself; names are case-insensitive
+            let domain: Option<Option<DomainName>> = domain
+                .map(|d| match d.as_str() {
+                    "none" => Ok(None),
+                    d => d.to_ascii_lowercase().parse().map(Some),
+                })
+                .transpose()
+                .context("--domain")?;
+            let listen: Option<SocketAddr> = listen
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .context("--listen takes an address and port, such as 127.0.0.1:41823")?;
+            if matches!(domain, Some(Some(_))) && (no_tls || fingerprint.is_some()) {
+                bail!(
+                    "a relay behind a reverse proxy serves TLS through it and is checked by its \
+                     domain: --domain goes with neither --no-tls nor --fingerprint"
+                );
+            }
+            if matches!(domain, Some(None)) && listen.is_some() {
+                bail!(
+                    "--listen is where nett-relay listens for a reverse proxy; drop it with --domain none"
+                );
+            }
+            if matches!(domain, Some(Some(_))) || listen.is_some() {
+                require_release(
+                    &dir,
+                    PROXIED_RELAY_SINCE,
+                    "a relay sits behind a reverse proxy",
+                )?;
             }
             if no_obfs && (obfs || obfs_port.is_some()) {
                 bail!("--obfs and --no-obfs do not go together");
@@ -369,13 +412,14 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 .transpose()
                 .context("--fingerprint")?;
             let key = new_relay_key()?;
-            Box::new(move |s| {
+            let shown = name.clone();
+            let change: Change = Box::new(move |s| {
                 let role = if off {
                     None
                 } else {
                     // Options not given keep the relay's current value, or the default
                     let machine = s.machine(&name)?;
-                    let now = machine.relay;
+                    let now = machine.relay.as_ref();
                     let port = port.or(now.map(|r| r.port)).unwrap_or(DEFAULT_RELAY_PORT);
                     let obfs_port = if no_obfs {
                         None
@@ -389,19 +433,51 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     } else {
                         now.and_then(|r| r.obfs_port)
                     };
+                    let proxy = match (domain, now.and_then(|r| r.proxy.as_ref())) {
+                        (Some(None), _) => None,
+                        (Some(Some(domain)), current) => Some(RelayProxy {
+                            domain,
+                            listen: listen.or(current.and_then(|p| p.listen)),
+                        }),
+                        (None, Some(current)) => Some(RelayProxy {
+                            domain: current.domain.clone(),
+                            listen: listen.or(current.listen),
+                        }),
+                        (None, None) if listen.is_some() => bail!(
+                            "--listen is where nett-relay listens for a reverse proxy; give the \
+                             relay's --domain too"
+                        ),
+                        (None, None) => None,
+                    };
+                    // A relay that moves behind a proxy takes the proxy's usual port, not the
+                    // one it served TLS on beside it
+                    let entering = proxy.is_some() && now.is_none_or(|r| r.proxy.is_none());
                     Some(RelayRole {
                         port,
                         tls_port: if no_tls {
                             None
+                        } else if entering {
+                            tls.or(Some(DEFAULT_RELAY_TLS_PORT))
                         } else {
                             tls.or(now.map_or(Some(DEFAULT_RELAY_TLS_PORT), |r| r.tls_port))
                         },
-                        fingerprint: fingerprint.or(now.and_then(|r| r.fingerprint)),
+                        // Behind a proxy the members check its domain, never a fingerprint
+                        fingerprint: fingerprint
+                            .or(now.and_then(|r| r.fingerprint))
+                            .filter(|_| proxy.is_none()),
+                        proxy,
                         obfs_port,
                     })
                 };
                 Ok(s.set_relay(&name, role, key, padding)?)
-            })
+            });
+            let show = |state: &State| -> anyhow::Result<()> {
+                if let Some(block) = proxy_block(state, &shown) {
+                    outln!("{block}");
+                }
+                Ok(())
+            };
+            return modify(&dir, yes, &[], change, Some(&show), None);
         }
         ["remove", name] => {
             let name = machine(name)?;
@@ -438,6 +514,19 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         _ => bail!(USAGE),
     };
     modify(&dir, yes, &[], change, None, None)
+}
+
+/// The site block the reverse proxy in front of a machine's relay needs (design/site.md section
+/// 4.1), for Caddy, once the relay sits behind one.
+fn proxy_block(state: &State, name: &NodeName) -> Option<String> {
+    let m = state.machine(name).ok()?;
+    let proxy = m.relay.as_ref()?.proxy.as_ref()?;
+    let listen = m.relay_proxied()?;
+    Some(format!(
+        "The reverse proxy on {name} forwards {domain} to nett-relay, for example in Caddy:\n  \
+         {domain} {{\n      reverse_proxy {listen}\n  }}",
+        domain = proxy.domain
+    ))
 }
 
 /// With a Hub, stops unless the Hub and every machine run `since` or later: a release that does not
@@ -1534,6 +1623,96 @@ mod tests {
         site(&dir, &["alias", "grafana", "--none"]).expect("remove");
         let state = SiteDir::open(&dir).expect("open").load().expect("load");
         assert_eq!(state.aliases.len(), 1);
+    }
+
+    /// A relay moves behind the machine's reverse proxy and back (design/site.md section 4.1): the
+    /// domain replaces the fingerprint and takes the proxy's port 443, --listen moves nett-relay,
+    /// and the Caddy block names both.
+    #[test]
+    fn a_relay_moves_behind_a_reverse_proxy_and_back() {
+        let (_tmp, dir) = temp_dir("relay-proxy");
+        site(&dir, &["init"]).expect("init");
+        let (_, vps) = keys();
+        site(
+            &dir,
+            &[
+                "add",
+                "vps",
+                "--public",
+                "--ipv4",
+                "203.0.113.10",
+                "--keys",
+                &vps,
+            ],
+        )
+        .expect("add vps");
+        let fingerprint = format!("sha256:{}", "ab".repeat(32));
+        site(
+            &dir,
+            &[
+                "relay",
+                "vps",
+                "--tls",
+                "8443",
+                "--fingerprint",
+                &fingerprint,
+            ],
+        )
+        .expect("relay serving TLS itself");
+        let role = |dir: &Path| {
+            let state = SiteDir::open(dir).expect("open").load().expect("load");
+            let role = state
+                .machine(&"vps".parse().expect("name"))
+                .expect("vps")
+                .relay
+                .clone()
+                .expect("relay");
+            (state, role)
+        };
+        site(&dir, &["relay", "vps", "--domain", "Relay.Example.com"]).expect("behind the proxy");
+        let (state, r) = role(&dir);
+        assert_eq!(r.tls_port, Some(443));
+        assert_eq!(r.fingerprint, None);
+        let proxy = r.proxy.expect("proxy");
+        assert_eq!(proxy.domain.as_str(), "relay.example.com");
+        let mesh = state
+            .machine(&"vps".parse().expect("name"))
+            .expect("vps")
+            .mesh
+            .ipv4;
+        assert_eq!(
+            proxy_block(&state, &"vps".parse().expect("name")).expect("block"),
+            format!(
+                "The reverse proxy on vps forwards relay.example.com to nett-relay, for example \
+                 in Caddy:\n  relay.example.com {{\n      reverse_proxy {mesh}:41823\n  }}"
+            )
+        );
+        site(&dir, &["relay", "vps", "--listen", "127.0.0.1:9000"]).expect("listen");
+        let (_, r) = role(&dir);
+        assert_eq!(
+            r.proxy.and_then(|p| p.listen),
+            Some("127.0.0.1:9000".parse().expect("address"))
+        );
+        // Checked by its domain, never by a fingerprint; and never on a public address
+        assert!(
+            site(
+                &dir,
+                &[
+                    "relay",
+                    "vps",
+                    "--domain",
+                    "relay.example.com",
+                    "--fingerprint",
+                    &fingerprint
+                ]
+            )
+            .is_err()
+        );
+        assert!(site(&dir, &["relay", "vps", "--listen", "203.0.113.10:9000"]).is_err());
+        site(&dir, &["relay", "vps", "--domain", "none"]).expect("serving TLS itself again");
+        let (_, r) = role(&dir);
+        assert_eq!(r.proxy, None);
+        assert!(site(&dir, &["relay", "vps", "--listen", "127.0.0.1:9000"]).is_err());
     }
 
     #[test]

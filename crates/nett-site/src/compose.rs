@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
-use nett_core::transport::CertFingerprint;
+use nett_core::transport::TlsCheck;
 use nett_mesh::config::{
     Candidate, DesiredMesh, DesiredMeshDoc, DeviceDoc, ObfsPortDoc, ObfsSecret, PathDoc,
     ProbeToken, Reachability, RelayDoc, RelayMemberDoc,
@@ -92,6 +92,7 @@ pub fn candidates(state: &State, me: &Machine, peer: &Machine) -> Vec<Candidate>
         let token = token(key, &path.relay.node_id, &me.node_id);
         let relay = path.relay.node_id.clone();
         let address = SocketAddr::new(path.ip, path.port);
+        let tls = path.relay.relay_tls_check();
         out.push(match path.via {
             RelayVia::Udp => Candidate::Relay {
                 relay,
@@ -105,10 +106,17 @@ pub fn candidates(state: &State, me: &Machine, peer: &Machine) -> Vec<Candidate>
                 padding,
                 token,
             },
-            RelayVia::Tls(fingerprint) => Candidate::RelayTls {
+            RelayVia::Tls => Candidate::RelayTls {
                 relay,
                 address,
-                fingerprint,
+                fingerprint: match tls {
+                    Some(TlsCheck::Fingerprint(f)) => Some(f),
+                    _ => None,
+                },
+                domain: match tls {
+                    Some(TlsCheck::Domain(d)) => Some(d),
+                    _ => None,
+                },
                 token,
             },
         });
@@ -126,12 +134,12 @@ pub struct RelayPath<'a> {
 }
 
 /// How a relay path reaches the relay: its UDP relay port, its obfuscated port with the site's
-/// padding range, or TLS with its certificate fingerprint.
+/// padding range, or TLS, where the relay's machine says how its certificate is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayVia {
     Udp,
     Obfs(nett_mesh::config::ObfsPadding),
-    Tls(CertFingerprint),
+    Tls,
 }
 
 impl RelayVia {
@@ -139,7 +147,7 @@ impl RelayVia {
         match self {
             RelayVia::Udp => "udp",
             RelayVia::Obfs(_) => "obfs",
-            RelayVia::Tls(_) => "tls",
+            RelayVia::Tls => "tls",
         }
     }
 }
@@ -157,12 +165,12 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
     // The LAN direct paths come in addition to the limit (design/mesh.md section 6)
     let room =
         MAX_CANDIDATES.saturating_sub(direct(state, a, b).len().max(direct(state, b, a).len()));
-    let mut relays: Vec<(&Machine, IpAddr, RelayRole)> = state
+    let mut relays: Vec<(&Machine, IpAddr, &RelayRole)> = state
         .machines
         .values()
         .filter(|r| r.node_id != a.node_id && r.node_id != b.node_id && r.policy.is_some())
         .filter_map(|r| {
-            let role = r.relay?;
+            let role = r.relay.as_ref()?;
             let ip = r
                 .public_ipv4()
                 .map(IpAddr::V4)
@@ -189,7 +197,7 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
                     .public_ipv4()
                     .map(IpAddr::V4)
                     .or_else(|| r.public_ipv6().map(IpAddr::V6))?;
-                Some((r, ip, r.relay?))
+                Some((r, ip, r.relay.as_ref()?))
             });
         let ways: Vec<RelayPath> = relay
             .into_iter()
@@ -206,15 +214,15 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
     });
     let udp = relays
         .iter()
-        .filter_map(|(r, ip, role)| udp_path(r, *ip, *role));
+        .filter_map(|(r, ip, role)| udp_path(r, *ip, role));
     let obfs = relays
         .iter()
-        .filter_map(|(r, ip, role)| obfs_path(state, r, *ip, *role));
+        .filter_map(|(r, ip, role)| obfs_path(state, r, *ip, role));
     let tls = relays
         .iter()
-        .filter_map(|(r, ip, role)| tls_path(r, *ip, *role));
+        .filter_map(|(r, ip, role)| tls_path(r, *ip, role));
     let all: Vec<RelayPath> = own.chain(obfs).chain(udp).chain(tls).collect();
-    let is_tls = |p: &RelayPath| matches!(p.via, RelayVia::Tls(_));
+    let is_tls = |p: &RelayPath| matches!(p.via, RelayVia::Tls);
     let mut chosen: Vec<RelayPath> = all.iter().take(room).copied().collect();
     // TLS is what still passes where all UDP is dropped, so the limit does not cut every TLS path
     if room > 0
@@ -227,7 +235,7 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
     chosen
 }
 
-fn udp_path<'a>(r: &'a Machine, ip: IpAddr, role: RelayRole) -> Option<RelayPath<'a>> {
+fn udp_path<'a>(r: &'a Machine, ip: IpAddr, role: &RelayRole) -> Option<RelayPath<'a>> {
     Some(RelayPath {
         relay: r,
         ip,
@@ -240,7 +248,7 @@ fn obfs_path<'a>(
     state: &State,
     r: &'a Machine,
     ip: IpAddr,
-    role: RelayRole,
+    role: &RelayRole,
 ) -> Option<RelayPath<'a>> {
     Some(RelayPath {
         relay: r,
@@ -250,12 +258,15 @@ fn obfs_path<'a>(
     })
 }
 
-fn tls_path<'a>(r: &'a Machine, ip: IpAddr, role: RelayRole) -> Option<RelayPath<'a>> {
+/// A TLS path once members know how to check the relay's certificate: with a Hub, a relay that
+/// serves TLS itself has one once the Hub learned its fingerprint.
+fn tls_path<'a>(r: &'a Machine, ip: IpAddr, role: &RelayRole) -> Option<RelayPath<'a>> {
+    r.relay_tls_check()?;
     Some(RelayPath {
         relay: r,
         ip,
         port: role.tls_port?,
-        via: RelayVia::Tls(r.relay_fingerprint()?),
+        via: RelayVia::Tls,
     })
 }
 
@@ -300,7 +311,7 @@ fn token(key: &RelayKey, relay: &NodeId, member: &NodeId) -> ProbeToken {
 /// The relay section of a machine that runs a relay: the connections that list it, and their ends
 /// (design/mesh.md section 5.2).
 fn relay_doc(state: &State, me: &Machine) -> Option<RelayDoc> {
-    let role = me.relay?;
+    let role = me.relay.as_ref()?;
     let key = state.relay_key.as_ref()?;
     let mut links = Vec::new();
     let mut ends = BTreeSet::new();
@@ -349,6 +360,7 @@ fn relay_doc(state: &State, me: &Machine) -> Option<RelayDoc> {
     Some(RelayDoc {
         port: role.port,
         tls_port: role.tls_port,
+        proxied: me.relay_proxied(),
         members,
         links,
         obfs,

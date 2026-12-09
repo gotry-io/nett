@@ -5,7 +5,7 @@
 //! mesh verifies every item as usual and does not skip checks because the source is a local
 //! file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -14,11 +14,12 @@ use anyhow::{Context as _, ensure};
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
-use nett_core::transport::CertFingerprint;
+use nett_core::transport::{CertFingerprint, DomainName};
 use nett_mesh::config::{
     AliasTarget, Candidate, DesiredMeshDoc, MeshPrefixes, ObfsPadding, ObfsPortDoc, ObfsSecret,
     PathDoc, ProbeToken, Reachability, RelayDoc, RelayMemberDoc,
 };
+use nett_site::state::DEFAULT_RELAY_PROXIED_PORT;
 use nett_trust::admission::{
     AdmissionMaterial, AdmissionProof, AdmissionProofDoc, AdmissionProofKind,
 };
@@ -90,16 +91,28 @@ const OBFS_PADDING: ObfsPadding = ObfsPadding { min: 16, max: 200 };
 pub enum Over {
     Udp,
     Obfs,
+    /// TLS to nett-relay, checked by its certificate's fingerprint.
     Tls,
+    /// TLS to the reverse proxy on the relay's machine, checked by the relay's domain
+    /// ([`relay_domain`]) and the CA certificates the member trusts (design/mesh.md section 5.3).
+    Proxy,
 }
 
-/// Candidates `relay:<relay>`, `relay-obfs:<relay>` and `relay-tls:<relay>`: the relay's name, and
-/// how the candidate reaches it.
+impl Over {
+    /// Reaches the relay over the TLS transport.
+    pub fn tls(self) -> bool {
+        matches!(self, Over::Tls | Over::Proxy)
+    }
+}
+
+/// Candidates `relay:<relay>`, `relay-obfs:<relay>`, `relay-tls:<relay>` and `relay-proxy:<relay>`:
+/// the relay's name, and how the candidate reaches it.
 pub fn relay_of(candidate: &str) -> Option<(&str, Over)> {
     [
         ("relay:", Over::Udp),
         ("relay-obfs:", Over::Obfs),
         ("relay-tls:", Over::Tls),
+        ("relay-proxy:", Over::Proxy),
     ]
     .into_iter()
     .find_map(|(prefix, over)| candidate.strip_prefix(prefix).map(|r| (r, over)))
@@ -444,7 +457,7 @@ pub fn generate(
                 l.peers.contains(&node.name)
                     && l.candidates
                         .iter()
-                        .any(|c| relay_of(c).is_some_and(|(_, over)| over == Over::Tls))
+                        .any(|c| relay_of(c).is_some_and(|(_, over)| over.tls()))
             });
         nodes.push(LabNode {
             name: node.name.clone(),
@@ -488,15 +501,20 @@ pub fn generate(
         }
     }
     // Relays with a TLS entry: self-signed certificate, with the fingerprint delivered along with
-    // the candidate (design/mesh.md section 5.3)
+    // the candidate; behind a reverse proxy, the relay's domain instead. nett-relay has a
+    // certificate either way, as the nett service creates one (design/mesh.md section 5.3)
     let mut fingerprints: BTreeMap<String, CertFingerprint> = BTreeMap::new();
-    for (relay, _) in topo
+    let mut proxied: BTreeSet<String> = BTreeSet::new();
+    for (relay, over) in topo
         .links
         .iter()
         .flat_map(|l| &l.candidates)
         .filter_map(|c| relay_of(c))
-        .filter(|(_, over)| *over == Over::Tls)
+        .filter(|(_, over)| over.tls())
     {
+        if over == Over::Proxy {
+            proxied.insert(relay.to_owned());
+        }
         if fingerprints.contains_key(relay) {
             continue;
         }
@@ -507,6 +525,18 @@ pub fn generate(
         let cert = nett_relay::cert::RelayCert::load_or_create(&relay_cert_dir(node))
             .context("the relay's certificate")?;
         fingerprints.insert(relay.to_owned(), cert.fingerprint());
+    }
+    // A relay is either behind the reverse proxy or serves TLS itself (ADR 0011)
+    for (relay, over) in topo
+        .links
+        .iter()
+        .flat_map(|l| &l.candidates)
+        .filter_map(|c| relay_of(c))
+    {
+        ensure!(
+            over != Over::Tls || !proxied.contains(relay),
+            "relay `{relay}` has both `relay-tls:` and `relay-proxy:` candidates"
+        );
     }
     // Relays with an obfuscated port: one key each, shared by its members (design/obfuscation.md
     // section 4)
@@ -532,12 +562,17 @@ pub fn generate(
             padding: OBFS_PADDING,
         })
     };
+    // Relays with a TLS entry, and whether each is behind a reverse proxy
+    let tls_entries: BTreeMap<String, bool> = fingerprints
+        .keys()
+        .map(|relay| (relay.clone(), proxied.contains(relay)))
+        .collect();
     let relays = relay_docs(
         topo,
         addresses,
         &nodes,
         &tokens,
-        &fingerprints,
+        &tls_entries,
         &obfs_keys,
         &machine_port,
     )?;
@@ -620,7 +655,20 @@ pub fn generate(
                                 addresses.public_ipv4(relay)?.into(),
                                 RELAY_TLS_PORT,
                             ),
-                            fingerprint: *fingerprints.get(relay)?,
+                            fingerprint: Some(*fingerprints.get(relay)?),
+                            domain: None,
+                            token: ProbeToken(tokens[&(node.name.clone(), relay.to_owned())]),
+                        }),
+                        // TLS transport through the reverse proxy on the relay's machine: the same
+                        // port, checked by the relay's domain
+                        Some((relay, Over::Proxy)) => Some(Candidate::RelayTls {
+                            relay: nodes.iter().find(|n| n.name == relay)?.node_id.clone(),
+                            address: SocketAddr::new(
+                                addresses.public_ipv4(relay)?.into(),
+                                RELAY_TLS_PORT,
+                            ),
+                            fingerprint: None,
+                            domain: Some(relay_domain(relay).ok()?),
                             token: ProbeToken(tokens[&(node.name.clone(), relay.to_owned())]),
                         }),
                         None if c == "punch" => Some(Candidate::Punch),
@@ -785,14 +833,15 @@ fn random_token() -> [u8; 32] {
 
 /// The relay section of each relay node's desired state (design/mesh.md section 5.2), as the site
 /// composes it: the connections through it, the address of the `public` end, and each member's
-/// token; the TLS port when it serves TLS and the obfuscated port when it offers one. The relay runs
-/// in the node's nett daemon (ADR 0032).
+/// token; the TLS port when it serves TLS, and behind a reverse proxy the address nett-relay listens
+/// on for it; the obfuscated port when it offers one. The relay runs in the node's nett daemon (ADR
+/// 0032).
 fn relay_docs(
     topo: &Topology,
     addresses: &dyn Addresses,
     nodes: &[LabNode],
     tokens: &BTreeMap<(String, String), [u8; 32]>,
-    fingerprints: &BTreeMap<String, CertFingerprint>,
+    tls_entries: &BTreeMap<String, bool>,
     obfs_keys: &BTreeMap<String, [u8; 32]>,
     machine_port: &dyn Fn(&str) -> Option<ObfsPortDoc>,
 ) -> anyhow::Result<BTreeMap<String, RelayDoc>> {
@@ -837,9 +886,13 @@ fn relay_docs(
             relay.name.clone(),
             RelayDoc {
                 port: RELAY_PORT,
-                tls_port: fingerprints
+                tls_port: tls_entries
                     .contains_key(&relay.name)
                     .then_some(RELAY_TLS_PORT),
+                proxied: (tls_entries.get(&relay.name) == Some(&true))
+                    .then(|| nodes.iter().find(|n| n.name == relay.name))
+                    .flatten()
+                    .map(|n| SocketAddr::new(n.mesh_ipv4.into(), DEFAULT_RELAY_PROXIED_PORT)),
                 members,
                 links,
                 obfs: obfs_keys.get(&relay.name).map(|key| ObfsPortDoc {
@@ -857,6 +910,14 @@ fn relay_docs(
 /// `/etc/nett/relay` (design/mesh.md section 5.3).
 pub fn relay_cert_dir(node: &LabNode) -> PathBuf {
     node.dir.join("relay")
+}
+
+/// The domain a relay behind a reverse proxy is reached by: a name under `example.com`, which the
+/// members dial by the relay's address and check against the lab's test CA.
+pub fn relay_domain(relay: &str) -> anyhow::Result<DomainName> {
+    format!("{relay}.example.com")
+        .parse()
+        .with_context(|| format!("a domain for relay `{relay}`"))
 }
 
 const TLS_CERT: &str = "tls-cert.pem";
@@ -949,8 +1010,8 @@ pub fn generate_remote(topo: &Topology, out: &Path) -> anyhow::Result<Generated>
         topo.links
             .iter()
             .flat_map(|l| &l.candidates)
-            .all(|c| !relay_of(c).is_some_and(|(_, over)| over == Over::Tls)),
-        "real-machine topologies do not support `relay-tls:` candidates yet"
+            .all(|c| !relay_of(c).is_some_and(|(_, over)| over.tls())),
+        "real-machine topologies do not support `relay-tls:` or `relay-proxy:` candidates yet"
     );
     generate(topo, topo, out, false)
 }

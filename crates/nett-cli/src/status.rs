@@ -177,11 +177,17 @@ pub(crate) fn overview(doc: &StatusDoc, now: Timestamp) -> String {
     }
     if let Some(relay) = &doc.relay {
         let mut parts = vec![format!("UDP {}", relay.port)];
-        if let Some(tls) = relay.tls_port {
-            parts.push(format!("TLS {tls}"));
+        match (relay.tls_port, relay.proxied) {
+            (Some(tls), Some(local)) => {
+                parts.push(format!("TLS {tls} through the reverse proxy, to {local}"));
+            }
+            (Some(tls), None) => parts.push(format!("TLS {tls}")),
+            (None, _) => {}
         }
         parts.push(format!("{} members, {} links", relay.members, relay.links));
-        parts.push(match (relay.fetched_at, relay.fingerprint) {
+        // Behind a proxy the members check the proxy's certificate, not nett-relay's own
+        let certificate = relay.fingerprint.filter(|_| relay.proxied.is_none());
+        parts.push(match (relay.fetched_at, certificate) {
             (Some(at), Some(f)) => format!("fetched {}, certificate {f}", ago(at, now)),
             (Some(at), None) => format!("fetched {}", ago(at, now)),
             (None, _) => "nett-relay has not fetched its assignment".to_owned(),

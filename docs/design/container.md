@@ -10,7 +10,7 @@ A machine that runs only containers, or a service in a container that should be 
 ## 2. The image
 
 - `ghcr.io/gotry-io/nett:<version>` and `:latest`, for `linux/amd64` and `linux/arm64`, published by the release workflow (release.md section 3);
-- It holds the statically linked `nett` of the release (the signed bare program for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) at `/usr/local/bin/nett`, and the CA certificates nett-node uses to fetch the program from the project website; nothing else;
+- It holds the statically linked `nett` of the release (the signed bare program for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) at `/usr/local/bin/nett`, and the CA certificates nett uses to fetch the program from the project website and to check a relay behind a reverse proxy (mesh.md section 5.3); nothing else;
 - The entry point is `nett container`; `/var/lib/nett` is a volume.
 
 ## 3. Running it

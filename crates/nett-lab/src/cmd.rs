@@ -116,6 +116,21 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    spawn_in_env(netns, program, args, &[], log)
+}
+
+/// [`spawn_in`] with `env` added to the environment the program inherits.
+pub fn spawn_in_env<I, S>(
+    netns: &str,
+    program: &Path,
+    args: I,
+    env: &[(&str, &OsStr)],
+    log: &Path,
+) -> anyhow::Result<Child>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     // Append: after the process of the same node restarts, its log continues after the old one
     let log_file = File::options()
         .create(true)
@@ -127,6 +142,7 @@ where
         .args(["netns", "exec", netns])
         .arg(program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(log_file)
         .stderr(err_file)

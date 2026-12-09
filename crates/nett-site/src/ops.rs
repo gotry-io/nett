@@ -131,10 +131,10 @@ impl State {
             if role.is_some() && s.relay_key.is_none() {
                 s.relay_key = Some(key);
             }
-            if role.is_some_and(|r| r.obfs_port.is_some()) && s.obfs_padding.is_none() {
+            if role.as_ref().is_some_and(|r| r.obfs_port.is_some()) && s.obfs_padding.is_none() {
                 s.obfs_padding = Some(padding);
             }
-            s.machine_mut(name)?.relay = role;
+            s.machine_mut(name)?.relay = role.clone();
             s.check()
         })
     }

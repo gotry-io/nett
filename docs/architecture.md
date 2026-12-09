@@ -101,7 +101,7 @@ curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- install <token>
 - **node gateway**: WebSocket + Protobuf;
 - **Mesh control**: allocates addresses, distributes public keys and candidate paths, maintains the relay list and the link quality matrix;
 - **Storage**: SQLite (WAL);
-- **HTTPS**: the Hub sits behind a reverse proxy on the same machine, run with Caddy by default through Compose (ADR 0009, design/hub.md section 8). The Caddy configuration includes handing nett-relay's domain off to nett-relay by SNI on the same port 443; when the Hub host already has a reverse proxy, `nett-hub init` prints these two configuration snippets. This reverse proxy can also be the user's Edge, but nett only provides the two snippets for the Hub and nett-relay.
+- **HTTPS**: the Hub sits behind a reverse proxy on the same machine, run with Caddy by default through Compose (ADR 0009, design/hub.md section 8). When the Hub host also relays, the same proxy hands the relay's domain off to nett-relay on port 443 (design/mesh.md section 5.3); `nett-hub init` prints the Hub's configuration snippet and `nett site relay --domain` the relay's. This reverse proxy can also be the user's Edge, but nett only provides the two snippets for the Hub and nett-relay.
 
 **Resource protection**: all queues, caches and channels have limits; data and audit records have retention policies; a 24-hour soak test is done before going live.
 
@@ -188,7 +188,7 @@ Path selection:
 - **All `public` nodes are relay-capable** (`dial-only` nodes and phones cannot relay for other nodes). The Hub decides which relays to actually use based on location, measured quality, traffic quota and spare resources.
 - **A relay only forwards encrypted packets and cannot see the content**, so end-to-end encryption is unaffected.
 - Relaying runs in the nett daemon of a `public` machine that relays (ADR 0032), with bounded tables, and consumes resources only while forwarding traffic; the separate low-privilege process nett-relay terminates its public TCP.
-- Each relay uses a single UDP port. On the Hub host it shares 443 with the Hub: the reverse proxy in front of the Hub hands nett-relay's domain off to nett-relay by SNI (section 4, ADR 0011).
+- Each relay uses a single UDP port. On an entry node, such as the Hub host, its TLS entry shares 443 with the websites: the reverse proxy hands the relay's domain off to nett-relay by host, and members verify the proxy's certificate against that domain (section 4, ADR 0011).
 
 ### 6.5 Network reachability
 
@@ -352,7 +352,7 @@ At the code level, node, mesh, transport, relay and cli remain separate crates t
 | Service | Runs as | Keys held | Listens on | When it runs |
 |---|---|---|---|---|
 | The nett daemon (`nett daemon`: `nett.service` on Linux, `io.gotry.nett` on macOS) | root; on Linux with only `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, on a file system that is read-only except its directory, the program and nett's units (ADR 0013); runs directly on the system, not in a container (section 3); on userspace platforms it creates the TUN | Mesh private key, node identity key | Mesh address (DNS, probe responses, served ports); on userspace platforms, the WireGuard port | All nodes; with its own memory limit and a lower OOM priority |
-| `nett-relay` | A user systemd allocates while it runs (`DynamicUser`), may bind 443 | The relay's TLS certificate private key; does not hold the mesh private key | Public: one relay UDP port, TLS 443 | The Hub decides whether it is enabled based on node reachability and signed policy; nett-node enables or disables it, and it fetches its assignment from the nett daemon; `dial-only` nodes do not run it |
+| `nett-relay` | A user systemd allocates while it runs (`DynamicUser`), may bind 443 | The relay's TLS certificate private key; does not hold the mesh private key | Public TCP 443, or behind a reverse proxy a local address only the proxy reaches | The Hub decides whether it is enabled based on node reachability and signed policy; nett-node enables or disables it, and it fetches its assignment from the nett daemon; `dial-only` nodes do not run it |
 | `nett-hub` | A dedicated low-privilege user; can also run in a container (the Hub does not need to access the host) | Hub identity key | Local (exposed through the reverse proxy in front of the Hub) | The Hub host |
 | Reverse proxy in front of the Hub | Low privilege | Private key of the certificate for the Hub domain | Public 80, 443 | The Hub host |
 

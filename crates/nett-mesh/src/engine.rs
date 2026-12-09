@@ -867,6 +867,7 @@ impl<D: DataPlane> Engine<D> {
             RelayAssignment {
                 port: doc.port,
                 tls_port: doc.tls_port,
+                proxied: doc.proxied,
                 members: doc
                     .members
                     .iter()
@@ -905,11 +906,19 @@ impl<D: DataPlane> Engine<D> {
         self.relay.clone()
     }
 
-    /// nett-relay asks for the relay's TLS port, reporting the fingerprint of its TLS certificate.
-    pub fn tls_entry(&mut self, fingerprint: CertFingerprint, now: Instant) -> Option<u16> {
-        let tls_port = self.relay.as_ref().and_then(|r| r.tls_port)?;
+    /// nett-relay asks where to listen, reporting the fingerprint of its TLS certificate.
+    pub fn tls_entry(
+        &mut self,
+        fingerprint: CertFingerprint,
+        now: Instant,
+    ) -> Option<crate::helper::EntryListen> {
+        let relay = self.relay.as_ref()?;
+        let listen = crate::helper::EntryListen {
+            tls_port: relay.tls_port?,
+            proxied: relay.proxied,
+        };
         self.relay_fetched = Some((fingerprint, now));
-        Some(tls_port)
+        Some(listen)
     }
 
     /// The TLS transport asks for its configuration.
@@ -1477,6 +1486,7 @@ impl<D: DataPlane> Engine<D> {
         let relay = self.relay.as_ref().map(|a| RelayStatus {
             port: a.port,
             tls_port: a.tls_port,
+            proxied: a.proxied,
             members: a.members.len(),
             links: a.links.len(),
             fingerprint: self.relay_fetched.map(|(f, _)| f),
@@ -1993,6 +2003,7 @@ mod tests {
         doc.relay = Some(crate::config::RelayDoc {
             port: 41822,
             tls_port: Some(443),
+            proxied: None,
             members: [1, 2]
                 .map(|n| crate::config::RelayMemberDoc {
                     node: node_id(n),
@@ -2717,7 +2728,8 @@ mod tests {
             candidates: vec![Candidate::RelayTls {
                 relay: node_id(9),
                 address: "198.51.100.9:443".parse().expect("addr"),
-                fingerprint: CertFingerprint([1; 32]),
+                fingerprint: Some(CertFingerprint([1; 32])),
+                domain: None,
                 token: ProbeToken([9; 32]),
             }],
         }];
@@ -2749,7 +2761,8 @@ mod tests {
         let tls = Candidate::RelayTls {
             relay: node_id(9),
             address: "198.51.100.9:443".parse().expect("addr"),
-            fingerprint: CertFingerprint([1; 32]),
+            fingerprint: Some(CertFingerprint([1; 32])),
+            domain: None,
             token: ProbeToken([9; 32]),
         };
         let direct = Candidate::Direct {
@@ -2835,7 +2848,8 @@ mod tests {
                     Candidate::RelayTls {
                         relay: node_id(3),
                         address: "198.51.100.3:443".parse().expect("addr"),
-                        fingerprint: CertFingerprint([1; 32]),
+                        fingerprint: Some(CertFingerprint([1; 32])),
+                        domain: None,
                         token: token.clone(),
                     },
                     Candidate::Direct {
@@ -3018,6 +3032,7 @@ mod tests {
         doc.relay = Some(RelayDoc {
             port: 41822,
             tls_port: Some(443),
+            proxied: None,
             members: [1, 2]
                 .map(|n| RelayMemberDoc {
                     node: node_id(n),

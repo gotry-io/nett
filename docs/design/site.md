@@ -89,8 +89,21 @@ Sign and push? [y/N] y
 ```
 
 - A relay forwards ciphertext between members that cannot reach each other directly, or when the direct path is worse (mesh.md section 5). It runs in the nett daemon of a `public` Linux machine and forwards only between admitted members on the links its assignment lists; its TLS entry runs as the separate low-privilege service nett-relay, which holds no mesh key and has no management privileges (hard rule 1, ADR 0032);
-- `--port` sets the UDP relay port (default `41822`); `--tls <port>` also serves the TLS transport on that TCP port (default `443`, mesh.md section 5.3), `--no-tls` serves UDP only. When a reverse proxy already holds 443 on the machine, pick another port (mesh.md section 5.3). `--obfs` also serves obfuscated UDP, for networks that block WireGuard, on a random port unless `--obfs-port` gives one, and `--no-obfs` stops it (design/obfuscation.md); the listing names the port to open in the machine's firewall or security group. Options not given keep their current value. `--off` stops the relay; the paths through it go away from every connection;
+- `--port` sets the UDP relay port (default `41822`); `--tls <port>` also serves the TLS transport on that TCP port (default `443`, mesh.md section 5.3), `--no-tls` serves UDP only. `--obfs` also serves obfuscated UDP, for networks that block WireGuard, on a random port unless `--obfs-port` gives one, and `--no-obfs` stops it (design/obfuscation.md); the listing names the port to open in the machine's firewall or security group. Options not given keep their current value. `--off` stops the relay; the paths through it go away from every connection;
 - The relay creates its own TLS certificate the first time it starts; the members check it by fingerprint. With a Hub, the Hub learns the fingerprint from the machine's status, and the TLS candidates appear after that; without a Hub, give it with `--fingerprint` from `sudo nett status` on that machine;
+- **Behind the machine's reverse proxy** (mesh.md section 5.3), when a website already holds the TLS port: `--domain <name>` names the domain the proxy serves the relay under, whose A or AAAA record points at the machine so the proxy can obtain its certificate. The proxy listens on the TLS port, which moving behind it sets to `443` unless `--tls` gives another, and forwards that host to nett-relay, which listens for it on the machine's mesh IPv4 address and TCP `41823` unless `--listen <address:port>` names a loopback or private-use address of the machine. The members check the proxy's certificate against the domain, so no fingerprint is involved, and `--domain` does not go with `--fingerprint`; `--domain none` makes the relay serve TLS itself again. Once signed, the command prints the site block to add to the proxy, for Caddy:
+
+  ```
+  $ nett site relay edge-vps --domain relay.example.com
+  ~ edge-vps runs a relay: UDP 41822, TLS 443 through the reverse proxy for relay.example.com
+  Sign and push? [y/N] y
+  The reverse proxy on edge-vps forwards relay.example.com to nett-relay, for example in Caddy:
+    relay.example.com {
+        reverse_proxy 100.88.0.1:41823
+    }
+  ```
+
+  A firewall on the machine that filters what the proxy's containers send to the host must let that port through. With a Hub, the Hub and every machine run a release that knows relays behind a proxy before the first one is set;
 - Being a relay is not signed: a relay sees only ciphertext, and a wrong relay affects connectivity, not privileges. The probe token between each member and each relay (mesh.md section 7.2) is derived from the site's relay key (section 8), so the site and the Hub compute the same tokens and store none of them.
 
 ### 4.2 Aliases

@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use nett_core::transport::{ObfsTarget, RELAY_PROBE, RELAY_REPLY, TlsTarget, TransportConfig};
+use nett_core::transport::{
+    ObfsTarget, RELAY_PROBE, RELAY_REPLY, TlsCheck, TlsTarget, TransportConfig,
+};
 use nett_mesh::helper::HelperSource;
 use nett_mesh::loopback::LoopbackPorts;
 use tokio::net::UdpSocket;
@@ -199,7 +201,7 @@ async fn target_loop(
     ports: &LoopbackPorts,
 ) -> std::io::Result<()> {
     let udp = loopback_port(ports, target.listen).await?;
-    let connector = client::connector(target.fingerprint).map_err(std::io::Error::other)?;
+    let connector = client::connector(&target.check).map_err(std::io::Error::other)?;
     let (events_tx, mut events) = mpsc::channel(EVENT_QUEUE);
     let mut link: Option<Link> = None;
     let mut connecting = false;
@@ -237,6 +239,7 @@ async fn target_loop(
                             connecting = true;
                             tokio::spawn(connection(
                                 target.connect,
+                                target.check.clone(),
                                 interface,
                                 connector.clone(),
                                 events_tx.clone(),
@@ -297,11 +300,12 @@ fn flush(link: &Link, held: &mut VecDeque<Vec<u8>>) {
 /// task, and writes the forwarding task's packets to the connection.
 async fn connection(
     addr: SocketAddr,
+    check: TlsCheck,
     interface: Option<u32>,
     connector: TlsConnector,
     events: mpsc::Sender<Event>,
 ) {
-    let ws = match client::connect(addr, interface, &connector).await {
+    let ws = match client::connect(addr, &check, interface, &connector).await {
         Ok(ws) => ws,
         Err(error) => {
             tracing::warn!(%error, "TLS relay connection failed");
@@ -358,7 +362,7 @@ mod tests {
             Some(None)
         }
 
-        fn tls_entry(&self, _: CertFingerprint) -> Option<Option<u16>> {
+        fn tls_entry(&self, _: CertFingerprint) -> Option<Option<nett_mesh::helper::EntryListen>> {
             Some(None)
         }
 
@@ -382,7 +386,7 @@ mod tests {
             targets: vec![TlsTarget {
                 listen,
                 connect: relay.local_addr().expect("relay address"),
-                fingerprint: CertFingerprint([0; 32]),
+                check: TlsCheck::Fingerprint(CertFingerprint([0; 32])),
             }],
             interface: None,
             obfs: vec![],
@@ -491,7 +495,7 @@ mod tests {
             targets: vec![TlsTarget {
                 listen,
                 connect: relay.local_addr().expect("relay address"),
-                fingerprint: CertFingerprint([0; 32]),
+                check: TlsCheck::Fingerprint(CertFingerprint([0; 32])),
             }],
             interface: None,
             obfs: vec![],

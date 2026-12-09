@@ -890,6 +890,7 @@ fn relay_site(dir: &Path) -> (SiteDir, State) {
                 .parse()
                 .expect("fingerprint")
         }),
+        proxy: None,
         obfs_port: None,
     };
     state
@@ -1046,6 +1047,132 @@ fn connections_go_through_every_relay_udp_first() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A relay behind its machine's reverse proxy (design/mesh.md section 5.3): members connect to the
+/// machine's TLS port and check the proxy's certificate against the domain, with no fingerprint to
+/// wait for; the relay's machine gets the local address nett-relay listens on, its mesh address by
+/// default, and only an address of its own that is not public.
+#[test]
+fn a_relay_behind_a_proxy_is_checked_by_its_domain() {
+    use nett_trust::payload::ServedPort;
+    let (_dir_tmp, dir) = temp_dir("relay-proxied");
+    let (site, mut state) = relay_site(&dir);
+    let proxied = |listen: Option<&str>| crate::state::RelayRole {
+        port: 41822,
+        tls_port: Some(443),
+        fingerprint: None,
+        proxy: Some(crate::state::RelayProxy {
+            domain: "relay.example.com".parse().expect("domain"),
+            listen: listen.map(|l| l.parse().expect("address")),
+        }),
+        obfs_port: None,
+    };
+    let key = state.relay_key.expect("relay key");
+    let set = |state: &mut State, role| state.set_relay(&name("r1"), Some(role), key, PADDING);
+    let old = state.clone();
+    set(&mut state, proxied(None)).expect("r1 behind its proxy");
+    assert!(
+        describe(&old, &state).contains(
+            &"~ r1 runs a relay: UDP 41822, TLS 443 through the reverse proxy for relay.example.com"
+                .to_owned()
+        ),
+        "{:?}",
+        describe(&old, &state)
+    );
+    signed(&site, &mut state);
+    let mac = desired(&state, &name("mac")).expect("ok").expect("signed");
+    let r1_id = state.machine(&name("r1")).expect("r1").node_id.clone();
+    let checks: Vec<_> = path(&mac, &state, "r1")
+        .iter()
+        .filter_map(|c| match c {
+            Candidate::RelayTls {
+                relay,
+                address,
+                fingerprint,
+                domain,
+                ..
+            } if *relay == r1_id => Some((
+                address.to_string(),
+                *fingerprint,
+                domain.as_ref().map(ToString::to_string),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        checks,
+        [(
+            "198.51.100.1:443".to_owned(),
+            None,
+            Some("relay.example.com".to_owned())
+        )],
+        "r1's TLS path without a learned fingerprint"
+    );
+    let relay = |state: &State| {
+        desired(state, &name("r1"))
+            .expect("ok")
+            .expect("signed")
+            .relay
+            .expect("r1 relays")
+    };
+    let mesh = state.machine(&name("r1")).expect("r1").mesh;
+    assert_eq!(
+        (relay(&state).tls_port, relay(&state).proxied),
+        (
+            Some(443),
+            Some(std::net::SocketAddr::new(mesh.ipv4.into(), 41823))
+        )
+    );
+    set(&mut state, proxied(Some("127.0.0.1:8443"))).expect("on loopback");
+    assert_eq!(
+        relay(&state).proxied,
+        Some("127.0.0.1:8443".parse().expect("address"))
+    );
+    set(&mut state, proxied(Some("172.17.0.1:41823"))).expect("on a container bridge");
+
+    // Never a public address, nor another machine's mesh address
+    let other_mesh = state.machine(&name("r2")).expect("r2").mesh.ipv4;
+    for refused in [
+        "198.51.100.1:41823".to_owned(),
+        "0.0.0.0:41823".to_owned(),
+        format!("{other_mesh}:41823"),
+        "127.0.0.1:0".to_owned(),
+    ] {
+        assert!(
+            set(&mut state, proxied(Some(&refused))).is_err(),
+            "{refused}"
+        );
+    }
+    // Checked by its domain only, and only through the proxy's TLS port
+    for refused in [
+        crate::state::RelayRole {
+            fingerprint: Some(
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .parse()
+                    .expect("fingerprint"),
+            ),
+            ..proxied(None)
+        },
+        crate::state::RelayRole {
+            tls_port: None,
+            ..proxied(None)
+        },
+    ] {
+        assert!(set(&mut state, refused).is_err());
+    }
+    // On the mesh address nett-relay takes its port, which the machine then cannot serve; the TLS
+    // port itself is the proxy's
+    set(&mut state, proxied(None)).expect("back on the mesh address");
+    assert!(
+        state
+            .set_serve(&name("r1"), vec![ServedPort::tcp(41823)])
+            .is_err()
+    );
+    state
+        .set_serve(&name("r1"), vec![ServedPort::tcp(443)])
+        .expect("the proxy's port is the machine's own to serve");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The relay paths of a candidate list, as `<transport> <relay> <address>`.
 fn through(state: &State, candidates: &[Candidate]) -> Vec<String> {
     candidates
@@ -1065,7 +1192,7 @@ fn through(state: &State, candidates: &[Candidate]) -> Vec<String> {
 }
 
 fn offer_obfs(state: &mut State, relay: &str, port: u16) {
-    let now = state.machine(&name(relay)).expect("relay").relay;
+    let now = state.machine(&name(relay)).expect("relay").relay.clone();
     let role = crate::state::RelayRole {
         obfs_port: Some(port),
         ..now.expect("runs a relay")
@@ -1282,6 +1409,7 @@ fn ports_among_the_loopback_ports_stay_valid() {
         port: 41852,
         tls_port: None,
         fingerprint: None,
+        proxy: None,
         obfs_port: Some(41851),
     };
     state
@@ -1326,6 +1454,7 @@ fn the_candidate_limit_keeps_a_tls_path() {
         port: 41822,
         tls_port: None,
         fingerprint: None,
+        proxy: None,
         obfs_port: Some(30003),
     };
     state
@@ -1419,6 +1548,7 @@ fn the_deciding_end_reaches_a_relay_machine_through_its_own_relay() {
                 .parse()
                 .expect("fingerprint"),
         ),
+        proxy: None,
         obfs_port: None,
     };
     let key = state.relay_key.expect("relay key");
@@ -1458,6 +1588,7 @@ fn relays_need_a_public_machine_and_their_own_port() {
         port,
         tls_port: Some(443),
         fingerprint: None,
+        proxy: None,
         obfs_port: None,
     };
     let key = crate::state::RelayKey([1; 32]);
@@ -1524,6 +1655,7 @@ fn relay_changes_are_listed_with_the_paths_they_change() {
                     .parse()
                     .expect("fingerprint"),
             ),
+            proxy: None,
             obfs_port: Some(30000),
         }),
         crate::state::RelayKey([2; 32]),
@@ -1695,6 +1827,7 @@ fn lan_paths_leave_the_relays_their_room() {
                         .parse()
                         .expect("fingerprint"),
                 ),
+                proxy: None,
                 obfs_port: None,
             }),
             crate::state::RelayKey([2; 32]),
@@ -2275,6 +2408,7 @@ fn served_ports_are_signed_listed_with_who_reaches_them_and_bounded() {
                 port: crate::state::DEFAULT_RELAY_PORT,
                 tls_port: Some(443),
                 fingerprint: None,
+                proxy: None,
                 obfs_port: None,
             }),
             crate::state::RelayKey([7; 32]),

@@ -260,6 +260,7 @@ mod tests {
             port: 41822,
             tls_port: Some(443),
             fingerprint,
+            proxy: None,
             obfs_port: None,
         };
         state
@@ -276,6 +277,26 @@ mod tests {
             Wants { relay_tls: true }
         );
         assert_eq!(Wants::of(&desired(&state, "mac")), Wants::default());
+        // Behind a reverse proxy nett-relay still takes the connections, as plain WebSocket
+        state
+            .set_relay(
+                &name("vps"),
+                Some(RelayRole {
+                    proxy: Some(nett_site::state::RelayProxy {
+                        domain: "relay.example.com".parse().expect("domain"),
+                        listen: None,
+                    }),
+                    ..role(None)
+                }),
+                RelayKey([9; 32]),
+                nett_mesh::config::ObfsPadding { min: 16, max: 200 },
+            )
+            .expect("relay");
+        sign(&mut state);
+        assert_eq!(
+            Wants::of(&desired(&state, "vps")),
+            Wants { relay_tls: true }
+        );
         // A relay over UDP only runs in the daemon and needs no nett-relay
         state
             .set_relay(

@@ -4,16 +4,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
 use nett_core::id::{CredentialId, DeviceId, NodeId};
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
-use nett_core::transport::CertFingerprint;
+use nett_core::transport::{CertFingerprint, DomainName, TlsCheck};
 use nett_mesh::config::{
     AliasTarget, MAX_ALIASES, MAX_DEVICES, MAX_MEMBERS, MeshPrefixes, ObfsPadding, Reachability,
-    is_reserved_port,
+    is_local_listen, is_reserved_port,
 };
 use nett_mesh::lan::LanAddress;
 use nett_trust::admission::AdmissionMaterial;
@@ -35,6 +35,9 @@ pub const DEFAULT_LISTEN_PORT: u16 = 41820;
 pub const DEFAULT_RELAY_PORT: u16 = 41822;
 /// Default TCP port of a relay's TLS transport.
 pub const DEFAULT_RELAY_TLS_PORT: u16 = 443;
+/// Default TCP port nett-relay listens on for a reverse proxy in front of it, on the machine's mesh
+/// IPv4 address (design/mesh.md section 5.3).
+pub const DEFAULT_RELAY_PROXIED_PORT: u16 = 41823;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,21 +137,39 @@ impl fmt::Debug for RelayKey {
 }
 
 /// A relay on a `public` machine (design/site.md section 4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayRole {
     /// UDP relay port.
     pub port: u16,
-    /// TCP port of the TLS transport; absent when the relay serves UDP only.
+    /// TCP port of the TLS transport; absent when the relay serves UDP only. Behind a reverse proxy
+    /// it is the proxy's port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_port: Option<u16>,
     /// Certificate fingerprint given with `--fingerprint`; with a Hub it is learned instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<CertFingerprint>,
+    /// The reverse proxy the relay's TLS entry sits behind, given with `--domain`; absent when
+    /// nett-relay serves TLS itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<RelayProxy>,
     /// UDP port of the obfuscated transport (design/obfuscation.md section 2); absent when the relay
     /// does not offer it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_port: Option<u16>,
+}
+
+/// A relay behind the machine's reverse proxy (design/mesh.md section 5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayProxy {
+    /// The domain the proxy serves the relay under; members check the proxy's certificate against
+    /// it.
+    pub domain: DomainName,
+    /// Where nett-relay listens for the proxy, given with `--listen`; the machine's mesh IPv4
+    /// address and [`DEFAULT_RELAY_PROXIED_PORT`] when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,12 +278,32 @@ impl Machine {
         self.ipv6.or(self.learned.ipv6.map(|l| l.ip))
     }
 
-    /// Fingerprint of the relay's TLS certificate: the one given takes precedence, otherwise the
-    /// one learned by the Hub.
-    pub fn relay_fingerprint(&self) -> Option<CertFingerprint> {
-        self.relay
-            .and_then(|r| r.fingerprint)
-            .or(self.learned.relay_fingerprint)
+    /// How members check the relay's TLS certificate: against its domain behind a reverse proxy,
+    /// otherwise by fingerprint, the one given taking precedence over the one learned by the Hub.
+    pub fn relay_tls_check(&self) -> Option<TlsCheck> {
+        let relay = self.relay.as_ref()?;
+        match &relay.proxy {
+            Some(proxy) => Some(TlsCheck::Domain(proxy.domain.clone())),
+            None => relay
+                .fingerprint
+                .or(self.learned.relay_fingerprint)
+                .map(TlsCheck::Fingerprint),
+        }
+    }
+
+    /// Where nett-relay listens for the reverse proxy in front of it, when there is one.
+    pub fn relay_proxied(&self) -> Option<SocketAddr> {
+        let proxy = self.relay.as_ref()?.proxy.as_ref()?;
+        Some(
+            proxy.listen.unwrap_or_else(|| {
+                SocketAddr::new(self.mesh.ipv4.into(), DEFAULT_RELAY_PROXIED_PORT)
+            }),
+        )
+    }
+
+    /// `ip` is one of this machine's mesh addresses.
+    fn is_own_mesh(&self, ip: IpAddr) -> bool {
+        ip == IpAddr::V4(self.mesh.ipv4) || ip == IpAddr::V6(self.mesh.ipv6)
     }
 }
 
@@ -606,6 +647,7 @@ impl State {
     /// Internal consistency of the site: checked after every modifying command and after reading
     /// the site state (design/site.md section 7).
     pub fn check(&self) -> Result<(), SiteError> {
+        let in_mesh = |ip| self.prefixes.ipv4.contains(ip) || self.prefixes.ipv6.contains(ip);
         if self.machines.len() > MAX_MEMBERS {
             return Err(SiteError::invalid(format!(
                 "a site holds at most {MAX_MEMBERS} machines"
@@ -654,6 +696,33 @@ impl State {
                 if relay.tls_port == Some(0) {
                     return Err(SiteError::invalid(format!(
                         "machine `{name}`: the relay's TLS port must not be 0"
+                    )));
+                }
+                if relay.proxy.is_some() {
+                    if relay.tls_port.is_none() {
+                        return Err(SiteError::invalid(format!(
+                            "machine `{name}`: a relay behind a reverse proxy serves TLS through \
+                             it; give it a TLS port instead of --no-tls"
+                        )));
+                    }
+                    if relay.fingerprint.is_some() {
+                        return Err(SiteError::invalid(format!(
+                            "machine `{name}`: a relay behind a reverse proxy is checked by its \
+                             domain, so it takes no fingerprint"
+                        )));
+                    }
+                }
+                // Where the mesh lets nett-relay listen, and in the mesh prefixes only on this
+                // machine's own address
+                if let Some(listen) = m.relay_proxied()
+                    && (listen.port() == 0
+                        || !is_local_listen(listen.ip(), &self.prefixes)
+                        || in_mesh(listen.ip()) && !m.is_own_mesh(listen.ip()))
+                {
+                    return Err(SiteError::invalid(format!(
+                        "machine `{name}`: nett-relay listens for the reverse proxy on {listen}, \
+                         which needs a port and a loopback, private-use or mesh address of the \
+                         machine; never a public one"
                     )));
                 }
                 if let Some(obfs) = relay.obfs_port {
@@ -707,11 +776,17 @@ impl State {
                     "machine `{name}` serves at most {MAX_SERVED_PORTS} ports, each non-zero and once"
                 )));
             }
-            if let Some(tls) = m.relay.and_then(|r| r.tls_port)
-                && m.serve.contains(&ServedPort::tcp(tls))
+            // nett-relay takes the TLS port on every address, or behind a proxy the port it
+            // listens on; a served port on the mesh address would send members elsewhere
+            let taken = match m.relay_proxied() {
+                Some(listen) => m.is_own_mesh(listen.ip()).then_some(listen.port()),
+                None => m.relay.as_ref().and_then(|r| r.tls_port),
+            };
+            if let Some(tcp) = taken
+                && m.serve.contains(&ServedPort::tcp(tcp))
             {
                 return Err(SiteError::invalid(format!(
-                    "machine `{name}`: its relay takes TCP {tls} for TLS, so it cannot also serve it"
+                    "machine `{name}`: its relay takes TCP {tcp} for TLS, so it cannot also serve it"
                 )));
             }
             if m.keys.is_some() && m.enrollment.is_some() {

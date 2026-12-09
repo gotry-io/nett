@@ -81,6 +81,10 @@ const USAGE: &str = "usage:
       (150 ms on the direct path only: a quiet pair moves to a relay, a bulk transfer moves it back)
   nett-lab run hub-relay --topology hub-relay.toml --nett <path/to/nett> --out <dir>
       (members join through the Hub; a relay, its TLS fingerprint learned, and TLS fallback)
+  nett-lab run relay-proxy --topology relay-proxy.toml --nett <path/to/nett> --out <dir> [--duration IDLE_SECONDS]
+      (Caddy forwards r1's domain to nett-relay: TLS through it only with the right certificate
+      name, and back on it within seconds of a reload of Caddy; needs caddy on PATH; --duration
+      then rests on that path and measures memory as `resources` does)
   nett-lab run devices --topology devices.toml --nett <path/to/nett> --out <dir>
       (WireGuard clients through a mobile gateway whose FORWARD chain drops, as Docker sets it)
   nett-lab down --topology <file.toml>
@@ -122,6 +126,8 @@ fn run() -> anyhow::Result<bool> {
     let (mut to, mut listen) = (None, None);
     let (mut repeat, mut with_tailscale) = (1usize, false);
     let (mut level, mut duration_s) = (None::<u64>, 300u64);
+    // Scenarios that measure memory only when asked tell from this whether --duration was given
+    let mut duration_given = false;
     let mut rate_mbit = None::<u32>;
     let mut clock_skew_ms = 0i64;
     let mut bytes = None::<u64>;
@@ -142,7 +148,10 @@ fn run() -> anyhow::Result<bool> {
             Long("repeat") => repeat = parser.value()?.string()?.parse()?,
             Long("with-tailscale") => with_tailscale = true,
             Long("level") => level = Some(parser.value()?.string()?.parse()?),
-            Long("duration") => duration_s = parser.value()?.string()?.parse()?,
+            Long("duration") => {
+                duration_s = parser.value()?.string()?.parse()?;
+                duration_given = true;
+            }
             Long("rate") => rate_mbit = Some(parser.value()?.string()?.parse()?),
             Long("clock-skew") => clock_skew_ms = parser.value()?.string()?.parse()?,
             Long("bytes") => bytes = Some(parser.value()?.string()?.parse()?),
@@ -236,6 +245,12 @@ fn run() -> anyhow::Result<bool> {
                 "serve" => scenario::serve(&topology, &nett()?, &out)?,
                 "hub" => scenario::hub(&topology, &nett()?, &out, soak)?,
                 "hub-relay" => scenario::hub_relay(&topology, &nett()?, &out)?,
+                "relay-proxy" => scenario::relay_proxy(
+                    &topology,
+                    &nett()?,
+                    &out,
+                    duration_given.then(|| std::time::Duration::from_secs(duration_s)),
+                )?,
                 "hub-restart" => scenario::hub_restart(&topology, &nett()?, &out, with_tailscale)?,
                 "devices" => scenario::devices(&topology, &nett()?, &out)?,
                 "throughput" => {

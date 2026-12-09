@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use nett_core::transport::CertFingerprint;
+use nett_core::transport::{CertFingerprint, TlsCheck};
 use rustls_platform_verifier::BuilderVerifierExt as _;
 use tokio_rustls::TlsConnector;
 
@@ -17,7 +17,7 @@ pub enum TlsError {
 
 pub fn connector(fingerprint: Option<[u8; 32]>) -> Result<TlsConnector, TlsError> {
     if let Some(f) = fingerprint {
-        return nett_transport::client::connector(CertFingerprint(f))
+        return nett_transport::client::connector(&TlsCheck::Fingerprint(CertFingerprint(f)))
             .map_err(|e| TlsError::Config(e.to_string()));
     }
     // The system checks the chain the server presents; loading every root certificate into this

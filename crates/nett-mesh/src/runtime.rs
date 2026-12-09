@@ -71,7 +71,7 @@ enum Msg {
     /// section 3.1).
     TlsEntry(
         nett_core::transport::CertFingerprint,
-        SyncSender<Option<u16>>,
+        SyncSender<Option<crate::helper::EntryListen>>,
     ),
     /// The TLS transport asks for its configuration.
     Transport(SyncSender<Option<nett_core::transport::TransportConfig>>),
@@ -372,7 +372,10 @@ impl crate::helper::HelperSource for RuntimeStatus {
         answer.recv_timeout(QUERY_TIMEOUT).ok()
     }
 
-    fn tls_entry(&self, fingerprint: nett_core::transport::CertFingerprint) -> Option<Option<u16>> {
+    fn tls_entry(
+        &self,
+        fingerprint: nett_core::transport::CertFingerprint,
+    ) -> Option<Option<crate::helper::EntryListen>> {
         let (reply, answer) = sync_channel(1);
         self.tx.try_send(Msg::TlsEntry(fingerprint, reply)).ok()?;
         answer.recv_timeout(QUERY_TIMEOUT).ok()

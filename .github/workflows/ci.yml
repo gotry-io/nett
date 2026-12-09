@@ -758,6 +758,7 @@ jobs:
               Scenario 3: restart the current relay without interrupting the connection | relay-restart --topology crates/nett-lab/topologies/relays.toml
               Scenario 26: the current relay's leg to the peer breaks while it still answers, and the pair moves to the other relay | relay-far-leg --topology crates/nett-lab/topologies/far-leg.toml
               Scenarios 7, 9: switch to TLS when all UDP is blocked, then return to direct after recovery | fallback --topology crates/nett-lab/topologies/fallback.toml
+              Scenario 36: a relay behind the machine's reverse proxy, reached through Caddy by its domain only with the right certificate, and again within seconds of a reload of Caddy | relay-proxy --topology crates/nett-lab/topologies/relay-proxy.toml
               Scenario 16: both sides are dial-only, and after a proposal through the tunnel both ends switch together | dial-only-switch --topology crates/nett-lab/topologies/dial-pair.toml
               Scenario 17: both sides are dial-only, the current relay fails, and they meet by time slice | dial-only-outage --clock-skew 1500 --topology crates/nett-lab/topologies/dial-pair.toml
           - group: relay-choice
@@ -836,6 +837,19 @@ jobs:
         run: |
           sudo apt-get -c .github/apt.conf update
           sudo apt-get -c .github/apt.conf install -y --no-install-recommends wireguard-tools nftables iperf3 tcpdump
+      # Scenario 36 runs a stock Caddy as the reverse proxy in front of nett-relay
+      - name: Install Caddy (fixed version, hash-verified)
+        if: matrix.group == 'switch'
+        env:
+          CADDY_VERSION: "2.11.9"
+          CADDY_SHA256: "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb"
+        run: |
+          name="caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --max-time 120 -o "$RUNNER_TEMP/$name" \
+            "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/$name"
+          echo "${CADDY_SHA256}  $RUNNER_TEMP/$name" | sha256sum --check -
+          sudo tar -xzf "$RUNNER_TEMP/$name" -C /usr/local/bin caddy
+          caddy version
       - name: Check that kernel WireGuard is available
         run: |
           uname -r

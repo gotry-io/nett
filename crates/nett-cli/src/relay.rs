@@ -1,8 +1,8 @@
 //! `nett relay`: nett-relay, the relay's public TCP entry (ADR 0032, design/mesh.md section 5.3). It
-//! asks the nett daemon over the helper socket for the relay's TLS port and hand-off port, takes
-//! its TLS certificate from `--cert` (systemd's credentials), and hands each TLS connection to the
-//! relay in the daemon. Exits on `SIGTERM` or `SIGINT`, and when its ports change (the service
-//! manager starts it again).
+//! asks the nett daemon over the helper socket for the relay's TLS port, or behind a reverse proxy
+//! the local address it listens on, and the hand-off port; takes its TLS certificate from `--cert`
+//! (systemd's credentials); and hands each connection to the relay in the daemon. Exits on
+//! `SIGTERM` or `SIGINT`, and when where it listens changes (the service manager starts it again).
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use tokio::signal::unix::{SignalKind, signal};
 
 pub const USAGE: &str = "usage: nett relay --cert <dir> [--socket <helpers.sock>]\n\n\
-Started by systemd on a machine whose relay serves TLS (`nett site relay --tls`).";
+Started by systemd on a machine whose relay serves TLS (`nett site relay --tls` or `--domain`).";
 
 pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let mut socket =

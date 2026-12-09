@@ -40,6 +40,8 @@ pub fn socket_path(status: &Path) -> PathBuf {
 pub struct RelayAssignment {
     pub port: u16,
     pub tls_port: Option<u16>,
+    /// Behind a reverse proxy, the local address nett-relay listens on for it.
+    pub proxied: Option<SocketAddr>,
     pub members: Vec<AssignedMember>,
     pub links: Vec<[X25519PublicKey; 2]>,
     pub obfs: Option<crate::config::ObfsPortDoc>,
@@ -55,12 +57,23 @@ pub struct AssignedMember {
 }
 
 /// What nett-relay needs to serve the relay's TLS entry (design/mesh.md section 5.3): the TCP port to
-/// listen on, and the loopback port of the relay in the daemon it hands each connection to.
+/// serve TLS on, or behind a reverse proxy the local address to listen on for it, and the loopback
+/// port of the relay in the daemon it hands each connection to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsEntry {
     pub tls_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxied: Option<SocketAddr>,
     pub handoff_port: u16,
+}
+
+/// Where nett-relay takes the relay's TLS connections: the TLS port, and behind a reverse proxy the
+/// local address it listens on for the proxy instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryListen {
+    pub tls_port: u16,
+    pub proxied: Option<SocketAddr>,
 }
 
 /// The mesh behind the helper socket, the relay and the transports.
@@ -68,9 +81,9 @@ pub trait HelperSource: Send + 'static {
     /// The current relay assignment (`None` inside when this machine is not a relay); `None` when the
     /// background thread is busy.
     fn relay(&self) -> Option<Option<RelayAssignment>>;
-    /// The relay's TLS port (`None` inside when this machine's relay serves no TLS), recording the
-    /// fingerprint nett-relay reported; `None` when the background thread is busy.
-    fn tls_entry(&self, fingerprint: CertFingerprint) -> Option<Option<u16>>;
+    /// Where nett-relay listens (`None` inside when this machine's relay serves no TLS), recording
+    /// the fingerprint nett-relay reported; `None` when the background thread is busy.
+    fn tls_entry(&self, fingerprint: CertFingerprint) -> Option<Option<EntryListen>>;
     /// The TLS transport's configuration (`None` inside before the interface is ready); `None` when
     /// the background thread is busy.
     fn transport(&self) -> Option<Option<TransportConfig>>;
@@ -153,17 +166,16 @@ fn answer(
             let Some(fingerprint) = request.fingerprint else {
                 return reply_error(stream, "bad_request", "the query needs a fingerprint");
             };
-            let Some(tls_port) = source.tls_entry(fingerprint) else {
+            let Some(listen) = source.tls_entry(fingerprint) else {
                 return reply_error(stream, "busy", "the nett daemon is busy; try again");
             };
             // The entry has nothing to hand connections to until the relay has its port
             let handoff_port = handoff.load(Ordering::Acquire);
-            let entry = tls_port
-                .filter(|_| handoff_port != 0)
-                .map(|tls_port| TlsEntry {
-                    tls_port,
-                    handoff_port,
-                });
+            let entry = listen.filter(|_| handoff_port != 0).map(|listen| TlsEntry {
+                tls_port: listen.tls_port,
+                proxied: listen.proxied,
+                handoff_port,
+            });
             serde_json::to_vec(&TlsEntryReply { v: VERSION, entry })
         }
         "tls_entry" => {
@@ -258,6 +270,7 @@ mod tests {
             Some(Some(RelayAssignment {
                 port: 41822,
                 tls_port: Some(443),
+                proxied: None,
                 members: vec![AssignedMember {
                     public_key: X25519PublicKey::from_bytes([1; 32]),
                     address: None,
@@ -269,9 +282,12 @@ mod tests {
             }))
         }
 
-        fn tls_entry(&self, fingerprint: CertFingerprint) -> Option<Option<u16>> {
+        fn tls_entry(&self, fingerprint: CertFingerprint) -> Option<Option<EntryListen>> {
             self.seen.lock().expect("lock").push(fingerprint);
-            Some(Some(443))
+            Some(Some(EntryListen {
+                tls_port: 443,
+                proxied: Some(PROXIED.parse().expect("addr")),
+            }))
         }
 
         fn transport(&self) -> Option<Option<TransportConfig>> {
@@ -279,8 +295,26 @@ mod tests {
         }
     }
 
-    /// nett-relay gets the TLS port and the relay's hand-off port, and its fingerprint is recorded;
-    /// before the relay has a hand-off port it gets nothing to serve.
+    const PROXIED: &str = "100.88.0.1:41823";
+
+    /// An entry that serves TLS itself reads as it did before relays behind a proxy, so a nett-relay
+    /// still running the previous program keeps understanding it.
+    #[test]
+    fn an_entry_without_a_proxy_reads_as_before() {
+        let entry = TlsEntry {
+            tls_port: 443,
+            proxied: None,
+            handoff_port: 50123,
+        };
+        assert_eq!(
+            serde_json::to_string(&entry).expect("json"),
+            r#"{"tls_port":443,"handoff_port":50123}"#
+        );
+    }
+
+    /// nett-relay gets the TLS port, the address it listens on behind a proxy and the relay's
+    /// hand-off port, and its fingerprint is recorded; before the relay has a hand-off port it gets
+    /// nothing to serve.
     #[test]
     fn helpers_fetch_their_configuration() {
         let dir_tmp = tempfile::Builder::new()
@@ -318,6 +352,7 @@ mod tests {
                     entry,
                     Some(TlsEntry {
                         tls_port: 443,
+                        proxied: Some(PROXIED.parse().expect("addr")),
                         handoff_port: 50123
                     })
                 );

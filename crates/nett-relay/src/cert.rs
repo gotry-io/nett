@@ -178,6 +178,7 @@ fn self_signed(pair: &Ed25519KeyPair, mut serial: [u8; 16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nett_core::transport::TlsCheck;
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
@@ -242,7 +243,8 @@ mod tests {
                 acceptor.accept(stream).await.map(|_| ())
             });
             let connector =
-                nett_transport::client::connector(cert.fingerprint()).expect("connector");
+                nett_transport::client::connector(&TlsCheck::Fingerprint(cert.fingerprint()))
+                    .expect("connector");
             let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
             let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
             connector
@@ -253,7 +255,8 @@ mod tests {
 
             let other = [9u8; 32];
             let wrong =
-                nett_transport::client::connector(CertFingerprint(other)).expect("connector");
+                nett_transport::client::connector(&TlsCheck::Fingerprint(CertFingerprint(other)))
+                    .expect("connector");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind");

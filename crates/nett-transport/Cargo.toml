@@ -17,6 +17,9 @@ nett-mesh.workspace = true
 futures-util.workspace = true
 ring.workspace = true
 rustls.workspace = true
+# Checks the certificate of a reverse proxy in front of a relay against the system's CA certificates
+# (design/mesh.md section 5.3); nett-node already uses it for the Hub
+rustls-platform-verifier.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }

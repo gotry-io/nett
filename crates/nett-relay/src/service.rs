@@ -45,6 +45,14 @@ pub enum ServiceError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "listening on {addr} for the reverse proxy: {source}; it must be an address of this machine"
+    )]
+    Proxied {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("relay socket: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -255,14 +263,16 @@ async fn ask(mesh: &Arc<dyn HelperSource + Sync>) -> Option<Option<RelayAssignme
 pub enum Ended {
     /// `shutdown` completed.
     Shutdown,
-    /// The TLS port changed, or the relay no longer serves TLS: the service manager starts
-    /// nett-relay again on the new port, or nett-node stops it.
+    /// The TLS port or the address it listens on behind a reverse proxy changed, or the relay no
+    /// longer serves TLS: the service manager starts nett-relay again on the new one, or nett-node
+    /// stops it.
     PortsChanged,
 }
 
-/// Runs nett-relay, the relay's TLS entry, until `shutdown` completes or its TLS port changes: it
-/// listens on the relay's TLS port with `cert` and hands each connection to the relay in the
-/// daemon (ADR 0032), at the hand-off port the daemon gives now.
+/// Runs nett-relay, the relay's TLS entry, until `shutdown` completes or where it listens changes:
+/// on the relay's TLS port with `cert`, or behind a reverse proxy on the local address the daemon
+/// gives, as plain WebSocket (design/mesh.md section 5.3). It hands each connection to the relay in
+/// the daemon (ADR 0032), at the hand-off port the daemon gives now.
 pub async fn run_entry(
     helpers: PathBuf,
     cert: RelayCert,
@@ -282,20 +292,28 @@ pub async fn run_entry(
             () = tokio::time::sleep(FETCH_INTERVAL) => {}
         }
     };
-    let ingress = TlsIngress {
-        listener: tls_listener(SocketAddr::new(
-            Ipv6Addr::UNSPECIFIED.into(),
-            entry.tls_port,
-        ))
-        .map_err(|source| ServiceError::Bind {
-            what: "the TLS",
-            port: entry.tls_port,
-            source,
-        })?,
-        acceptor: cert_acceptor(&cert)?,
+    let ingress = match entry.proxied {
+        Some(addr) => TlsIngress {
+            listener: tls_listener(addr)
+                .map_err(|source| ServiceError::Proxied { addr, source })?,
+            acceptor: None,
+        },
+        None => TlsIngress {
+            listener: tls_listener(SocketAddr::new(
+                Ipv6Addr::UNSPECIFIED.into(),
+                entry.tls_port,
+            ))
+            .map_err(|source| ServiceError::Bind {
+                what: "the TLS",
+                port: entry.tls_port,
+                source,
+            })?,
+            acceptor: Some(cert_acceptor(&cert)?),
+        },
     };
     tracing::info!(
         tls = entry.tls_port,
+        proxied = ?entry.proxied,
         handoff = entry.handoff_port,
         "relay TLS entry started"
     );
@@ -304,7 +322,7 @@ pub async fn run_entry(
     let watcher = tokio::spawn(watch(
         helpers,
         fingerprint,
-        entry.tls_port,
+        (entry.tls_port, entry.proxied),
         handoff.clone(),
         changed_tx,
     ));
@@ -322,12 +340,12 @@ pub async fn run_entry(
 }
 
 /// Asks the daemon again every 5 seconds, which also keeps the fingerprint reported, and follows its
-/// hand-off port, which changes when the daemon restarts; a change of the TLS port, or the end of the
-/// TLS entry, ends nett-relay.
+/// hand-off port, which changes when the daemon restarts; a change of where nett-relay listens, or
+/// the end of the TLS entry, ends nett-relay.
 async fn watch(
     helpers: PathBuf,
     fingerprint: CertFingerprint,
-    tls_port: u16,
+    listen: (u16, Option<SocketAddr>),
     handoff: Arc<AtomicU16>,
     changed: mpsc::Sender<()>,
 ) {
@@ -336,7 +354,7 @@ async fn watch(
     loop {
         tick.tick().await;
         match fetch_answer(&helpers, fingerprint).await {
-            Some(Some(next)) if next.tls_port == tls_port => {
+            Some(Some(next)) if (next.tls_port, next.proxied) == listen => {
                 if handoff.swap(next.handoff_port, Ordering::AcqRel) != next.handoff_port {
                     tracing::info!(
                         handoff = next.handoff_port,

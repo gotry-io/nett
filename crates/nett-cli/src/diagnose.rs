@@ -853,6 +853,7 @@ mod tests {
         d.relay = Some(status::RelayStatus {
             port: 41822,
             tls_port: Some(443),
+            proxied: None,
             members: 2,
             links: 1,
             fingerprint: None,

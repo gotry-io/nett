@@ -2929,7 +2929,8 @@ mod tests {
             Candidate::RelayTls {
                 relay: node_id(9),
                 address: addr("198.51.100.9:443"),
-                fingerprint: nett_core::transport::CertFingerprint([7; 32]),
+                fingerprint: Some(nett_core::transport::CertFingerprint([7; 32])),
+                domain: None,
                 token: ProbeToken(TOKEN_A),
             },
         ];

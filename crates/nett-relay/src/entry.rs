@@ -1,5 +1,6 @@
 //! The relay's public TCP entry, which nett-relay runs (ADR 0032, design/mesh.md section 5.3): it
-//! terminates TLS and WebSocket and hands each connection to the relay in the nett daemon. Every
+//! terminates TLS, unless a reverse proxy in front of it does, and WebSocket, and hands each
+//! connection to the relay in the nett daemon. Every
 //! connection gets a UDP socket of its own on the loopback address and sends to the relay's
 //! hand-off port: each binary message becomes one datagram there, each datagram back one message,
 //! and an empty datagram tells the relay the connection closed. The relay authenticates the member
@@ -14,8 +15,10 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -25,10 +28,12 @@ use nett_transport::queue;
 /// Time limit for the TLS and WebSocket handshakes.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The TLS entry: the listening socket and the server configuration.
+/// The TLS entry: the listening socket, and the server configuration when nett-relay serves TLS
+/// itself; without one, a reverse proxy has terminated TLS and connections arrive as plain
+/// WebSocket.
 pub struct TlsIngress {
     pub listener: TcpListener,
-    pub acceptor: TlsAcceptor,
+    pub acceptor: Option<TlsAcceptor>,
 }
 
 /// Listens for the TLS entry on `addr`.
@@ -80,8 +85,8 @@ impl Drop for Counted {
     }
 }
 
-/// Accepts TLS connections until `shutdown` completes and hands each to the relay's hand-off port
-/// on the loopback address, the one `handoff` holds at the time.
+/// Accepts connections until `shutdown` completes and hands each to the relay's hand-off port on the
+/// loopback address, the one `handoff` holds at the time.
 pub async fn serve(
     ingress: TlsIngress,
     handoff: Arc<AtomicU16>,
@@ -112,27 +117,46 @@ pub async fn serve(
     }
 }
 
-/// One TLS connection: TLS and WebSocket handshakes, then messages both ways through a loopback
-/// socket of its own. The relay's messages to it wait in a queue that keeps the newest
-/// [`queue::SEND_QUEUE`] while the connection falls behind (design/mesh.md section 5.3).
+/// One connection: the TLS handshake when nett-relay serves TLS itself, and the WebSocket handshake,
+/// both within [`HANDSHAKE_TIMEOUT`].
 async fn connection(
     stream: TcpStream,
-    acceptor: TlsAcceptor,
+    acceptor: Option<TlsAcceptor>,
     handoff: Arc<AtomicU16>,
-    mut counted: Counted,
+    counted: Counted,
 ) {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_DATAGRAM))
         .max_frame_size(Some(MAX_DATAGRAM));
-    let handshake = async {
-        let tls = acceptor.accept(stream).await.ok()?;
-        tokio_tungstenite::accept_async_with_config(tls, Some(config))
-            .await
-            .ok()
-    };
-    let Ok(Some(ws)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
-        return;
-    };
+    match acceptor {
+        Some(acceptor) => {
+            let handshake = async {
+                let tls = acceptor.accept(stream).await.ok()?;
+                tokio_tungstenite::accept_async_with_config(tls, Some(config))
+                    .await
+                    .ok()
+            };
+            if let Ok(Some(ws)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+                messages(ws, handoff, counted).await;
+            }
+        }
+        None => {
+            let handshake = tokio_tungstenite::accept_async_with_config(stream, Some(config));
+            if let Ok(Ok(ws)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+                messages(ws, handoff, counted).await;
+            }
+        }
+    }
+}
+
+/// The messages of one connection, both ways through a loopback socket of its own. The relay's
+/// messages to it wait in a queue that keeps the newest [`queue::SEND_QUEUE`] while the connection
+/// falls behind (design/mesh.md section 5.3).
+async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: WebSocketStream<S>,
+    handoff: Arc<AtomicU16>,
+    mut counted: Counted,
+) {
     let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await else {
         return;
     };
@@ -196,6 +220,10 @@ async fn connection(
 /// The server configuration for the relay's own certificate (design/mesh.md section 5.3): TLS 1.3
 /// only, with ring as the crypto backend.
 pub fn cert_acceptor(cert: &crate::cert::RelayCert) -> Result<TlsAcceptor, TlsSetupError> {
+    cert_config(cert).map(TlsAcceptor::from)
+}
+
+fn cert_config(cert: &crate::cert::RelayCert) -> Result<Arc<rustls::ServerConfig>, TlsSetupError> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
@@ -207,7 +235,7 @@ pub fn cert_acceptor(cert: &crate::cert::RelayCert) -> Result<TlsAcceptor, TlsSe
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_der().to_vec())),
         )
         .map_err(|e| TlsSetupError(e.to_string()))?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok(Arc::new(config))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -217,6 +245,7 @@ pub struct TlsSetupError(String);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nett_core::transport::TlsCheck;
 
     fn entry() -> (crate::cert::RelayCert, tempfile::TempDir) {
         let dir_tmp = tempfile::Builder::new()
@@ -246,16 +275,16 @@ mod tests {
             let addr = listener.local_addr().expect("addr");
             let ingress = TlsIngress {
                 listener,
-                acceptor: cert_acceptor(&cert).expect("acceptor"),
+                acceptor: Some(cert_acceptor(&cert).expect("acceptor")),
             };
             let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let server = tokio::spawn(serve(ingress, handoff, async {
                 drop(stopped.await);
             }));
-            let connector =
-                nett_transport::client::connector(cert.fingerprint()).expect("connector");
-            let mut ws = nett_transport::client::connect(addr, None, &connector)
+            let check = TlsCheck::Fingerprint(cert.fingerprint());
+            let connector = nett_transport::client::connector(&check).expect("connector");
+            let mut ws = nett_transport::client::connect(addr, &check, None, &connector)
                 .await
                 .expect("connected");
             assert!(
@@ -280,6 +309,114 @@ mod tests {
                 .expect("a message")
                 .expect("ok");
             assert_eq!(back.into_data().as_ref(), [0x91, 3]);
+
+            drop(ws.close(None).await);
+            let (len, closed_from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
+                    .await
+                    .expect("in time")
+                    .expect("relay receives");
+            assert_eq!(
+                (len, closed_from),
+                (0, from),
+                "closed with an empty datagram"
+            );
+            stop.send(()).expect("entry running");
+            server.await.expect("task").expect("serve");
+        });
+    }
+
+    /// A member that reaches a relay behind a reverse proxy names the relay's domain in SNI, so the
+    /// proxy can route it by name, and offers only HTTP/1.1, so the proxy takes the connection
+    /// over instead of carrying it in an HTTP/2 stream; a certificate no CA of the system vouches
+    /// for is refused.
+    #[test]
+    fn by_domain_the_member_names_the_relay_and_trusts_only_the_systems_cas() {
+        use nett_transport::client::{ConnectError, connect, connector};
+        let (cert, _dir) = entry();
+        let config = cert_config(&cert).expect("config");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let start = tokio_rustls::LazyConfigAcceptor::new(
+                    rustls::server::Acceptor::default(),
+                    stream,
+                )
+                .await
+                .expect("client hello");
+                let hello = start.client_hello();
+                let seen = (
+                    hello.server_name().map(str::to_owned),
+                    hello
+                        .alpn()
+                        .map(|protocols| protocols.map(<[u8]>::to_vec).collect::<Vec<_>>()),
+                );
+                drop(start.into_stream(config).await);
+                seen
+            });
+            let check = TlsCheck::Domain("relay.example.com".parse().expect("domain"));
+            let connector = connector(&check).expect("connector");
+            let connected = connect(addr, &check, None, &connector).await;
+            assert!(
+                matches!(connected, Err(ConnectError::Tls { .. })),
+                "a self-signed certificate passed: {connected:?}"
+            );
+            let (sni, alpn) = server.await.expect("server");
+            assert_eq!(sni.as_deref(), Some("relay.example.com"));
+            assert_eq!(alpn, Some(vec![b"http/1.1".to_vec()]));
+        });
+    }
+
+    /// Behind a reverse proxy the connection arrives as plain WebSocket, here as a proxy forwards
+    /// it, with the relay's domain as its `Host`: its messages cross to the relay's hand-off port
+    /// and back the same way, and its close is announced.
+    #[test]
+    fn behind_a_proxy_plain_websocket_crosses_to_the_relay() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
+            let listener = tls_listener("127.0.0.1:0".parse().expect("addr")).expect("listener");
+            let addr = listener.local_addr().expect("addr");
+            let ingress = TlsIngress {
+                listener,
+                acceptor: None,
+            };
+            let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(serve(ingress, handoff, async {
+                drop(stopped.await);
+            }));
+            let tcp = TcpStream::connect(addr).await.expect("tcp");
+            let (mut ws, _) = tokio_tungstenite::client_async("ws://relay.example.com/", tcp)
+                .await
+                .expect("upgraded");
+
+            let mut buf = [0u8; 64];
+            ws.send(Message::binary(vec![0x90, 4, 5]))
+                .await
+                .expect("send");
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
+                    .await
+                    .expect("in time")
+                    .expect("relay receives");
+            assert_eq!(buf[..len], [0x90, 4, 5]);
+            relay.send_to(&[0x91, 6], from).await.expect("reply");
+            let back = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("in time")
+                .expect("a message")
+                .expect("ok");
+            assert_eq!(back.into_data().as_ref(), [0x91, 6]);
 
             drop(ws.close(None).await);
             let (len, closed_from) =

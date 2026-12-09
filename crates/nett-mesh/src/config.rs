@@ -14,7 +14,8 @@ use std::path::Path;
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_core::transport::{
-    CertFingerprint, MAX_TARGETS, ObfsKeyBytes, ObfsTarget, TlsTarget, TransportConfig,
+    CertFingerprint, DomainName, MAX_TARGETS, ObfsKeyBytes, ObfsTarget, TlsCheck, TlsTarget,
+    TransportConfig,
 };
 use nett_trust::admission::AdmissionMaterial;
 use nett_trust::anchors::{AnchorsError, TrustAnchors, TrustAnchorsDoc};
@@ -98,6 +99,10 @@ pub struct RelayDoc {
     /// TCP port of the TLS transport; absent when the relay serves UDP only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_port: Option<u16>,
+    /// Behind a reverse proxy that holds the TLS port: the local address nett-relay listens on for
+    /// the proxy's WebSocket connections, instead of serving TLS itself (design/mesh.md section 5.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxied: Option<SocketAddr>,
     pub members: Vec<RelayMemberDoc>,
     /// Pairs of members the relay forwards between.
     pub links: Vec<[NodeId; 2]>,
@@ -170,13 +175,18 @@ pub enum Candidate {
         endpoint: SocketAddr,
         token: ProbeToken,
     },
-    /// TLS transport via a relay (design/mesh.md section 5.3): the relay's TLS address and certificate
-    /// fingerprint; the token is the same as for the UDP relay and authenticates the first probe on the
-    /// WebSocket connection. The endpoint in WireGuard is the TLS transport's loopback port.
+    /// TLS transport via a relay (design/mesh.md section 5.3): the relay's TLS address and, exactly
+    /// one of the two, the fingerprint of the certificate it serves itself or the domain of the
+    /// reverse proxy it sits behind; the token is the same as for the UDP relay and authenticates
+    /// the first probe on the WebSocket connection. The endpoint in WireGuard is the TLS transport's
+    /// loopback port.
     RelayTls {
         relay: NodeId,
         address: SocketAddr,
-        fingerprint: CertFingerprint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<CertFingerprint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<DomainName>,
         token: ProbeToken,
     },
     /// Obfuscated UDP transport via a relay (design/obfuscation.md section 5): the relay's obfuscated
@@ -333,8 +343,10 @@ pub enum ConfigError {
     Prefix(IpPrefix),
     #[error("paths list peer {0} more than once")]
     DuplicatePath(NodeId),
-    #[error("TLS relay {0} is listed with different addresses or fingerprints")]
+    #[error("TLS relay {0} is listed with different addresses or certificate checks")]
     TlsTargetConflict(NodeId),
+    #[error("TLS relay {0} needs either a certificate fingerprint or a domain, not both")]
+    TlsCheck(NodeId),
     #[error("paths list more than {MAX_TARGETS} TLS relays")]
     TooManyTlsRelays,
     #[error("obfuscated port {0} is listed with different keys or padding")]
@@ -494,19 +506,28 @@ impl DesiredMesh {
                 return Err(ConfigError::Prefix(prefix));
             }
         }
-        let mut tls: BTreeMap<NodeId, (SocketAddr, CertFingerprint)> = BTreeMap::new();
+        let mut tls: BTreeMap<NodeId, (SocketAddr, TlsCheck)> = BTreeMap::new();
         for c in doc.paths.iter().flat_map(|p| &p.candidates) {
             if let Candidate::RelayTls {
                 relay,
                 address,
                 fingerprint,
+                domain,
                 ..
             } = c
-                && tls
-                    .insert(relay.clone(), (*address, *fingerprint))
-                    .is_some_and(|prev| prev != (*address, *fingerprint))
             {
-                return Err(ConfigError::TlsTargetConflict(relay.clone()));
+                let check = match (fingerprint, domain) {
+                    (Some(f), None) => TlsCheck::Fingerprint(*f),
+                    (None, Some(d)) => TlsCheck::Domain(d.clone()),
+                    _ => return Err(ConfigError::TlsCheck(relay.clone())),
+                };
+                let target = (*address, check);
+                if tls
+                    .insert(relay.clone(), target.clone())
+                    .is_some_and(|prev| prev != target)
+                {
+                    return Err(ConfigError::TlsTargetConflict(relay.clone()));
+                }
             }
         }
         if tls.len() > MAX_TARGETS {
@@ -527,15 +548,13 @@ impl DesiredMesh {
             .collect();
         let mut tls_endpoints = BTreeMap::new();
         let mut targets = Vec::new();
-        for (port, (relay, (connect, fingerprint))) in
-            loopback_ports(TLS_LOOPBACK_BASE, &own).zip(tls)
-        {
+        for (port, (relay, (connect, check))) in loopback_ports(TLS_LOOPBACK_BASE, &own).zip(tls) {
             let listen = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
             tls_endpoints.insert(relay, listen);
             targets.push(TlsTarget {
                 listen,
                 connect,
-                fingerprint,
+                check,
             });
         }
         // The obfuscated ports this machine reaches: relays' by node ID, then peers' by address
@@ -603,7 +622,7 @@ impl DesiredMesh {
             });
         }
         if let Some(relay) = &doc.relay {
-            check_relay(relay)?;
+            check_relay(relay, &doc.prefixes)?;
         }
         let mut paths = BTreeMap::new();
         for path in doc.paths {
@@ -673,10 +692,25 @@ fn check_own_obfs(doc: &DesiredMeshDoc, obfs: &ObfsPortDoc) -> Result<(), Config
     Ok(())
 }
 
-/// The relay section is consistent: ports in range, members listed once, links between listed members.
-fn check_relay(relay: &RelayDoc) -> Result<(), ConfigError> {
-    if relay.port == 0 || relay.tls_port == Some(0) {
+/// The relay section is consistent: ports in range, members listed once, links between listed
+/// members, and nett-relay behind a proxy only on an address the proxy reaches from this machine.
+fn check_relay(relay: &RelayDoc, prefixes: &MeshPrefixes) -> Result<(), ConfigError> {
+    if relay.port == 0 || relay.tls_port == Some(0) || relay.proxied.is_some_and(|a| a.port() == 0)
+    {
         return Err(ConfigError::Relay("ports must not be 0".into()));
+    }
+    if let Some(listen) = relay.proxied {
+        if relay.tls_port.is_none() {
+            return Err(ConfigError::Relay(
+                "a relay behind a reverse proxy needs the proxy's TLS port".into(),
+            ));
+        }
+        if !is_local_listen(listen.ip(), prefixes) {
+            return Err(ConfigError::Relay(format!(
+                "nett-relay listens for the reverse proxy on {listen}, which is not a loopback, \
+                 private-use or mesh address"
+            )));
+        }
     }
     if let Some(obfs) = &relay.obfs {
         if obfs.port == 0 || obfs.port == relay.port {
@@ -738,6 +772,17 @@ fn check_relay(relay: &RelayDoc) -> Result<(), ConfigError> {
 /// Mesh prefixes may only come from private address ranges and must be of reasonable size: all traffic to
 /// the mesh prefixes enters `nett0`, and an oversized prefix (for example `0.0.0.0/0`) would swallow the
 /// machine's other traffic (including traffic to the Hub).
+/// An address nett-relay may serve plain WebSocket on for a reverse proxy (design/mesh.md section
+/// 5.3): loopback, private-use or in the mesh prefixes, which only the machine, its containers and
+/// the members the filter lets through reach; never a public one.
+pub fn is_local_listen(ip: IpAddr, prefixes: &MeshPrefixes) -> bool {
+    let private = match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => v6.is_unique_local(),
+    };
+    ip.is_loopback() || private || prefixes.ipv4.contains(ip) || prefixes.ipv6.contains(ip)
+}
+
 fn is_sensible_mesh_prefix(prefix: &IpPrefix) -> bool {
     let private: &[(&str, u8)] = if prefix.is_ipv4() {
         &[
@@ -874,7 +919,8 @@ mod tests {
         let tls = |relay: u8| Candidate::RelayTls {
             relay: node_id(relay),
             address: format!("198.51.100.{relay}:443").parse().expect("addr"),
-            fingerprint: CertFingerprint([relay; 32]),
+            fingerprint: Some(CertFingerprint([relay; 32])),
+            domain: None,
             token: ProbeToken([relay; 32]),
         };
         let mesh = Mesh::new(&[1]);
@@ -884,6 +930,7 @@ mod tests {
         doc.relay = Some(RelayDoc {
             port: OBFS_LOOPBACK_BASE + 2,
             tls_port: Some(443),
+            proxied: None,
             members: vec![],
             links: vec![],
             obfs: Some(ObfsPortDoc {
@@ -923,7 +970,8 @@ mod tests {
         let tls = |relay: u8, fp: u8| Candidate::RelayTls {
             relay: node_id(relay),
             address: format!("198.51.100.{relay}:443").parse().expect("addr"),
-            fingerprint: CertFingerprint([fp; 32]),
+            fingerprint: Some(CertFingerprint([fp; 32])),
+            domain: None,
             token: ProbeToken([relay; 32]),
         };
         let mesh = Mesh::new(&[1]);
@@ -955,6 +1003,104 @@ mod tests {
         assert!(matches!(
             DesiredMesh::from_doc(doc),
             Err(ConfigError::TlsTargetConflict(_))
+        ));
+    }
+
+    /// A TLS candidate names how its certificate is checked, by fingerprint or by the domain of the
+    /// reverse proxy in front of the relay, never both or neither; the target carries the domain to
+    /// the transport.
+    #[test]
+    fn a_tls_relay_is_checked_by_fingerprint_or_by_domain() {
+        use crate::testutil::{Mesh, node_id};
+        let tls =
+            |fingerprint: Option<CertFingerprint>, domain: Option<&str>| Candidate::RelayTls {
+                relay: node_id(9),
+                address: "198.51.100.9:443".parse().expect("addr"),
+                fingerprint,
+                domain: domain.map(|d| d.parse().expect("domain")),
+                token: ProbeToken([9; 32]),
+            };
+        let mesh = Mesh::new(&[1]);
+        let mut doc = mesh.desired(1, vec![]);
+        let with = |c: Candidate| {
+            let mut doc = doc.clone();
+            doc.paths = vec![PathDoc {
+                peer: node_id(2),
+                peer_reachability: Reachability::Public,
+                candidates: vec![c],
+            }];
+            DesiredMesh::from_doc(doc)
+        };
+        let desired = with(tls(None, Some("relay.example.com"))).expect("valid");
+        assert_eq!(
+            desired.tls_targets()[0].check,
+            TlsCheck::Domain("relay.example.com".parse().expect("domain"))
+        );
+        for bad in [
+            tls(Some(CertFingerprint([1; 32])), Some("relay.example.com")),
+            tls(None, None),
+        ] {
+            assert!(matches!(with(bad), Err(ConfigError::TlsCheck(_))));
+        }
+        // The two forms of one relay conflict like two fingerprints do
+        doc.paths = vec![PathDoc {
+            peer: node_id(2),
+            peer_reachability: Reachability::Public,
+            candidates: vec![
+                tls(Some(CertFingerprint([1; 32])), None),
+                tls(None, Some("relay.example.com")),
+            ],
+        }];
+        assert!(matches!(
+            DesiredMesh::from_doc(doc),
+            Err(ConfigError::TlsTargetConflict(_))
+        ));
+    }
+
+    /// Behind a reverse proxy nett-relay serves plain WebSocket, so it listens only where the proxy
+    /// on the machine reaches it: a loopback, private-use or mesh address, never a public one, and
+    /// only with the proxy's TLS port.
+    #[test]
+    fn nett_relay_behind_a_proxy_listens_on_a_local_address_only() {
+        use crate::testutil::Mesh;
+        let mesh = Mesh::new(&[1]);
+        let mut doc = mesh.desired(1, vec![]);
+        doc.reachability = Reachability::Public;
+        doc.listen_port = Some(41820);
+        let with = |tls_port: Option<u16>, listen: &str| {
+            let mut doc = doc.clone();
+            doc.relay = Some(RelayDoc {
+                port: 41822,
+                tls_port,
+                proxied: Some(listen.parse().expect("addr")),
+                members: vec![],
+                links: vec![],
+                obfs: None,
+            });
+            DesiredMesh::from_doc(doc)
+        };
+        let mesh_address = SocketAddr::new(doc.prefixes.ipv4.addr(), 41823);
+        for local in [
+            mesh_address.to_string().as_str(),
+            "127.0.0.1:41823",
+            "172.17.0.1:41823",
+            "[fd00::1]:41823",
+        ] {
+            assert!(with(Some(443), local).is_ok(), "{local}");
+        }
+        for public in ["198.51.100.1:41823", "0.0.0.0:41823", "[2001:db8::1]:41823"] {
+            assert!(
+                matches!(with(Some(443), public), Err(ConfigError::Relay(_))),
+                "{public}"
+            );
+        }
+        assert!(matches!(
+            with(None, "127.0.0.1:41823"),
+            Err(ConfigError::Relay(_))
+        ));
+        assert!(matches!(
+            with(Some(443), "127.0.0.1:0"),
+            Err(ConfigError::Relay(_))
         ));
     }
     /// A peer's obfuscated port gets a loopback port after the relays', for kernel WireGuard; a data

@@ -94,10 +94,89 @@ pub struct TlsTarget {
     /// Port on this machine's loopback address: WireGuard and the mesh send packets
     /// destined for this relay here.
     pub listen: SocketAddr,
-    /// The relay's TLS address. Connects by IP and sends no SNI (design/mesh.md section 5.3).
+    /// The relay's TLS address: the transport connects to this IP whatever the check.
     pub connect: SocketAddr,
-    /// Fingerprint of the relay certificate, against which the client verifies (hard rule 11).
-    pub fingerprint: CertFingerprint,
+    /// How the client verifies the certificate it is shown (hard rule 11).
+    pub check: TlsCheck,
+}
+
+/// How a member checks a TLS relay's certificate (design/mesh.md section 5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsCheck {
+    /// nett-relay serves TLS itself: its certificate has this fingerprint, and the member sends no
+    /// SNI.
+    Fingerprint(CertFingerprint),
+    /// The relay sits behind a reverse proxy: the member sends this domain as SNI and HTTP `Host`,
+    /// and checks the proxy's certificate against it with the system's CA certificates.
+    Domain(DomainName),
+}
+
+/// A DNS name a reverse proxy serves a relay under: lower-case letters, digits and `-` in labels of
+/// at most 63 characters, at least two labels and 253 characters in all, the last label not only
+/// digits, so an IP address is never one.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DomainName(String);
+
+impl DomainName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not a domain name: lower-case labels of letters, digits and `-`, joined by dots")]
+pub struct DomainError(pub String);
+
+impl FromStr for DomainName {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let label = |l: &str| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        };
+        let labels: Vec<&str> = s.split('.').collect();
+        let valid = s.len() <= 253
+            && labels.len() >= 2
+            && labels.iter().all(|l| label(l))
+            && labels
+                .last()
+                .is_some_and(|l| !l.bytes().all(|c| c.is_ascii_digit()));
+        if valid {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(DomainError(s.chars().take(64).collect()))
+        }
+    }
+}
+
+impl fmt::Display for DomainName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for DomainName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl Serialize for DomainName {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for DomainName {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -227,12 +306,41 @@ mod tests {
         }
     }
 
+    /// A relay's domain is a DNS name in lower case, never an IP address
+    #[test]
+    fn domain_names_are_lower_case_dns_names() {
+        for good in ["relay.example.com", "a-1.b2.example", "x.y"] {
+            assert_eq!(good.parse::<DomainName>().expect(good).to_string(), good);
+        }
+        let long = format!("{}.example", "a".repeat(64));
+        for bad in [
+            "example",
+            "Relay.example.com",
+            "relay.example.com.",
+            "-relay.example.com",
+            "relay-.example.com",
+            "relay..example.com",
+            "relay_1.example.com",
+            "198.51.100.7",
+            "2001:db8::1",
+            "",
+            long.as_str(),
+        ] {
+            assert!(bad.parse::<DomainName>().is_err(), "{bad}");
+        }
+        let json: Result<DomainName, _> = serde_json::from_str(r#""Relay.Example.com""#);
+        assert!(
+            json.is_err(),
+            "the document carries the lower-case form only"
+        );
+    }
+
     #[test]
     fn listen_addresses_stay_on_loopback() {
         let target = |listen: &str| TlsTarget {
             listen: listen.parse().expect("addr"),
             connect: "198.51.100.3:443".parse().expect("addr"),
-            fingerprint: CertFingerprint([1; 32]),
+            check: TlsCheck::Fingerprint(CertFingerprint([1; 32])),
         };
         let ok = TransportConfig {
             wireguard_port: 41820,

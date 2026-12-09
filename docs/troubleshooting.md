@@ -23,6 +23,16 @@ On the computer that holds the site, `nett site status` shows every machine as t
   nett filters `nett0` itself and denies everything the access rules do not allow, so this opens nothing more. `nett doctor` and `sudo nett install` say when ufw is in the way.
 - **DSM's firewall** on a Synology NAS applies to `nett0` too. When it denies what no rule allows, add an allow rule for the mesh prefixes in Control Panel → Security → Firewall; as with ufw, nett's own filter still decides what gets through. nett does not read DSM's firewall settings, so `nett doctor` reports nothing about them: look there when other machines see the NAS as unreachable ([design/dsm.md](design/dsm.md) section 9).
 
+## A relay behind a reverse proxy does not connect
+
+Members reach such a relay through the proxy on its machine, by the domain given to `nett site relay --domain` ([design/mesh.md](design/mesh.md) section 5.3). When the TLS path to it fails, the member's log (`journalctl -u nett` on Linux) gives the reason in its `TLS relay connection failed` lines:
+
+- `certificate not valid for name`: the proxy answers with a certificate for another name, as it does when no site of its configuration names the relay's domain. The site block names the domain exactly, and the domain's A or AAAA record points at the machine, so the proxy can obtain its certificate.
+- `UnknownIssuer`: the certificate does not come from a CA the member's system trusts, such as the proxy's own internal CA. Members check the certificate against their system's CA certificates and the domain only; a certificate from a public CA, which Caddy obtains by default, passes.
+- `502` in the WebSocket handshake: the proxy cannot reach nett-relay. On the relay's machine, `nett status` shows the address nett-relay listens on (`TLS 443 through the reverse proxy, to 100.88.0.1:41823`) and `journalctl -u nett-relay` whether it listens. A proxy in a container reaches that address through the host, so a host firewall that filters what containers send to the host must let the port through.
+
+Each reload of the proxy's configuration closes the relay's connections: members on that path pause for about two seconds while they connect again, and connections inside the mesh stay up.
+
 ## Names under nett.internal do not resolve
 
 Every machine answers `<name>.nett.internal` for the machines in the site, on its own mesh address ([design/names-and-diagnostics.md](design/names-and-diagnostics.md)). First ask the responder directly; this works on every platform:

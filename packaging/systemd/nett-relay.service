@@ -1,9 +1,11 @@
 # The nett relay's TLS entry: accepts the TLS connections of members whose UDP is blocked and hands
 # each to the relay in the nett service, which forwards the encrypted WireGuard packets. It holds no
 # keys of the mesh and sees only ciphertext.
-# The nett service enables it while this machine's relay serves TLS (`nett site relay --tls`). It
-# asks the nett service for its ports through /run/nett/helpers.sock. Its TLS certificate, created
-# by the nett service in /etc/nett/relay, reaches it through LoadCredential.
+# The nett service enables it while this machine's relay serves TLS (`nett site relay --tls`, or
+# behind this machine's reverse proxy with `--domain`, where it takes the proxy's connections on a
+# local address instead). It asks the nett service for its ports through /run/nett/helpers.sock.
+# Its TLS certificate, created by the nett service in /etc/nett/relay, reaches it through
+# LoadCredential.
 [Unit]
 Description=nett relay
 After=network-online.target nett.service

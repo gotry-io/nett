@@ -23,6 +23,7 @@ mod lossy_direct;
 mod machine_obfs;
 mod port_block;
 mod port_change;
+mod relay_proxy;
 mod serve;
 mod throughput;
 mod wireguard_block;
@@ -35,6 +36,7 @@ pub use lossy_direct::lossy_direct;
 pub use machine_obfs::{machine_obfs, obfs_restart};
 pub use port_block::relay_port_block;
 pub use port_change::port_change;
+pub use relay_proxy::relay_proxy;
 pub use serve::serve;
 pub use throughput::throughput;
 pub use wireguard_block::wireguard_block;
@@ -327,16 +329,18 @@ fn start(
     underlay: Underlay,
     nett: &Path,
 ) -> anyhow::Result<Lab> {
-    start_with(topo, generated, underlay, nett, |_| Vec::new())
+    start_with(topo, generated, underlay, nett, |_| Vec::new(), &[])
 }
 
-/// `extra(node name)` is the extra command line arguments of this node's mesh.
+/// `extra(node name)` is the extra command line arguments of this node's mesh; `env` is added to
+/// the environment of every node's nett daemon (for example the CA certificates it trusts).
 fn start_with(
     topo: &Topology,
     generated: &Generated,
     underlay: Underlay,
     nett: &Path,
     extra: impl Fn(&str) -> Vec<String>,
+    env: &[(&str, &std::ffi::OsStr)],
 ) -> anyhow::Result<Lab> {
     underlay.up(topo)?;
     let mut lab = Lab {
@@ -363,7 +367,7 @@ fn start_with(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("removing {}", events.display())),
         }
-        lab.spawn_with(node, nett, &extra(&node.name))?;
+        lab.spawn_with(node, nett, &extra(&node.name), env)?;
         if material::relay_cert_dir(node).exists() {
             lab.spawn_relay(node, nett)?;
         }
@@ -373,12 +377,18 @@ fn start_with(
 
 impl Lab {
     fn spawn(&mut self, node: &LabNode, nett: &Path) -> anyhow::Result<()> {
-        self.spawn_with(node, nett, &[])
+        self.spawn_with(node, nett, &[], &[])
     }
 
     /// Starts a node's nett daemon on its directory; it carries the TLS transport, and runs nett-node
     /// once the directory has a Hub configuration (ADR 0013).
-    fn spawn_with(&mut self, node: &LabNode, nett: &Path, extra: &[String]) -> anyhow::Result<()> {
+    fn spawn_with(
+        &mut self,
+        node: &LabNode,
+        nett: &Path,
+        extra: &[String],
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> anyhow::Result<()> {
         let net = self.underlay.node(&node.name).context("planned node")?;
         let dir = &node.dir;
         let mut args: Vec<std::ffi::OsString> = vec![
@@ -394,7 +404,7 @@ impl Lab {
             args.push("--userspace".into());
         }
         args.extend(extra.iter().map(Into::into));
-        let child = spawn_in(&net.netns, nett, &args, &dir.join("nett.log"))?;
+        let child = crate::cmd::spawn_in_env(&net.netns, nett, &args, env, &dir.join("nett.log"))?;
         self.processes.push((node.name.clone(), child));
         Ok(())
     }
@@ -2786,7 +2796,7 @@ fn nett_pair_once(
         }
         args
     };
-    let mut lab = start_with(topo, &generated, underlay, nett, extra)?;
+    let mut lab = start_with(topo, &generated, underlay, nett, extra, &[])?;
     for node in &generated.nodes {
         wait_for(node, "peers_applied", |ev| count(ev, "peers_applied") > 0)?;
     }
@@ -4255,6 +4265,16 @@ pub fn resources(
     fault::unblock_udp("b")?;
     load(&mut lab, "direct-again")?;
     lab.stop_load();
+    idle_memory(&lab, &mut report, idle, available_before);
+    drop(lab);
+    write_report(out, &report)?;
+    Ok(report)
+}
+
+/// Lets the lab rest for `idle` once its load has stopped, then measures each nett process's
+/// memory against the idle budgets (hard rule 14). `available_before` is the machine's available
+/// memory before the lab started.
+fn idle_memory(lab: &Lab, report: &mut Report, idle: Duration, available_before: Option<u64>) {
     std::thread::sleep(idle);
     let mut over = Vec::new();
     let mut pss_total = 0;
@@ -4299,9 +4319,6 @@ pub fn resources(
         over.is_empty(),
         format!("over budget: {over:?}"),
     );
-    drop(lab);
-    write_report(out, &report)?;
-    Ok(report)
 }
 
 /// Length of b's uplink queue in the congestion scenario (packets): about 5 seconds at 2 Mbit/s,
