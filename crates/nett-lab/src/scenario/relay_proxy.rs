@@ -1,9 +1,9 @@
 //! A relay behind the machine's reverse proxy (design/prototype.md scenario 36, design/mesh.md
 //! section 5.3): a stock Caddy holds r1's TCP 443 and forwards r1's domain to nett-relay, which
 //! listens on r1's mesh address. With all of a's UDP blocked, a reaches b over TLS through Caddy
-//! once Caddy serves a certificate for r1's domain, never while it serves one for another name; a
-//! reload of Caddy closes the connection, and a is back on it within the handshakes' round trips.
-//! Given an idle
+//! once Caddy serves a certificate for r1's domain, never while it serves one for another name, and
+//! warns about that name once; a reload of Caddy closes the connection, and a is back on it within
+//! the handshakes' round trips. Given an idle
 //! period, the pair then rests on that path and every nett process's memory is measured, with the
 //! system's CA certificates loaded at each handshake as on a real machine.
 
@@ -144,13 +144,25 @@ pub fn relay_proxy(
         onto_relay.is_empty(),
         format!("switches onto the relay {onto_relay:?}"),
     );
-    let reason = log_lines(a)
+    let named: Vec<String> = log_lines(a)
         .into_iter()
-        .find(|l| l.contains("not valid for name") && l.contains(caddy.domain.as_str()));
+        .filter(|l| l.contains("not valid for name") && l.contains(caddy.domain.as_str()))
+        .collect();
     report.check(
         "wrong-name:reason-in-the-log",
-        reason.is_some(),
-        reason.unwrap_or_else(|| "no certificate name error in a's log".to_owned()),
+        !named.is_empty(),
+        named
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "no certificate name error in a's log".to_owned()),
+    );
+    // The mesh probes the relay every second meanwhile, and each probe makes a connect again: the
+    // same reason is warned about once (design/mesh.md section 5.3)
+    let warnings = named.iter().filter(|l| l.contains(" WARN ")).count();
+    report.check(
+        "wrong-name:warned-once",
+        warnings == 1,
+        format!("{warnings} warnings naming the certificate"),
     );
 
     // The right name: a reaches b through Caddy

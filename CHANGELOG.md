@@ -35,6 +35,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   probe that authenticates it at once. A member waited a second before it connected again, and its
   packets then waited until the mesh's own probes found the path broken, about two seconds in all
   each time the relay restarted or the connection dropped.
+- A TLS relay that keeps failing for the same reason is logged at warning level when the reason
+  appears and every 10 minutes while it lasts, with the number of attempts since. Every attempt was
+  logged, as often as once a second while the mesh looked for a path.
 
 ## [0.12.3] - 2026-12-08
 

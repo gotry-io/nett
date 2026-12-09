@@ -25,7 +25,7 @@ On the computer that holds the site, `nett site status` shows every machine as t
 
 ## A relay behind a reverse proxy does not connect
 
-Members reach such a relay through the proxy on its machine, by the domain given to `nett site relay --domain` ([design/mesh.md](design/mesh.md) section 5.3). When the TLS path to it fails, the member's log (`journalctl -u nett` on Linux) gives the reason in its `TLS relay connection failed` lines:
+Members reach such a relay through the proxy on its machine, by the domain given to `nett site relay --domain` ([design/mesh.md](design/mesh.md) section 5.3). When the TLS path to it fails, the member's log (`journalctl -u nett` on Linux) gives the reason in a `TLS relay connection failed` warning, when the failure starts or its reason changes and every 10 minutes while it lasts:
 
 - `certificate not valid for name`: the proxy answers with a certificate for another name, as it does when no site of its configuration names the relay's domain. The site block names the domain exactly, and the domain's A or AAAA record points at the machine, so the proxy can obtain its certificate.
 - `UnknownIssuer`: the certificate does not come from a CA the member's system trusts, such as the proxy's own internal CA. Members check the certificate against their system's CA certificates and the domain only; a certificate from a public CA, which Caddy obtains by default, passes.

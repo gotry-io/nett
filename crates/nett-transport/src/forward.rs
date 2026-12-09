@@ -34,6 +34,9 @@ pub const KEEPALIVE: Duration = Duration::from_secs(25);
 /// a reverse proxy in front of the relay reloads, is replaced with the next packet, and one that
 /// failed is tried again no sooner.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// While a relay keeps failing for the same reason, the failure is logged again at warn this long
+/// after it last was.
+const REPEAT_WARNING: Duration = Duration::from_secs(600);
 /// After a relay's loopback port failed, for example while another process still holds it, it is
 /// opened again after a delay that starts here and doubles up to [`REOPEN_MAX`].
 pub(crate) const REOPEN_DELAY: Duration = Duration::from_secs(1);
@@ -195,6 +198,8 @@ enum Out {
 
 enum Event {
     Connected(queue::Sender<Out>),
+    /// A connection could not be made, for this reason.
+    Failed(String),
     Message(Vec<u8>),
     Closed,
 }
@@ -203,6 +208,42 @@ struct Link {
     tx: queue::Sender<Out>,
     /// A relay probe has already been sent on this connection.
     authenticated: bool,
+}
+
+/// The attempts to connect to one relay that failed since it was last connected. The mesh's probes
+/// of the relay pace the attempts, every second while it looks for a path (design/mesh.md section
+/// 7), so a relay that keeps failing for one reason is logged at warn when that reason appears and
+/// again every [`REPEAT_WARNING`], and each attempt at debug.
+#[derive(Debug, Default)]
+struct Failures {
+    /// The reason last logged at warn, and when.
+    warned: Option<(String, Instant)>,
+    /// Failed attempts since that warning.
+    since_warning: u32,
+    /// Failed attempts since the last connection.
+    total: u32,
+}
+
+impl Failures {
+    /// Records an attempt that failed for `reason`; when it is to be logged at warn, returns the
+    /// attempts that failed since the warning before it, this one included.
+    fn failed(&mut self, reason: &str, now: Instant) -> Option<u32> {
+        self.total = self.total.saturating_add(1);
+        self.since_warning = self.since_warning.saturating_add(1);
+        let due = self.warned.as_ref().is_none_or(|(last, at)| {
+            last != reason || now.saturating_duration_since(*at) >= REPEAT_WARNING
+        });
+        if !due {
+            return None;
+        }
+        self.warned = Some((reason.to_owned(), now));
+        Some(std::mem::take(&mut self.since_warning))
+    }
+
+    /// A connection was made: returns how many attempts failed before it, and starts over.
+    fn connected(&mut self) -> u32 {
+        std::mem::take(self).total
+    }
 }
 
 async fn target_loop(
@@ -218,6 +259,7 @@ async fn target_loop(
     let mut link: Option<Link> = None;
     let mut connecting = false;
     let mut next_attempt = Instant::now();
+    let mut failures = Failures::default();
     let mut held: VecDeque<Vec<u8>> = VecDeque::new();
     // The mesh port that sent the probe: relay replies go back to it
     let mut probe_source: Option<SocketAddr> = None;
@@ -265,6 +307,14 @@ async fn target_loop(
             Some(event) = events.recv() => match event {
                 Event::Connected(tx) => {
                     connecting = false;
+                    match failures.connected() {
+                        0 => tracing::info!(relay = %target.connect, "TLS relay connected"),
+                        failed => tracing::info!(
+                            relay = %target.connect,
+                            failed_attempts = failed,
+                            "TLS relay connected"
+                        ),
+                    }
                     let mut l = Link { tx, authenticated: false };
                     // The first message is a held probe; the rest follow in arrival order. Without
                     // one the relay forwards nothing yet, so the mesh sends one now rather than at
@@ -280,6 +330,15 @@ async fn target_loop(
                     }
                     link = Some(l);
                 }
+                Event::Failed(error) => {
+                    connecting = false;
+                    match failures.failed(&error, Instant::now()) {
+                        Some(attempts) => {
+                            tracing::warn!(%error, attempts, "TLS relay connection failed");
+                        }
+                        None => tracing::debug!(%error, "TLS relay connection failed"),
+                    }
+                }
                 Event::Message(data) => {
                     let to = if data.first() == Some(&RELAY_REPLY) { probe_source } else { Some(wireguard) };
                     if let Some(to) = to {
@@ -287,7 +346,6 @@ async fn target_loop(
                     }
                 }
                 Event::Closed => {
-                    connecting = false;
                     link = None;
                 }
             },
@@ -325,12 +383,10 @@ async fn connection(
     let ws = match client::connect(addr, &check, interface, &connector).await {
         Ok(ws) => ws,
         Err(error) => {
-            tracing::warn!(%error, "TLS relay connection failed");
-            drop(events.send(Event::Closed).await);
+            drop(events.send(Event::Failed(error.to_string())).await);
             return;
         }
     };
-    tracing::info!(relay = %addr, "TLS relay connected");
     let (tx, mut rx) = queue::queue();
     if events.send(Event::Connected(tx)).await.is_err() {
         return;
@@ -388,6 +444,30 @@ mod tests {
         }
 
         fn tls_connected(&self, _: SocketAddr) {}
+    }
+
+    /// The mesh's probes pace the attempts to connect to a relay, every second while it looks for a
+    /// path, so a relay that keeps failing for one reason is warned about when the reason appears
+    /// and every ten minutes after, with the attempts in between; a connection starts over.
+    #[test]
+    fn a_relay_failing_the_same_way_is_warned_about_once_per_reason() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut failures = Failures::default();
+        assert_eq!(failures.failed("refused", at(0)), Some(1));
+        for s in 1..REPEAT_WARNING.as_secs() {
+            assert_eq!(failures.failed("refused", at(s)), None, "second {s}");
+        }
+        assert_eq!(
+            failures.failed("refused", at(REPEAT_WARNING.as_secs())),
+            Some(600)
+        );
+        assert_eq!(
+            failures.failed("timed out", at(REPEAT_WARNING.as_secs() + 1)),
+            Some(1)
+        );
+        assert_eq!(failures.connected(), 602);
+        assert_eq!(failures.failed("timed out", at(700)), Some(1));
     }
 
     /// Inside the mesh (macOS) the forwarding takes the mesh's configuration: a
