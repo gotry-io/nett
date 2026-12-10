@@ -58,7 +58,111 @@ pub(super) struct HubLab<'a> {
     pub(super) hub: Option<Child>,
 }
 
-impl HubLab<'_> {
+impl<'a> HubLab<'a> {
+    /// A site in `out/site` linked to a Hub started in `hub_ns` on `hub_ip`, with a certificate the
+    /// site verifies by fingerprint: the start of the scenarios whose machines join through the Hub.
+    pub(super) fn linked(
+        nett: &'a Path,
+        out: &Path,
+        hub_ns: &str,
+        hub_ip: std::net::Ipv4Addr,
+        members: &[&str],
+    ) -> anyhow::Result<Self> {
+        let site = out.join("site");
+        std::fs::remove_dir_all(&site).ok();
+        let hub_dir = out.join("hub");
+        std::fs::remove_dir_all(&hub_dir).ok();
+        std::fs::create_dir_all(&hub_dir)?;
+        run(
+            &nett.display().to_string(),
+            ["site", "init", "--dir", &site.to_string_lossy()],
+        )?;
+        crate::material::self_signed(hub_ip, &hub_dir)?;
+        let mut h = Self {
+            nett,
+            hub_bin: nett.with_file_name("nett-hub"),
+            site,
+            hub_dir: hub_dir.clone(),
+            hub_ns: hub_ns.to_owned(),
+            hub_ip,
+            site_ns: hub_ns.to_owned(),
+            members: members.iter().map(|m| (*m).to_owned()).collect(),
+            hub: None,
+        };
+        let init = run_in(
+            hub_ns,
+            &h.hub_bin.display().to_string(),
+            [
+                "init",
+                "--data",
+                &hub_dir.to_string_lossy(),
+                "--url",
+                &format!("https://{hub_ip}:{HUB_PORT}"),
+                "--tls-cert",
+                &hub_dir.join("tls-cert.pem").to_string_lossy(),
+            ],
+        )?;
+        let code = init
+            .split_whitespace()
+            .find(|w| w.starts_with("nett_lnk_"))
+            .context("nett-hub init printed no link code")?
+            .to_owned();
+        h.start_hub()?;
+        h.site_cmd(&["link", &code])?;
+        Ok(h)
+    }
+
+    /// Adds machine `name` to the site, `--public` when `public`, joins it with `nett join` in its
+    /// namespace `netns`, and starts its daemon, on the userspace data plane when `userspace`.
+    pub(super) fn join(
+        &self,
+        lab: &mut Lab,
+        out: &Path,
+        name: &str,
+        netns: &str,
+        public: bool,
+        userspace: bool,
+    ) -> anyhow::Result<LabNode> {
+        let mut args = vec!["add", name, "--yes"];
+        if public {
+            args.push("--public");
+        }
+        let added = self.site_cmd(&args)?;
+        let token = added
+            .split_whitespace()
+            .find(|w| w.starts_with("nett_enr_"))
+            .context("nett site add printed no token")?
+            .to_owned();
+        let dir = out.join(name);
+        std::fs::remove_dir_all(&dir).ok();
+        run(
+            &self.nett.display().to_string(),
+            ["keys", "--dir", &dir.to_string_lossy()],
+        )?;
+        run_in(
+            netns,
+            &self.nett.display().to_string(),
+            ["join", &token, "--dir", &dir.to_string_lossy()],
+        )?;
+        let doc = desired(&dir.join("desired.json"))?;
+        let state = State::from_json(&std::fs::read(self.site.join("state.json"))?)?;
+        let m = state.machine(&name.parse()?)?;
+        let node = LabNode {
+            name: name.to_owned(),
+            node_id: doc.node_id.clone(),
+            mesh_public_key: PrivateKey::load(&dir.join("mesh.key"))?.public_key(),
+            mesh_ipv4: m.mesh.ipv4,
+            mesh_ipv6: m.mesh.ipv6,
+            edge_ipv4: None,
+            dir,
+            tls: false,
+            userspace,
+        };
+        // Joined: the daemon also connects to the Hub (ADR 0013)
+        lab.spawn(&node, self.nett)?;
+        Ok(node)
+    }
+
     pub(super) fn site_cmd(&self, args: &[&str]) -> anyhow::Result<String> {
         let mut full: Vec<std::ffi::OsString> = vec!["site".into()];
         full.extend(args.iter().map(Into::into));
