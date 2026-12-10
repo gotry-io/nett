@@ -53,6 +53,12 @@ pub fn release_free_memory() {
     sys::release_free_pages();
 }
 
+/// The most files the kernel lets one process have open, the highest soft limit it accepts on
+/// releases that refuse more (architecture.md section 13.2).
+pub(crate) fn max_files_per_proc() -> io::Result<u64> {
+    sys::max_files_per_proc()
+}
+
 /// System clock, synchronized while the kernel reports it so (`ntp_gettime`) and its maximum error
 /// is below the limit Linux keeps: the macOS kernel lets the bound grow without one.
 pub struct SystemClock;

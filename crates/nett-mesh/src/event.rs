@@ -93,6 +93,12 @@ pub enum Event {
     ServeStopped {
         port: u16,
     },
+    /// The limit on open files stays below what the daemon's bounds hold at once, under a hard limit
+    /// that low (architecture.md section 13.2).
+    OpenFilesShort {
+        limit: u64,
+        need: u64,
+    },
     /// A data plane operation failed; what it left closed stays closed. When it failed while a desired
     /// state was applied, that desired state is applied again after a wait that doubles up to 30 seconds
     /// (design/mesh.md section 15).
@@ -237,6 +243,13 @@ pub fn log_event(event: &Event) {
             tracing::warn!(port, %reason, "a served port is not forwarded")
         }
         Event::ServeStopped { port } => tracing::info!(port, "stopped serving the port"),
+        Event::OpenFilesShort { limit, need } => tracing::error!(
+            "{}",
+            crate::open_files::Shortfall {
+                limit: *limit,
+                need: *need
+            }
+        ),
         Event::DataPlaneFailed { reason } => tracing::warn!(%reason, "data plane update failed"),
         Event::DataPlaneRecovered => tracing::info!("data plane update succeeded on retry"),
         Event::DataPlaneChanges { reason } => {

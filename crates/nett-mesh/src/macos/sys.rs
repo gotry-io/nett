@@ -365,6 +365,24 @@ unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
 }
 
+/// The most files one process may have open (`kern.maxfilesperproc`).
+pub(crate) fn max_files_per_proc() -> io::Result<u64> {
+    let mut most: c_int = 0;
+    let mut len = size_of::<c_int>();
+    // SAFETY: the name is a C string; the output points to a local c_int of len bytes, and the
+    // kernel writes at most len bytes and updates len only during the call
+    check(unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut most).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    })?;
+    u64::try_from(most).map_err(io::Error::other)
+}
+
 /// Hands the pages the allocator holds free back to the system.
 pub(crate) fn release_free_pages() {
     // SAFETY: a null zone asks libmalloc to go through its own zones; nothing of ours is passed

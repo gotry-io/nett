@@ -484,3 +484,18 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_member_leaves_its_own_networks_and_the_systems_routes_alone`
 - `ci:utun, addresses and routes (needs root)` (a route the system has on `lo0` stays)
 - `lab:gateway` (also with the gateway on the userspace data plane)
+
+## 15. A bound fits in what the system grants the process
+
+**Holds**: what a program's bounds let it hold at once (connections, sockets) fits in the limits the system and the service manager give its process, and a limit the program may raise itself is raised before the bound is needed rather than inherited from a default sized for other programs.
+
+**Breaks when** a bound is sized on its own and the process keeps the service manager's default: launchd starts a service with 256 open files, so the nett daemon on macOS ran out of descriptors well before the 256 forwarded connections its served ports allow, two descriptors each, and reset every connection beyond that unread: a web page that loads a hundred files at once through a served port failed to load.
+
+**Where it holds**
+
+- Each nett service raises its soft limit on open files to the hard limit when it starts, and knows what its bounds hold at once; a hard limit below that is listed as a problem by the nett daemon and logged as an error by nett-relay and the Hub (architecture.md section 13.2, status.md section 6).
+
+**Guards**
+
+- `nett-mesh:a_service_started_with_launchds_limit_forwards_every_connection_its_bound_allows`
+- `ci:Full flow of sudo nett install (needs root)` (the service launchd starts raises its limit)

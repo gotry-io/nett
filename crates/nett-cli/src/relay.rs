@@ -30,6 +30,9 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
         .with_writer(std::io::stderr)
         .init();
+    if let Some(short) = nett_mesh::open_files::raise_for(nett_relay::server::OPEN_FILES) {
+        tracing::error!("{short}");
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

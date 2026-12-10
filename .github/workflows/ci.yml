@@ -143,6 +143,15 @@ jobs:
             sleep 0.5
           done
           sudo launchctl print system/io.gotry.nett | grep 'state = running'
+          # launchd starts the service with a soft limit on open files below what its bounds hold
+          # (256 by default), which the service raises (architecture.md section 13.2)
+          for _ in $(seq 20); do
+            log show --last 2m --predicate 'process BEGINSWITH "nett"' \
+              | grep -q 'raised the limit on open files' && break
+            sleep 1
+          done
+          log show --last 2m --predicate 'process BEGINSWITH "nett"' \
+            | grep -F 'raised the limit on open files'
           # Logs go to the system log only: no stderr path (design/release.md section 8)
           if grep -F StandardErrorPath /Library/LaunchDaemons/io.gotry.nett.plist; then exit 1; fi
           # Local status (design/status.md)

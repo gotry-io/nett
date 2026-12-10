@@ -23,6 +23,7 @@ pub mod loopback;
 pub mod macos;
 pub mod members;
 pub mod obfs;
+pub mod open_files;
 pub mod path;
 pub mod probe;
 pub mod prober;

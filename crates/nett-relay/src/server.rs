@@ -30,6 +30,9 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper limit on TLS connections, and on those among them that are waiting for authentication.
 pub(crate) const MAX_TLS_CONNECTIONS: usize = 1024;
 pub(crate) const MAX_UNAUTHENTICATED: usize = 64;
+/// What nett-relay's bounds hold open at once: each TLS connection and the loopback socket it
+/// reaches the relay through (architecture.md section 13.2).
+pub const OPEN_FILES: u64 = 2 * MAX_TLS_CONNECTIONS as u64 + nett_mesh::open_files::RESERVE;
 /// How long after a connection opens an authenticated probe must arrive (design/mesh.md section 5.3).
 pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// A TLS connection the relay has heard nothing from for this long is taken as gone, as when

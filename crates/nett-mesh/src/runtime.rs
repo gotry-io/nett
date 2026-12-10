@@ -107,6 +107,8 @@ impl Applier for Runtime {
 impl Runtime {
     /// Starts the background thread. `dns_port` is where the DNS responder answers on the mesh addresses
     /// (`crate::dns::PORT`; 0 turns it off); connections to served ports are forwarded on `serve`.
+    /// First raises the process's limit on open files to what the daemon's bounds hold, which the
+    /// service manager's default is below (architecture.md section 13.2).
     pub fn spawn<D: DataPlane + 'static, E: EventSink + Send + 'static, C: Clock + 'static>(
         engine: Engine<D>,
         events: E,
@@ -114,6 +116,7 @@ impl Runtime {
         dns_port: u16,
         serve: tokio::runtime::Handle,
     ) -> std::io::Result<Self> {
+        let open_files = crate::open_files::raise_for(crate::open_files::DAEMON);
         let (tx, rx) = sync_channel(QUEUE);
         let worker_tx = tx.clone();
         let restart = Arc::new(tokio::sync::Notify::new());
@@ -140,6 +143,12 @@ impl Runtime {
                     serve_failing: BTreeSet::new(),
                     sockets_retry: None,
                 };
+                if let Some(short) = open_files {
+                    worker.events.emit(Event::OpenFilesShort {
+                        limit: short.limit,
+                        need: short.need,
+                    });
+                }
                 let mut last_tick = Instant::now();
                 let mut last_clock_check: Option<Instant> = None;
                 loop {

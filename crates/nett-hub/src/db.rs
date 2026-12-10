@@ -10,7 +10,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 /// steady-state use is ≤ 30-50 MB (hard rule 14).
 const CACHE_KIB: i64 = 2048;
 const MMAP_BYTES: i64 = 0;
-const MAX_CONNECTIONS: u32 = 4;
+pub(crate) const MAX_CONNECTIONS: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {

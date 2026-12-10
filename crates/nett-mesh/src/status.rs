@@ -370,6 +370,9 @@ pub enum ProblemKind {
     Names,
     /// A port this machine serves is not forwarded (design/mesh.md section 12.1).
     Serve,
+    /// The limit on open files is below what the daemon's bounds hold at once (architecture.md
+    /// section 13.2).
+    OpenFiles,
     #[serde(other)]
     Other,
 }
@@ -486,6 +489,8 @@ struct Problems {
     /// Served ports that could not be bound (at most `MAX_SERVED_PORTS`); they stay listed across
     /// desired states until the port is forwarded or no longer served.
     serve: BTreeMap<u16, (Timestamp, String)>,
+    /// Found when the daemon starts; only a restart under a higher limit clears it.
+    open_files: Option<(Timestamp, String)>,
 }
 
 impl<E: EventSink> Recorder<E> {
@@ -506,10 +511,12 @@ impl<E: EventSink> Recorder<E> {
         let data_plane = self.problems.data_plane.take();
         let trust_store = self.problems.trust_store.take();
         let serve = std::mem::take(&mut self.problems.serve);
+        let open_files = self.problems.open_files.take();
         self.problems = Problems {
             data_plane,
             trust_store,
             serve,
+            open_files,
             ..Problems::default()
         };
     }
@@ -601,6 +608,9 @@ impl<E: EventSink> Recorder<E> {
                 &(*at, format!("port {port}/tcp: {reason}")),
             );
         }
+        if let Some(o) = &p.open_files {
+            push(ProblemKind::OpenFiles, None, o);
+        }
         problems
     }
 
@@ -651,6 +661,13 @@ impl<E: EventSink> Recorder<E> {
             }
             Event::Serving { port } | Event::ServeStopped { port } => {
                 self.problems.serve.remove(port);
+            }
+            Event::OpenFilesShort { limit, need } => {
+                let short = crate::open_files::Shortfall {
+                    limit: *limit,
+                    need: *need,
+                };
+                self.problems.open_files = Some((now, short.to_string()));
             }
             Event::PathSwitched {
                 node_id, reason, ..
@@ -1596,6 +1613,25 @@ mod tests {
         assert!(listed(&r, Instant::now()));
         r.emit(Event::DataPlaneRecovered);
         assert!(!listed(&r, Instant::now()));
+    }
+
+    /// Only a restart under a higher hard limit lifts a limit on open files found too low at start,
+    /// so it stays listed whatever desired states follow
+    #[test]
+    fn a_limit_on_open_files_below_the_bounds_stays_listed() {
+        let mut r = Recorder::new(VecSink::default());
+        let names = BTreeMap::new();
+        r.emit(Event::OpenFilesShort {
+            limit: 512,
+            need: crate::open_files::DAEMON,
+        });
+        r.begin_apply();
+        let problems = r.problems(&node(1), &names, Instant::now());
+        assert_eq!(
+            problems.iter().map(|p| p.kind).collect::<Vec<_>>(),
+            [ProblemKind::OpenFiles]
+        );
+        assert!(problems[0].reason.contains("512"), "{}", problems[0].reason);
     }
 
     #[test]

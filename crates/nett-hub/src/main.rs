@@ -118,6 +118,9 @@ fn run() -> anyhow::Result<()> {
                 (None, None) => None,
                 _ => bail!("--tls-cert and --tls-key go together"),
             };
+            if let Some(short) = nett_mesh::open_files::raise_for(nett_hub::OPEN_FILES) {
+                tracing::error!("{short}");
+            }
             runtime.block_on(serve(&data, listen, tls, &releases))
         }
         ["init"] => {

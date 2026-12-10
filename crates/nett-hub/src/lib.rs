@@ -50,6 +50,13 @@ pub async fn serve(
     hub.shut_down(SHUTDOWN_GRACE).await;
 }
 
+/// What the Hub's bounds hold open at once: the machines' sessions, the HTTP connections, and the
+/// database, its log and its shared memory for each database connection (architecture.md section
+/// 13.2).
+pub const OPEN_FILES: u64 = (hub::MAX_CONNECTIONS + listen::MAX_HTTP_CONNECTIONS) as u64
+    + 3 * db::MAX_CONNECTIONS as u64
+    + nett_mesh::open_files::RESERVE;
+
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

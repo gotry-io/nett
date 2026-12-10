@@ -4,6 +4,12 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- The nett service raises its limit on open files to the hard limit when it starts, and nett-relay
+  and the Hub do the same. launchd starts a service on macOS with a limit of 256, below what the
+  connections a served port forwards hold at two descriptors each: once the limit was reached, every
+  new connection to a served port was reset, and a web page that loads many files at once through one
+  failed to load. Where the hard limit is below what nett's bounds hold, `nett status` lists it as a
+  problem.
 - The command nett gives for reading its log on macOS selects `process BEGINSWITH "nett"`. The system
   log names a process after the file its version first ran from on the machine, such as a downloaded
   `nett-0.12.2-aarch64-apple-darwin`, and the command with `process == "nett"` then found nothing.
