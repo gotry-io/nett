@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-10
+
 - The nett service raises its limit on open files to the hard limit when it starts, and nett-relay
   and the Hub do the same. launchd starts a service on macOS with a limit of 256, below what the
   connections a served port forwards hold at two descriptors each: once the limit was reached, every
