@@ -155,7 +155,7 @@ $ nett site routes mac-app 172.30.0.10/32
 ```
 
 - **Edge**: give the address of the container where the Edge runs (ADR 0015, local-signing.md section 6). This machine's node policy gets the `edge` role, and a pair of Edge addresses is assigned;
-- **Advertised routes**: this machine's node policy gets the `subnet_router` role, and the routes are signed separately as a versioned artifact (auth.md section 10.5). Routes cannot overlap the mesh prefixes or the routes advertised by other machines;
+- **Advertised routes**: this machine's node policy gets the `subnet_router` role, and the routes are signed separately as a versioned artifact (auth.md section 10.5). Routes cannot overlap the mesh prefixes or the routes advertised by other machines. Advertise the hosts that need reaching, each as its own address, rather than the whole LAN. The user's devices reach them unless limited, and others what a rule names; the hosts there see every connection come from this machine's LAN address (mesh.md section 10), so a host that trusts that address or its LAN trusts all of it;
 - Each time, the machine's complete list is written; `--none` removes it. The node policy and the advertised routes are then signed with a new version (section 7), and when removed, the rules that reference it are cleaned up according to section 5.1.
 
 ### 5.3 Served ports

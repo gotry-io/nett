@@ -206,7 +206,7 @@ The plaintext token is returned only once, in the creation response. Action: `re
 | `status.phase` | `pending` (enrollment token created, not yet connected) / `online` / `offline` / `removed` |
 | `status.version` | nett version |
 | `status.platform` | `os`, `distro`, `kernel`, `arch` |
-| `status.install_method` | `native` / `container` (nett's image, design/container.md) / `haos_addon` (Home Assistant OS add-on); the console uses it to show only the modules that are available |
+| `status.install_method` | `native` / `container` (nett's image, design/container.md) / `haos_app` (Home Assistant OS app); the console uses it to show only the modules that are available |
 | `status.capabilities` | Detection results such as `wireguard_kernel`, `tun`, `docker`, `root` |
 | `status.hard_deny` | Modules forbidden locally on the node (read-only, reported by the node) |
 | `status.modules` | The state of each module: `{ name, enabled, state, message }` |

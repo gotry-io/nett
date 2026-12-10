@@ -54,4 +54,4 @@ nett is an open-source project: anyone can compile it themselves, and those who 
 - **Residual risk of the first installation**: if the project website, its DNS or its hosting account is compromised, machines newly installed in that period are taken over; machines already installed are unaffected. These accounts also have two-step verification enabled;
 - The Developer ID signature of the macOS programs carries the maintainer's name. People who build nett themselves sign it with their own identity, or keep the ad-hoc signature and grant the macOS firewall permission again after each upgrade;
 - The build script accepts the release public keys as parameters; the release handbook documents the configuration of the release workflow and the steps for replacing keys with the backup key;
-- The Home Assistant OS add-on is upgraded by HA and does not go through this mechanism (ADR 0017).
+- The Home Assistant OS app upgrades as the container does and runs only programs this mechanism verified, whichever image HA starts (ADR 0017).

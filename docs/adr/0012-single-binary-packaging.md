@@ -16,7 +16,7 @@ A node needs the command-line tool, the high-privilege nett daemon (the mesh and
 - New machines install from the project website (ADR 0020), and machines upgrade with programs fetched through their Hub (ADR 0025); release packages carry signatures;
 - **The release signing key belongs to the project, not to the user's Hub**. The public keys are embedded into `nett` at build time (two keys, primary and backup, ADR 0020), and nodes use them to verify every release package, wherever it came from;
 - **Downgrade protection**: a node automatically accepts only higher versions; a rollback can only go to the version last installed on this machine; other downgrades need a passkey signature;
-- On Home Assistant OS it is provided as an add-on: a container image plus an add-on repository (ADR 0017), and the image is signed as well. The add-on is upgraded by HA, not through the `release` partition; downgrade protection is checked at startup.
+- On Home Assistant OS it is provided as an app: the container image plus an app repository (ADR 0017). It upgrades as the container does, through the `release` partition, from its data directory (ADR 0026).
 
 ## Rationale
 

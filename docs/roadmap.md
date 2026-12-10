@@ -117,8 +117,8 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 
 [design/mesh.md](design/mesh.md) section 10; ADR 0017.
 
-- [ ] LAN smart gateway: subnet router with source NAT by source class, on Linux and DSM
-- [ ] Home Assistant OS add-on, which can act as a smart gateway, and its add-on repository
+- [ ] LAN smart gateway: members, devices and Edge addresses reach advertised LAN prefixes as the access rules allow, through the gateway's own LAN address; masquerading on Linux, connection forwarding on DSM; members route only the prefixes they may reach and never their own LAN
+- [ ] Home Assistant OS app: nett's image on the host network, upgraded like the container, and its app repository
 
 ### 9. Several signing devices
 

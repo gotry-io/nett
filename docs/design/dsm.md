@@ -11,10 +11,11 @@ A Synology NAS on DSM 7 joins the mesh as a member, installed natively, upgraded
 
 | Included | Not included |
 |---|---|
-| The userspace data plane on Linux, chosen when the kernel has no WireGuard (DSM, old kernels) | The smart gateway on DSM: advertised LAN prefixes, source NAT by source class (mesh.md section 10, roadmap stage 8) |
-| Service management on DSM: a unit that systemd 219 understands and a boot task | nett-relay on DSM, and batched I/O in the userspace data plane, which comes before a userspace member is reachable from outside (userspace.md section 9) |
-| Installation, upgrades, uninstall and leave on DSM | Names under `nett.internal` on the NAS itself: DSM has no systemd-resolved, so `nett resolver` does nothing there |
+| The userspace data plane on Linux, chosen when the kernel has no WireGuard (DSM, old kernels) | nett-relay on DSM, and batched I/O in the userspace data plane, which comes before a userspace member is reachable from outside (userspace.md section 9) |
+| Service management on DSM: a unit that systemd 219 understands and a boot task | Names under `nett.internal` on the NAS itself: DSM has no systemd-resolved, so `nett resolver` does nothing there |
+| Installation, upgrades, uninstall and leave on DSM | |
 | The TLS transport on DSM (section 7) | |
+| The smart gateway on DSM: connection forwarding to the advertised prefixes (mesh.md section 10.2, roadmap stage 8) | |
 
 ## 3. What DSM 7 allows
 

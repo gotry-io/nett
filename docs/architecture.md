@@ -58,7 +58,7 @@ The ingress plane depends on the mesh data plane. The control plane can use the 
 
 ## 3. nett-node
 
-nett-node is the part of the nett daemon (ADR 0013) that connects the machine to its Hub. It runs on a thread of its own with a tokio single-threaded runtime, in the daemon **directly on the system, not in a container**: the mesh in the same process configures the host's network (kernel WireGuard and nftables through netlink), and nett-node starts and stops nett-relay and replaces the local executable on upgrade. Putting it in a container would require privileged mode and the host network, which amounts to running natively. A container is a member of its own instead, for machines that run only containers and for services that share its network (ADR 0016, design/container.md); Home Assistant OS does not allow installing programs directly, so nett runs as an add-on (ADR 0017). A panic in nett-node ends its thread only: the mesh keeps working as while the Hub is away, and nett-node starts again after 5 seconds.
+nett-node is the part of the nett daemon (ADR 0013) that connects the machine to its Hub. It runs on a thread of its own with a tokio single-threaded runtime, in the daemon **directly on the system, not in a container**: the mesh in the same process configures the host's network (kernel WireGuard and nftables through netlink), and nett-node starts and stops nett-relay and replaces the local executable on upgrade. Putting it in a container would require privileged mode and the host network, which amounts to running natively. A container is a member of its own instead, for machines that run only containers and for services that share its network (ADR 0016, design/container.md); Home Assistant OS does not allow installing programs directly, so nett runs as an app, its container image on the host network (ADR 0017). A panic in nett-node ends its thread only: the mesh keeps working as while the Hub is away, and nett-node starts again after 5 seconds.
 
 nett-node is the control agent. It only handles enrollment, connecting to the Hub, keeping local state, upgrades, handing signed material to the mesh, reporting inventory (platform, capabilities, addresses) and link status, executing mesh actions, and pulling the Hub's encrypted backup (section 12.3); it does not access Docker. It consists of the following parts:
 
@@ -201,7 +201,7 @@ Reachability is detected jointly by the node and the Hub, with IPv4 and IPv6 jud
 
 ### 6.6 LAN access
 
-A LAN needs only one host running nett as the **smart gateway** (subnet router): it brings the whole LAN prefix into the mesh, with full path selection and switchover. Other hosts on the LAN do not need any mesh software. The smart gateway applies source NAT to forwarded traffic, so that replies of LAN hosts are not intercepted by other VPNs or proxies on the gateway itself; traffic from the Edge address is translated to a separate "ingress address", which services that need the real IP trust exclusively (ADR 0015). Advertised LAN prefixes are open only to the user's devices by default. The WireGuard built into the gateway device can serve as a backup path.
+A LAN needs only one host running nett as the **smart gateway** (subnet router): it brings the whole LAN prefix into the mesh, with full path selection and switchover. Other hosts on the LAN do not need any mesh software. The smart gateway forwards what the access rules allow with its own LAN address as the source, so LAN hosts need no route back to the mesh, as with Tailscale's and NetBird's subnet routers; a service that needs the visitor's real IP runs on a member instead (ADR 0015). Advertised LAN prefixes are open only to the user's devices by default, and a member routes only the prefixes its rules let it reach, never the LAN it is on (design/mesh.md section 10).
 
 ### 6.7 Fallback
 
@@ -236,7 +236,7 @@ The Edge is a reverse proxy the user runs on the ingress node, and any implement
 |---|---|---|
 | On a mesh member (Linux, container or native process) | Edge → mesh → member's mesh address:port. On Linux, Docker port mapping applies destination NAT to external traffic and preserves the source | The ingress node's Edge address |
 | In a service sharing the network of nett's container (Linux or macOS) | Edge → mesh → the container's mesh address:port (ADR 0016) | The ingress node's Edge address |
-| LAN host behind a smart gateway | Edge → mesh → smart gateway (translation by source class) → LAN host | The smart gateway's ingress address (used only to translate traffic from Edge addresses) |
+| LAN host behind a smart gateway | Edge → mesh → smart gateway → LAN host | The smart gateway's LAN address, the same for every caller: the service cannot tell the Edge from others, so one that needs the real IP runs as in the rows above |
 | On a mesh member, listening only on `127.0.0.1` | Edge → mesh → member's mesh address:port, a port the member serves → the nett daemon → `127.0.0.1`:port (ADR 0028) | `127.0.0.1`: the service cannot tell the Edge from local programs |
 
 **Services that trust by source**:
@@ -329,7 +329,7 @@ The Hub is the control plane and the node is the executor:
 |---|---|---|
 | **`nett`** | One executable that runs as different roles by subcommand: command line, `nett daemon`, `nett relay`, `nett container` | All nodes |
 | **`nett-hub`** | The Hub (executable and container image, design/hub.md section 8) | The Hub host only |
-| **HA add-on** | The container image of `nett` and the add-on repository (ADR 0017) | Devices running Home Assistant OS |
+| **HA app** | The container image of `nett` and the app repository (ADR 0017) | Devices running Home Assistant OS |
 
 At the code level, node, mesh, transport, relay and cli remain separate crates that are finally linked into the same executable. This way installation and upgrade happen once and versions cannot be mismatched; the nett daemon and nett-relay map the same file, so code pages are shared by the system and total memory is lower. Security isolation relies on the user and privileges each process runs with, regardless of whether it is the same file: nett-relay, which listens on public addresses, runs as an unprivileged user apart from the root daemon (ADR 0013).
 
@@ -346,7 +346,7 @@ At the code level, node, mesh, transport, relay and cli remain separate crates t
 
 The user's own Edge is not part of nett and is not listed here. The list of public ports is in design/mesh.md section 5.4.
 
-Each service is restarted automatically by the service manager after it exits; nett-node is started again by the daemon it runs in (section 3). Service management: Linux uses systemd (with a memory limit), macOS uses launchd, Synology DSM uses a systemd unit that a boot task starts (design/dsm.md), nett's container image uses its first process, `nett container` (design/container.md), and Home Assistant OS uses an add-on (ADR 0017).
+Each service is restarted automatically by the service manager after it exits; nett-node is started again by the daemon it runs in (section 3). Service management: Linux uses systemd (with a memory limit), macOS uses launchd, Synology DSM uses a systemd unit that a boot task starts (design/dsm.md), nett's container image uses its first process, `nett container` (design/container.md), and on Home Assistant OS that image runs as an app (ADR 0017).
 
 ### 13.3 Installation
 
@@ -408,7 +408,7 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 | Smart gateway | An always-on NAS or small host at home | The nett daemon, optionally nett-relay | Kernel or userspace (in the nett daemon) | Advertises the LAN prefix; becomes `public` once the router maps a port |
 | LAN host | Other machines at home | Does not run nett | Through the smart gateway | Add an alias when a name is needed (design/mesh.md section 11) |
 | macOS host | A Mac (including laptops) | The nett daemon, native | Native member: userspace WireGuard + utun (ADR 0018) | A container on it that runs nett's image is a member of its own (ADR 0016) |
-| HAOS device | A device running Home Assistant OS | The nett daemon in the add-on, optionally nett-relay | Kernel WireGuard (ADR 0017) | Can act as a smart gateway |
+| HAOS device | A device running Home Assistant OS | The nett daemon in the app, optionally nett-relay | Kernel WireGuard (ADR 0017) | Can act as a smart gateway |
 | Device | Phone | Any WireGuard client, from the standard configuration | Through the mobile gateway (ADR 0008) | Does not run nett; the app arrives in M3 |
 
 ## 14. Supported platforms and external integrations
@@ -422,7 +422,7 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 | Synology DSM 7.x | systemd units started by a boot task, native (design/dsm.md) | Userspace WireGuard | mesh, relay |
 | macOS | launchd, native | Native member: userspace WireGuard + utun (ADR 0018) | mesh, relay |
 | Docker on Linux or macOS (OrbStack, Docker Desktop) | nett's image, one container (ADR 0016, design/container.md) | Kernel WireGuard, or userspace over TUN | mesh |
-| Home Assistant OS | Add-on (ADR 0017) | Kernel WireGuard | mesh (can act as a smart gateway), relay |
+| Home Assistant OS | App, nett's image on the host network (ADR 0017) | Kernel WireGuard | mesh (can act as a smart gateway), relay |
 | Phone | Any WireGuard client, from the standard configuration | — | — |
 
 - Windows members and the iOS and Android apps arrive in M3 (ADR 0018);

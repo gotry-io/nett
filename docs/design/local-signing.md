@@ -54,7 +54,7 @@ Implemented according to mesh.md section 12 and ADR 0015. The approach in this p
 - **Filtering**: nftables on Linux, attached to `prerouting` with a priority before Docker's destination NAT, matching traffic entering from `nett0`. Rules are installed first, then peers are added; when a rule update fails, access stays denied;
 - **Edge**: `nett site edge` specifies the subnet of the container where the Edge runs (site.md section 5.2). For traffic from these sources to the mesh, the source address is replaced with the Edge address, and this translation takes effect before Docker's source masquerading. In both directions, local output and container forwarding, packets whose source is the Edge address but which do not come from the Edge are dropped. Every container in this subnet is treated as the Edge, so specify only the Edge container's own address, or a container network used only by the Edge;
 - **Advertised routes**: other members add them to the `AllowedIPs` of this node's peer and add routes on the mesh interface;
-- **Forwarding to advertised routes**: a member forwards to the addresses it advertises only connections that come from the Edge address and are allowed by the access rules, replacing the source with its own address on the outgoing interface; a service that needs the real IP configures this address as a trusted proxy. Forwarding from other sources is dropped (the "ordinary address" that the smart gateway prepares for other sources, ADR 0015, comes with the LAN smart gateway, mesh.md section 10).
+- **Forwarding to advertised routes**: a member forwards to the addresses it advertises the connections the access rules allow, replacing the source with its own address on the outgoing interface (mesh.md section 10).
 
 ## 7. Replacing an existing tunnel
 
@@ -83,4 +83,3 @@ When joining the Hub, the same recovery key, trust anchor version, assigned addr
 | Question | Notes |
 |---|---|
 | Protection of the recovery key | Beyond file permissions, whether to encrypt it with a passphrase or put it in a hardware key (auth.md section 14) |
-| Advertised routes overlapping the local network | Before a member adds a route on the mesh interface, whether to check that it does not overlap a network directly connected to the machine (when it overlaps, the machine's traffic to that network would be drawn into the mesh); currently the signing tool only checks overlap with the mesh prefixes and with other nodes' routes |

@@ -22,7 +22,7 @@ One record per decision with a long-term architectural impact: context, decision
 | [0014](0014-signed-mesh-membership.md) | The mesh member table consists of signed artifacts | Accepted |
 | [0015](0015-origin-identity-and-lan-default-deny.md) | Origin identity and default deny for LAN prefixes | Accepted |
 | [0016](0016-containers.md) | Containers: one image, one container | Accepted |
-| [0017](0017-home-assistant-os-addon.md) | Run as an add-on on Home Assistant OS | Accepted |
+| [0017](0017-home-assistant-os-addon.md) | Run as an app on Home Assistant OS | Accepted |
 | [0018](0018-client-platforms.md) | End-user devices: macOS native member and client planning | Accepted |
 | [0019](0019-mesh-only.md) | nett only does mesh networking | Accepted |
 | [0020](0020-release-signing.md) | Release signing: two keys (primary and backup), the public key is a build parameter | Accepted |
@@ -38,6 +38,7 @@ One record per decision with a long-term architectural impact: context, decision
 | [0030](0030-obfuscated-udp-transport.md) | Obfuscated UDP transport: WireGuard wrapped in a public format with site keys | Accepted; a machine's own port see 0031 |
 | [0031](0031-obfuscated-ports-in-the-userspace-data-plane.md) | Obfuscated ports in the userspace data plane | Accepted |
 | [0032](0032-relay-in-the-daemon.md) | The relay runs in the nett daemon; public TCP stays in nett-relay | Accepted |
+| [0033](0033-connection-forwarding-without-nftables.md) | Connection forwarding on a smart gateway without nftables | Accepted |
 
 Template:
 
