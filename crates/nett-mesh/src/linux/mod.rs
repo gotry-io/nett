@@ -72,7 +72,9 @@ pub fn teardown() -> Result<(), DataPlaneError> {
         for table in nft::tables() {
             nft::delete_table(table).map_err(kernel("delete an nftables table"))?;
         }
-        hostfw::remove().map_err(kernel("remove nett's rule from the system's FORWARD chain"))?;
+        hostfw::remove().map_err(kernel(
+            "remove nett's rules from the system's FORWARD chain",
+        ))?;
     }
     Ok(())
 }
@@ -82,33 +84,53 @@ pub fn teardown() -> Result<(), DataPlaneError> {
 /// the system does not forward or drops what it would.
 pub(crate) fn apply_ingress(ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
     filter::install_ingress(ingress).map_err(kernel("install forwarding rules"))?;
-    let carry = ingress.is_some_and(IngressSpec::carries_devices);
-    let blocked = hostfw::reconcile(carry).map_err(kernel(
-        "accept device traffic in the system's FORWARD chain",
+    let accept = ingress.map(|i| {
+        if i.advertises() {
+            hostfw::Accept::FromMesh
+        } else {
+            hostfw::Accept::BackToMesh
+        }
+    });
+    let blocked = hostfw::reconcile(accept).map_err(kernel(
+        "accept forwarded traffic in the system's FORWARD chain",
     ))?;
-    if ingress.is_none() {
+    let Some(ingress) = ingress else {
         return Ok(());
-    }
+    };
+    let (what, who, from) = if ingress.advertises() {
+        (
+            "advertises routes",
+            "members cannot reach the advertised routes",
+            "from nett0, and replies to nett0,",
+        )
+    } else {
+        (
+            "carries devices",
+            "devices cannot reach other machines",
+            "from nett0 to nett0",
+        )
+    };
     // Forwarding is decided by this network namespace's settings (in a container, enable it with Compose
     // sysctls); the mesh only checks and does not modify
-    let path = "/proc/sys/net/ipv4/ip_forward";
-    if !forwarding(path)? {
-        let what = if carry {
-            "carries devices"
-        } else {
-            "advertises routes"
-        };
+    let v4 = ingress.carries_devices() || ingress.routes.iter().any(IpPrefix::is_ipv4);
+    let v6 = ingress.routes.iter().any(|r| !r.is_ipv4());
+    for (needed, path) in [
+        (v4, "/proc/sys/net/ipv4/ip_forward"),
+        (v6, "/proc/sys/net/ipv6/conf/all/forwarding"),
+    ] {
+        if needed && !forwarding(path)? {
+            return Err(DataPlaneError::Protocol {
+                op: "forward traffic",
+                detail: format!("{path} is 0: this node {what} but does not forward"),
+            });
+        }
+    }
+    if !blocked.is_empty() {
         return Err(DataPlaneError::Protocol {
             op: "forward traffic",
-            detail: format!("{path} is 0: this node {what} but does not forward"),
-        });
-    }
-    if carry && !blocked.is_empty() {
-        return Err(DataPlaneError::Protocol {
-            op: "forward device traffic",
             detail: format!(
-                "{} drops forwarded traffic by default, so devices cannot reach other machines \
-                 through this gateway; accept traffic from nett0 to nett0 there",
+                "{} drops forwarded traffic by default, so {who} through this gateway; accept \
+                 traffic {from} there",
                 blocked.join(", ")
             ),
         });

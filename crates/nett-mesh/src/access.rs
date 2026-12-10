@@ -55,42 +55,36 @@ impl FilterSpec {
     }
 }
 
-/// Traffic this machine forwards. As a smart gateway (design/mesh.md section 10, ADR 0016): of the
-/// connections coming in from the mesh interface and forwarded out of it, only those whose source is an
-/// Edge address, with the source replaced by this machine's address on the outgoing interface. As a
-/// mobile gateway (design/devices.md section 6): traffic from the mesh interface back out of it whose
-/// source or destination is a device this machine carries. Other forwarding from the mesh interface is
-/// dropped.
+/// Traffic this machine forwards from the mesh interface, after the access filter has let it in on
+/// its original destination. As a smart gateway (design/mesh.md section 10): to the prefixes it
+/// advertises, out of another interface, with the source replaced by this machine's address there,
+/// whatever member, device or Edge sent it. As a mobile gateway (design/devices.md section 6): back
+/// out of the mesh interface, from or to a device it carries. To this machine's own containers, which
+/// the system's destination NAT sends there (published ports). Other forwarding from the mesh
+/// interface is dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressSpec {
-    /// Present when this machine advertises prefixes: the Edge addresses whose connections it forwards.
-    pub edge_sources: Option<Vec<IpAddr>>,
+    /// The prefixes this machine advertises.
+    pub routes: Vec<IpPrefix>,
     /// The addresses of the devices this machine carries.
     pub devices: Vec<IpAddr>,
 }
 
 impl IngressSpec {
     /// Forwards only when this machine advertises prefixes or carries devices.
-    pub fn of(
-        own_routes: &[IpPrefix],
-        members: &BTreeMap<NodeId, Member>,
-        devices: Vec<IpAddr>,
-    ) -> Option<Self> {
-        let edge_sources = (!own_routes.is_empty()).then(|| {
-            members
-                .values()
-                .filter_map(|m| m.edge.as_ref())
-                .flat_map(|e| mesh_addrs(&e.addresses))
-                .collect()
-        });
-        (edge_sources.is_some() || !devices.is_empty()).then_some(Self {
-            edge_sources,
+    pub fn of(own_routes: &[IpPrefix], devices: Vec<IpAddr>) -> Option<Self> {
+        (!own_routes.is_empty() || !devices.is_empty()).then(|| Self {
+            routes: own_routes.to_vec(),
             devices,
         })
     }
 
     pub fn carries_devices(&self) -> bool {
         !self.devices.is_empty()
+    }
+
+    pub fn advertises(&self) -> bool {
+        !self.routes.is_empty()
     }
 }
 

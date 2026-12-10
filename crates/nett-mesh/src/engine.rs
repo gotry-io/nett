@@ -718,11 +718,7 @@ impl<D: DataPlane> Engine<D> {
             .served_by(&self.node_id)
             .flat_map(Device::addrs)
             .collect();
-        let ingress = IngressSpec::of(
-            self.routes.of(&self.node_id),
-            self.members.members(),
-            devices,
-        );
+        let ingress = IngressSpec::of(self.routes.of(&self.node_id), devices);
         if self.ingress.as_ref() == Some(&ingress) {
             return;
         }
@@ -1177,8 +1173,9 @@ impl<D: DataPlane> Engine<D> {
         {
             self.update_routes(now, events);
         }
-        let carrying = matches!(&self.ingress, Some(Some(i)) if i.carries_devices());
-        if carrying
+        // A gateway's forwarding can be turned off, or a firewall loaded that drops it, while it runs
+        let forwarding = matches!(&self.ingress, Some(Some(_)));
+        if forwarding
             && self.retry.is_none()
             && self
                 .ingress_at
@@ -1788,7 +1785,7 @@ mod tests {
         let ingress = gateway.dataplane.ingress.as_ref().expect("ingress");
         assert!(ingress.carries_devices());
         assert!(ingress.devices.contains(&IpAddr::V4(device.ipv4)));
-        assert!(ingress.edge_sources.is_none());
+        assert!(!ingress.advertises());
         let calls = &gateway.dataplane.calls;
         let filter_at = calls.iter().position(|c| *c == "apply_filter");
         let peers_at = calls.iter().position(|c| *c == "sync_peers");
@@ -2377,19 +2374,14 @@ mod tests {
         assert_eq!(edge.dataplane.routes, [route]);
         assert_eq!(edge.dataplane.ingress, None);
 
-        // The smart gateway itself: forwards the Edge's traffic, which the rule lets in, and adds
-        // no route for its own prefixes
+        // The smart gateway itself: forwards to its prefixes what the filter lets in, which is what a
+        // rule names, and adds no route for its own prefixes
         let mut router = engine(2);
         router
             .apply(&with_routes(2), &mut VecSink::default())
             .expect("accepted");
         let ingress = router.dataplane.ingress.as_ref().expect("ingress");
-        assert!(
-            ingress
-                .edge_sources
-                .as_ref()
-                .is_some_and(|e| e.contains(&"100.88.1.1".parse().expect("ip")))
-        );
+        assert_eq!(ingress.routes, [route]);
         assert!(router.dataplane.routes.is_empty());
         let filter = router.dataplane.filter.as_ref().expect("filter");
         let to_route = |r: &crate::access::FilterRule| {

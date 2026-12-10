@@ -86,6 +86,8 @@ const USAGE: &str = "usage:
       name, and back on it within seconds of a reload of Caddy; needs caddy on PATH; --duration
       then rests on that path and measures memory as `resources` does)
   nett-lab run devices --topology devices.toml --nett <path/to/nett> --out <dir>
+  nett-lab run gateway --topology gateway.toml --nett <path/to/nett> --out <dir>
+      (scenario 37: a smart gateway forwards what the rules allow to a LAN host that runs no nett)
       (WireGuard clients through a mobile gateway whose FORWARD chain drops, as Docker sets it)
   nett-lab down --topology <file.toml>
   nett-lab material --topology <real-machines.toml> --out <dir>   (lab B: configs for real machines)
@@ -253,6 +255,7 @@ fn run() -> anyhow::Result<bool> {
                 )?,
                 "hub-restart" => scenario::hub_restart(&topology, &nett()?, &out, with_tailscale)?,
                 "devices" => scenario::devices(&topology, &nett()?, &out)?,
+                "gateway" => scenario::gateway(&topology, &nett()?, &out)?,
                 "throughput" => {
                     scenario::throughput(&topology, &nett()?, &out, duration_s, rate_mbit)?
                 }

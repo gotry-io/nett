@@ -4,6 +4,15 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A smart gateway forwards to the routes it advertises every connection the access rules allow, from
+  members and devices as from Edge addresses, with its own LAN address as the source; it forwarded
+  only connections from Edge addresses. Connections from the mesh to its own containers' published
+  ports pass as on any member: a gateway dropped those from members. On a Linux gateway whose system
+  `filter FORWARD` chain drops forwarded traffic, as Docker's does, nett adds rules at the top of
+  that chain accepting traffic from `nett0` and the replies to it, and removes them with the routes;
+  the LAN opens no new connection into the mesh through the gateway. A gateway with IPv6
+  forwarding off lists that as a problem when it advertises an IPv6 route. Advertise the hosts that
+  need reaching, each as its own address, rather than the whole LAN.
 - A member routes a prefix another machine advertises only when an access rule lets one of its own
   addresses, or a device it carries, reach an address in it, and never a prefix equal to or inside
   the network of one of its own interfaces. A member at home on the network a gateway advertised

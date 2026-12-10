@@ -647,7 +647,7 @@ mod dataplane {
             let b = node("100.88.0.2");
             assert!(matches!(
                 a.plane.apply_ingress(Some(&IngressSpec {
-                    edge_sources: Some(vec![]),
+                    routes: vec!["192.0.2.0/24".parse().expect("prefix")],
                     devices: vec![],
                 })),
                 Err(DataPlaneError::Unsupported(_))

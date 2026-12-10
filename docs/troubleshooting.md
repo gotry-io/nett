@@ -57,6 +57,13 @@ If that answers and programs still do not resolve the name, the system resolver 
 - **The native member** binds its sockets to the physical interface, so its WireGuard and probe traffic does not enter the proxy app's tunnel; it works with the enhanced mode on.
 - **nett's container on that Mac** (Docker, OrbStack) sends its traffic through the Mac's network stack, where the proxy app's tunnel takes it. Its direct paths to other machines then fail, and it falls back to relays. Exclude the public addresses of the machines it connects to from the proxy app's tunnel (in Surge, `tun-excluded-routes`), then reload the proxy app's configuration: the container moves back to its direct paths.
 
+## Routes through a smart gateway
+
+- **IP forwarding**: the gateway needs `net.ipv4.ip_forward`, and `net.ipv6.conf.all.forwarding` when it advertises an IPv6 address; nett checks them and does not change them, and `nett status` on the gateway lists the problem while one is 0.
+- **A firewall that drops forwarded traffic**: nett adds its accepts to the system's `filter FORWARD` chain in nftables: traffic from `nett0`, and replies to `nett0` on connections already established. A chain in another nftables table that drops forwarded traffic by default is listed as a problem that names it; accept the same traffic there. With `iptables-legacy`, which nett cannot read, add `iptables -I FORWARD -i nett0 -j ACCEPT` and `iptables -I FORWARD -o nett0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT`, and keep them across reboots.
+- **What the LAN sees**: every connection through the gateway comes from the gateway's own LAN address; hosts on the LAN need no route back to the mesh.
+- **A member does not use the route**: a member routes an advertised prefix only when an access rule lets it reach an address in it (`nett site rules`), and never a prefix on a network it is on itself, which it reaches there directly. Where its system already has a route for the prefix, that route stays; `ip route get <address>` (`route get` on macOS) shows which one the member takes.
+
 ## Devices through a mobile gateway
 
 - **IPv4 forwarding**: a gateway forwards its devices' traffic, so `net.ipv4.ip_forward` has to be 1; nett checks it and does not change it, and `nett status` on the gateway lists the problem while it is 0 (Docker turns it on when it starts). Without IPv6 forwarding (`net.ipv6.conf.all.forwarding`), devices reach other machines over IPv4 only, and the status says so.

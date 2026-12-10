@@ -9,11 +9,12 @@
 //! - `nett_edge`: the Edge's source NAT is hooked at `postrouting`, with priority before Docker's source
 //!   masquerading (100); in both the local output and forwarding directions it drops packets that use
 //!   the Edge address but do not come from the Edge;
-//! - `nett_ingress`: when this machine is a smart gateway, connections coming in from the mesh interface
-//!   and forwarded out allow only Edge sources, with the source replaced by the address on the outgoing
-//!   interface (design/mesh.md section 10); when it is a mobile gateway, traffic from the mesh interface
-//!   back out of it passes only from or to the devices it carries (design/devices.md section 6).
-//!   Forwarding from other sources is dropped.
+//! - `nett_ingress`: what this machine forwards from the mesh interface, which `nett_access` has let
+//!   in on its original destination. As a smart gateway, to the prefixes it advertises, with the
+//!   source replaced by the address on the outgoing interface (design/mesh.md section 10.1); as a
+//!   mobile gateway, back out of the mesh interface from or to the devices it carries
+//!   (design/devices.md section 6); and to its own containers through the system's destination NAT.
+//!   Other forwarding from the mesh interface is dropped.
 
 use std::net::IpAddr;
 
@@ -62,8 +63,11 @@ const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
 const NFTA_CT_DREG: u16 = 1;
 const NFTA_CT_KEY: u16 = 2;
 const NFT_CT_STATE: u32 = 0;
+const NFT_CT_STATUS: u32 = 2;
 /// `ct state established,related`: `NF_CT_STATE_BIT(IP_CT_ESTABLISHED) | NF_CT_STATE_BIT(IP_CT_RELATED)`.
 const CT_ESTABLISHED_OR_RELATED: u32 = (1 << 1) | (1 << 2);
+/// `ct status dnat`: `IPS_DST_NAT`, the connection's destination was translated on this machine.
+const CT_DST_NAT: u32 = 1 << 5;
 const NFTA_BITWISE_SREG: u16 = 1;
 const NFTA_BITWISE_DREG: u16 = 2;
 const NFTA_BITWISE_LEN: u16 = 3;
@@ -94,13 +98,7 @@ pub(crate) fn install_access(filter: &FilterSpec) -> Result<(), NlError> {
         verdict(m, NF_ACCEPT);
     }));
     messages.push(rule(ACCESS_TABLE, "in", |m| {
-        expr(m, "ct", |m| {
-            m.attr(NFTA_CT_KEY, &NFT_CT_STATE.to_be_bytes());
-            m.attr(NFTA_CT_DREG, &NFT_REG_1.to_be_bytes());
-        });
-        // The connection tracking state is stored in host byte order
-        bitwise(m, &CT_ESTABLISHED_OR_RELATED.to_ne_bytes());
-        cmp(m, NFT_CMP_NEQ, &[0; 4]);
+        ct_any(m, NFT_CT_STATE, CT_ESTABLISHED_OR_RELATED);
         verdict(m, NF_ACCEPT);
     }));
     for r in &filter.rules {
@@ -212,43 +210,45 @@ pub(crate) fn install_ingress(ingress: Option<&IngressSpec>) -> Result<(), NlErr
             }));
         }
     }
-    let edge_sources = ingress.edge_sources.as_deref().unwrap_or_default();
-    for source in edge_sources {
+    // Whatever source `nett_access` let in on its original destination: members, devices and Edge
+    // addresses alike
+    for prefix in &ingress.routes {
         messages.push(rule(INGRESS_TABLE, "fwd", |m| {
             ifname(m, NFT_META_IIFNAME, NFT_CMP_EQ);
-            family(m, source.is_ipv4());
-            address(m, IpPrefix::host(*source), true);
+            ifname(m, NFT_META_OIFNAME, NFT_CMP_NEQ);
+            family(m, prefix.is_ipv4());
+            address(m, *prefix, false);
             verdict(m, NF_ACCEPT);
         }));
     }
-    // A smart gateway forwards nothing else from the mesh interface; a mobile gateway alone leaves
-    // forwarding to this machine's own containers (published ports) alone
+    // A published port of this machine's own containers: the system's destination NAT sent the
+    // connection there after `nett_access` let it in to this machine's address
     messages.push(rule(INGRESS_TABLE, "fwd", |m| {
         ifname(m, NFT_META_IIFNAME, NFT_CMP_EQ);
-        if ingress.edge_sources.is_none() {
-            ifname(m, NFT_META_OIFNAME, NFT_CMP_EQ);
-        }
+        ct_any(m, NFT_CT_STATUS, CT_DST_NAT);
+        verdict(m, NF_ACCEPT);
+    }));
+    messages.push(rule(INGRESS_TABLE, "fwd", |m| {
+        ifname(m, NFT_META_IIFNAME, NFT_CMP_EQ);
         verdict(m, NF_DROP);
     }));
-    if ingress.edge_sources.is_none() {
-        messages.push(batch(NFNL_MSG_BATCH_END));
-        return Socket::open(Some(NETFILTER))?.request_batch(messages);
-    }
-    messages.push(base_chain(
-        INGRESS_TABLE,
-        "snat",
-        NF_INET_POST_ROUTING,
-        SRCNAT_PRIORITY,
-        "nat",
-    ));
-    for source in edge_sources {
-        messages.push(rule(INGRESS_TABLE, "snat", |m| {
-            ifname(m, NFT_META_IIFNAME, NFT_CMP_EQ);
-            ifname(m, NFT_META_OIFNAME, NFT_CMP_NEQ);
-            family(m, source.is_ipv4());
-            address(m, IpPrefix::host(*source), true);
-            expr(m, "masq", |_| {});
-        }));
+    if ingress.advertises() {
+        messages.push(base_chain(
+            INGRESS_TABLE,
+            "snat",
+            NF_INET_POST_ROUTING,
+            SRCNAT_PRIORITY,
+            "nat",
+        ));
+        for prefix in &ingress.routes {
+            messages.push(rule(INGRESS_TABLE, "snat", |m| {
+                ifname(m, NFT_META_IIFNAME, NFT_CMP_EQ);
+                ifname(m, NFT_META_OIFNAME, NFT_CMP_NEQ);
+                family(m, prefix.is_ipv4());
+                address(m, *prefix, false);
+                expr(m, "masq", |_| {});
+            }));
+        }
     }
     messages.push(batch(NFNL_MSG_BATCH_END));
     Socket::open(Some(NETFILTER))?.request_batch(messages)
@@ -320,6 +320,17 @@ fn family(m: &mut Message, v4: bool) {
         NFT_CMP_EQ,
         &[if v4 { NFPROTO_IPV4 } else { NFPROTO_IPV6 }],
     );
+}
+
+/// A connection tracking field (`ct state`, `ct status`), which the kernel keeps in host byte order,
+/// has one of the bits of `bits` set.
+fn ct_any(m: &mut Message, key: u32, bits: u32) {
+    expr(m, "ct", |m| {
+        m.attr(NFTA_CT_KEY, &key.to_be_bytes());
+        m.attr(NFTA_CT_DREG, &NFT_REG_1.to_be_bytes());
+    });
+    bitwise(m, &bits.to_ne_bytes());
+    cmp(m, NFT_CMP_NEQ, &[0; 4]);
 }
 
 fn bitwise(m: &mut Message, mask: &[u8]) {

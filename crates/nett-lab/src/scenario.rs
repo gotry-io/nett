@@ -16,6 +16,7 @@ use crate::topology::Topology;
 
 mod devices;
 mod faster_relay;
+mod gateway;
 mod hub;
 mod hub_relay;
 mod hub_restart;
@@ -29,6 +30,7 @@ mod throughput;
 mod wireguard_block;
 pub use devices::devices;
 pub use faster_relay::faster_relay;
+pub use gateway::gateway;
 pub use hub::{hub, leave_here};
 pub use hub_relay::hub_relay;
 pub use hub_restart::hub_restart;
