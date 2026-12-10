@@ -305,9 +305,9 @@ Adding a device is a high-risk operation (`device.add`, which also creates the f
 | Field | Description |
 |---|---|
 | `spec.device_id`, `spec.label` | The device it belongs to; description of its purpose (such as "third-party client") |
-| `spec.kind` | `wireguard` / `connect` (CONNECT proxy credential, see `auth.md` section 9) |
-| `status.public_key` | WireGuard public key (`wireguard`); for the `connect` type only the token prefix is returned |
-| `status.address` | The assigned mesh address (`wireguard`). One address per credential: multiple credentials of the same device act as different peers of the gateway at the same time, and WireGuard does not allow the `AllowedIPs` of two peers to overlap |
+| `spec.kind` | `wireguard` (`auth.md` section 9) |
+| `status.public_key` | WireGuard public key |
+| `status.address` | The assigned mesh address. One address per credential: multiple credentials of the same device act as different peers of the gateway at the same time, and WireGuard does not allow the `AllowedIPs` of two peers to overlap |
 | `status.gateway_node_id` | The mobile gateway this credential currently belongs to (determined by the handshake reported by the gateway, see `mesh.md` section 13) |
 | `status.last_handshake_at` | The most recent handshake |
 

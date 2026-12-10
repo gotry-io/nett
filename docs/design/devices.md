@@ -12,7 +12,7 @@ A phone or a computer that does not run nett joins the mesh with a standard Wire
 
 | Included | Not included |
 |---|---|
-| Devices with one WireGuard credential each, added and removed with `nett site device` | More than one credential per device; CONNECT credentials (mesh.md section 5.4) |
+| Devices with one WireGuard credential each, added and removed with `nett site device` | More than one credential per device |
 | The `gateway` role on a public Linux machine with kernel WireGuard | A gateway on the userspace data plane (DSM, macOS), and a second gateway a credential moves to (mesh.md section 13) |
 | Devices that reach every machine, and limited devices that reach only what rules allow (section 5) | |
 | Names: every machine resolves `<device>.nett.internal`; a device added with `--dns` uses its gateway as its DNS server, which forwards its other queries (names-and-diagnostics.md section 2.1) | DNS over TCP from devices |

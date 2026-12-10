@@ -15,7 +15,6 @@ Phone operating systems only allow network access through the system VPN interfa
 - The exported configuration lists the mobile gateway as its DNS server, so mesh names resolve;
 - **Devices and credentials are separate**: a device can have multiple credentials (for example one each for two different client programs), each revoked independently, with permissions granted per device;
 - Pairing: the signing tool adds the device (signed with the recovery key) -> allocates the address and keys -> exports a standard WireGuard configuration (config file and QR code) (ADR 0024);
-- When UDP is restricted, clients that support an HTTPS proxy can reach internal services through nett-relay's CONNECT proxy (see ADR 0011; on the entry node's 443, only HTTP/2 CONNECT is supported);
 - **Direct paths come with the phone app** (M3, ADR 0018): there the phone is a full member and selects its paths itself, directly to home and to other nodes as the network allows.
 
 ## Rationale

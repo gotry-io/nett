@@ -13,7 +13,7 @@ On the computer that holds the site, `nett site status` shows every machine as t
 
 ## A machine is unreachable, or its paths keep switching
 
-- **Cloud security groups**: nett cannot open ports in a provider's console. A `public` machine needs UDP 41820 (WireGuard) open; a relay needs its UDP port (41822 by default) and its TLS port. The list per role is in [design/mesh.md](design/mesh.md) section 5.5. `nett doctor` on a machine that cannot connect points at the port that does not answer.
+- **Cloud security groups**: nett cannot open ports in a provider's console. A `public` machine needs UDP 41820 (WireGuard) open; a relay needs its UDP port (41822 by default) and its TLS port. The list per role is in [design/mesh.md](design/mesh.md) section 5.4. `nett doctor` on a machine that cannot connect points at the port that does not answer.
 - **A host firewall that denies incoming connections** (ufw with `default deny incoming`, and similar setups) drops what arrives on `nett0` after nett's own filter lets it in, in-tunnel probes included. The other end then sees this machine as unreachable and keeps switching between direct and relay paths. Allow the interface:
 
   ```

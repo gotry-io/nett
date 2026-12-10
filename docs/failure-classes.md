@@ -64,7 +64,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 **Where it holds**
 
 - A relay keeps a `public` member at the address its assignment gives and moves it, with the sessions that went there, only when the assignment does; a handshake the member starts through the relay from another socket says where that session goes, not where the other members reach it. It restores a saved binding only for a member whose address it learns and while the assignment still gives the address it gave when saved, obfuscated addresses as UDP ones; the relay's own machine stays on loopback over saved and learned bindings (mesh.md sections 5.1 and 5.2);
-- On Linux, the probes on the WireGuard port move with the port when it changes (mesh.md section 5.5);
+- On Linux, the probes on the WireGuard port move with the port when it changes (mesh.md section 5.4);
 - A desired state whose application hit a data plane failure is applied again, after 1 second and then twice as long each time up to 30 seconds, until it succeeds; the probe sockets and the DNS responder follow an interface that comes up later, and are retried the same way, as is a failure the mobile gateway's periodic check of its forwarding finds (mesh.md section 15, devices.md section 6);
 - After an upgrade settles, and after `sudo nett install` brings a new program, the relay restarts on it; after an upgrade the nett service rewrites a unit or launchd configuration that differs from its program's, starts again with its own changed unit on Linux, and launchd reads the rewritten configuration when it next loads the service (release.md sections 4 and 7);
 - A transport's loopback port that failed to open is opened again with backoff, without waiting for a configuration change, on the TLS and the obfuscated transport alike (mesh.md section 5.3);
@@ -286,7 +286,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Where it holds**
 
-- The probe port, the one port nett binds that a WireGuard or relay port may not be, is rejected when the desired state is built and when it is applied; the transports' loopback ports go around the machine's own WireGuard and relay ports instead of forbidding them, and a WireGuard port the system assigns avoids them (site.md section 4, mesh.md sections 5.3 and 5.5);
+- The probe port, the one port nett binds that a WireGuard or relay port may not be, is rejected when the desired state is built and when it is applied; the transports' loopback ports go around the machine's own WireGuard and relay ports instead of forbidding them, and a WireGuard port the system assigns avoids them (site.md section 4, mesh.md sections 5.3 and 5.4);
 - `sudo nett install`, running as root, opens the desired state from the user's directory without following links or blocking, and checks the file it opened;
 - The target names of a release manifest are checked before the Hub names files after them, and the version and target a node asks for are only compared with what the Hub holds, never used as a path (release.md section 7);
 - A TLS connection nett-relay hands to the relay in the daemon gets nothing forwarded and no answer until an authenticated probe identifies its member, and nett-relay closes one the relay has not answered within 30 seconds (mesh.md section 5.3);

@@ -72,7 +72,7 @@ impl Addresses for Topology {
     }
 }
 
-/// WireGuard port of `public` nodes (the default in design/mesh.md section 5.5).
+/// WireGuard port of `public` nodes (the default in design/mesh.md section 5.4).
 pub const LISTEN_PORT: u16 = 41820;
 /// Relay port of nett-relay in lab runs.
 pub const RELAY_PORT: u16 = 41900;
@@ -716,7 +716,7 @@ pub fn generate(
             node_id: nodes[i].node_id.clone(),
             reachability: node.reachability,
             // Same as the site tool: public nodes use a fixed port, dial-only nodes are assigned by
-            // the system (design/mesh.md section 5.5)
+            // the system (design/mesh.md section 5.4)
             listen_port: (node.reachability == Reachability::Public).then_some(LISTEN_PORT),
             prefixes: MeshPrefixes {
                 ipv4: topo.mesh.ipv4,

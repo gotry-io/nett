@@ -61,7 +61,7 @@ The probes of an obfuscated candidate travel wrapped on the socket the tunnel us
 ## 7. Commands, ports and footprint
 
 - `nett site set <machine> --obfs [--obfs-port <port>]` gives a `public` machine its obfuscated port, and `--no-obfs` removes it (site.md section 4); `nett site relay <machine> --obfs [--obfs-port <port>]` gives a relay its own, and `--no-obfs` removes it (site.md section 4.1). The change listing says when a machine's data plane changes with it;
-- Each obfuscated port is opened in the machine's firewall or cloud security group once, like the relay port (mesh.md section 5.5);
+- Each obfuscated port is opened in the machine's firewall or cloud security group once, like the relay port (mesh.md section 5.4);
 - The loopback ports of a machine on kernel WireGuard are allocated like the TLS transport's (mesh.md section 5.3), from `41850`;
 - Placed on a machine: the record of blocked endpoints in the mesh's state directory, listed in release.md section 8. No new process, service, account or setting; a Linux machine that offers a port runs the userspace data plane, whose TUN takes the place of the kernel's `nett0`.
 

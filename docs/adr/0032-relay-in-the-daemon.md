@@ -16,18 +16,18 @@ What comparable products do:
 ## Decision
 
 - **The relay runs in the nett daemon**: forwarding between members on the links its assignment lists, the relay port and the relay's obfuscated port, by the rules of mesh.md section 5, with the assignment taken from the mesh in the same process. It forwards only between admitted members (hard rule 4) and takes no management action;
-- **Public TCP stays outside**: nett-relay keeps its name and becomes the relay's public TCP entry. It terminates TLS (mesh.md section 5.3), and the CONNECT proxy when that comes (section 5.4), and hands each connection's messages to the relay in the nett daemon over the loopback address. It runs with low privileges, holds no mesh private key and has no management privileges; it runs only on a machine whose relay serves TLS;
+- **Public TCP stays outside**: nett-relay keeps its name and becomes the relay's public TCP entry. It terminates TLS (mesh.md section 5.3) and hands each connection's messages to the relay in the nett daemon over the loopback address. It runs with low privileges, holds no mesh private key and has no management privileges; it runs only on a machine whose relay serves TLS;
 - **Hard rules 1 and 2** read: the relay in the nett daemon forwards only between admitted members on the links its assignment lists; the nett daemon listens publicly only on UDP (its WireGuard port and, where the machine offers them, its obfuscated port and its relay's ports), answering only authenticated packets; all public TCP listening is done by separate low-privilege processes (nett-relay, Edge).
 
 ## Rationale
 
 - What a relay's UDP port receives before anything checks it is what the WireGuard port receives: handshakes routed by `mac1`, data by session index, probes by token, and nothing unauthenticated gets an answer; in the daemon it costs no more exposure than the WireGuard port, as in tailscaled;
 - One process forwards for UDP, obfuscated UDP and loopback legs with one table, and a relay that stops with the daemon restarts with it;
-- Public TCP is where a parser meets anyone on the internet before any check: a TLS handshake, and with CONNECT an HTTP/2 request that opens connections into the mesh for a device (mesh.md section 5.4). Kept out of the process that holds the mesh key and configures the interface and the firewall, a fault or a compromise there reaches a low-privilege process; Tailscale keeps DERP out of tailscaled the same way.
+- Public TCP is where a parser meets anyone on the internet before any check: a TLS handshake and a WebSocket upgrade. Kept out of the process that holds the mesh key and configures the interface and the firewall, a fault or a compromise there reaches a low-privilege process; Tailscale keeps DERP out of tailscaled the same way.
 
 ## Alternatives considered
 
-- **Everything in the daemon, TLS too**: one process on every machine; the daemon would terminate public TLS, and later CONNECT, with root and the mesh key;
+- **Everything in the daemon, TLS too**: one process on every machine; the daemon would terminate public TLS with root and the mesh key;
 - **nett-relay as it is** (ADR 0011): the relay's UDP and obfuscated ports outside the daemon, which ties a machine's reachability over another port to running a second process.
 
 ## Consequences

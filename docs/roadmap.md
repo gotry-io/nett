@@ -104,12 +104,11 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 
 ### 7. Phones and restricted networks
 
-[design/devices.md](design/devices.md); [design/mesh.md](design/mesh.md) sections 5.3, 5.4 and 13; ADR 0008, 0011.
+[design/devices.md](design/devices.md); [design/mesh.md](design/mesh.md) sections 5.3 and 13; ADR 0008, 0011.
 
 - [x] Device and credential model; mobile gateway ([design/devices.md](design/devices.md))
 - [x] Export of standard WireGuard configurations (configuration file and QR code)
 - [x] Hostname aliases (`hostnames`) and names for devices: `nett site alias`, and `nett site device add --dns` for names through the gateway ([design/names-and-diagnostics.md](design/names-and-diagnostics.md) section 2; CI, `access` and `devices` scenarios)
-- [ ] HTTPS CONNECT proxy in nett-relay (HTTP/2 only on entry nodes, where the reverse proxy hands it to nett-relay by domain name)
 - [x] On entry nodes the reverse proxy hands the TLS transport to nett-relay by domain name, and members verify that relay by CA certificates and domain name: `nett site relay --domain` (CI, scenario 36 with Caddy); the Hub's Compose example with Caddy includes this section
 - [x] TLS transport on macOS (in the nett daemon, ADR 0013)
 - [ ] A Mac laptop changing networks and waking from sleep, measured when one joins a site
@@ -154,7 +153,7 @@ Checked items are met; the others name the stage that verifies them.
   - [x] A machine's own obfuscated port in the userspace data plane, the data plane following the desired state, and relays reaching members through theirs (ADR 0031); the cost measured again with the receiving end on the userspace data plane, on one CPU
   - [x] Batched receive and send in the userspace data plane on Linux (`recvmmsg`, `sendmmsg`): obfuscated UDP to a machine's port at 95-99% of plain kernel WireGuard on one CPU (design/obfuscation.md section 9)
   - [x] The userspace data plane under a handshake flood: the pair leaves a path for its loss only for one measured to lose less, and compares paths that lose alike on latency (mesh.md section 8.2); the loss is the socket's buffer filling while the kernel processes the flood (design/userspace.md section 9)
-- Then QUIC transport and UDP support for CONNECT
+- Then QUIC transport
 - Hole punching when both sides are behind symmetric NAT (port guessing)
 
 **Acceptance** (direction): when a single-hop relay is deliberately degraded, switching automatically to multi-hop when a two-segment relay is clearly better, with the connection uninterrupted; automatically switching to QUIC on networks that allow only UDP 443; the obfuscated transport still connects in environments that drop packets by WireGuard signature; hole punching succeeds when both sides are behind symmetric NAT; resident processes still meet the resource budget.

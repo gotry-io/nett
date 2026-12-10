@@ -71,7 +71,7 @@ Runs a fixed list of checks on this machine, prints one line per check (`ok`, `w
 |---|---|---|
 | nett service | the status socket does not answer | how to see the service's log |
 | Admission and desired state | not admitted; the desired state rejected; problems in status | each problem's reason, and the command that shows more |
-| Peers | a linked peer is unreachable or never connected | its candidates and their state: all relays failing points at the relay port, every direct candidate failing at the WireGuard port in the cloud's security group (the port list of mesh.md section 5.5) |
+| Peers | a linked peer is unreachable or never connected | its candidates and their state: all relays failing points at the relay port, every direct candidate failing at the WireGuard port in the cloud's security group (the port list of mesh.md section 5.4) |
 | Clock | not synchronized | enable time synchronization; switching by time slot needs it (mesh.md section 8.4) |
 | Upgrade | the last upgrade failed | the reason recorded in `upgrade.json`; the next higher release is tried on its own |
 | Relay | this machine runs a relay but nett-relay has not fetched its assignment in the last minute | the relay service's log |

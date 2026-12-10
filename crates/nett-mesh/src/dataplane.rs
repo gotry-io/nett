@@ -22,7 +22,7 @@ pub const INTERFACE_NAME: &str = "nett0";
 const PORT_ATTEMPTS: usize = 8;
 
 /// When the desired state carries no port, the system assigns the WireGuard port (design/mesh.md section
-/// 5.5). `assign` obtains a port and the handle that holds it; when it lands on a port the mesh
+/// 5.4). `assign` obtains a port and the handle that holds it; when it lands on a port the mesh
 /// uses itself (the Linux ephemeral port range includes them), it takes another. Handles that landed on
 /// reserved ports are kept until a port is chosen and then released, so the system does not hand out the
 /// same port again.
@@ -50,7 +50,7 @@ pub(crate) fn automatic_port<T>(
 pub struct InterfaceSpec {
     pub name: String,
     /// WireGuard port. When empty, the interface's current port is kept; a newly created interface gets one
-    /// from the system (design/mesh.md section 5.5).
+    /// from the system (design/mesh.md section 5.4).
     pub listen_port: Option<u16>,
     pub mtu: u32,
     /// This machine's mesh address, with the prefix length of the mesh prefixes: all traffic to the whole

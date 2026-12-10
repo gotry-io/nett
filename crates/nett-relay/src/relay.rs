@@ -764,7 +764,7 @@ impl Relay {
             .map(|(i, m)| (m.public_key, i))
             .collect();
         let mut moved = HashMap::new();
-        // A `public` member whose address changed (section 5.5): its address before
+        // A `public` member whose address changed (section 5.4): its address before
         let mut left: HashMap<usize, PeerAddr> = HashMap::new();
         for (i, m) in next.members.iter_mut().enumerate() {
             let Some(&o) = old.get(&m.public_key) else {
@@ -1144,7 +1144,7 @@ mod tests {
         );
     }
 
-    /// A `public` member that moves (design/mesh.md section 5.5) is bound where the new assignment
+    /// A `public` member that moves (design/mesh.md section 5.4) is bound where the new assignment
     /// puts it: it answers the handshakes forwarded to it, so no handshake would teach the relay
     /// its new address. A session it started from another socket stays there.
     #[test]

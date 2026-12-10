@@ -34,7 +34,7 @@ pub struct DesiredMeshDoc {
     pub node_id: NodeId,
     pub reachability: Reachability,
     /// WireGuard port. Required for `public` nodes; for `dial-only` nodes the system assigns one when it is
-    /// absent (design/mesh.md section 5.5).
+    /// absent (design/mesh.md section 5.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_port: Option<u16>,
     pub prefixes: MeshPrefixes,
@@ -266,7 +266,7 @@ pub fn is_reserved_port(port: u16) -> bool {
 }
 
 /// The ports the transports may take on loopback. A WireGuard port the system assigns avoids them
-/// (design/mesh.md section 5.5); the transports go around a port the site gives the machine.
+/// (design/mesh.md section 5.4); the transports go around a port the site gives the machine.
 pub fn is_loopback_port(port: u16) -> bool {
     (TLS_LOOPBACK_BASE..=TLS_LOOPBACK_LAST).contains(&port)
         || (OBFS_LOOPBACK_BASE..=OBFS_LOOPBACK_LAST).contains(&port)

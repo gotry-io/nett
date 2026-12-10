@@ -93,7 +93,7 @@ pub struct Interface {
     /// The interface configuration most recently applied successfully.
     pub spec: InterfaceSpec,
     /// The port WireGuard actually listens on: when the desired state has no port, the system assigns one
-    /// (design/mesh.md section 5.5).
+    /// (design/mesh.md section 5.4).
     pub listen_port: u16,
 }
 

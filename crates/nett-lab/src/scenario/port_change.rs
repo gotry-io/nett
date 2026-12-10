@@ -1,4 +1,4 @@
-//! A `public` member's WireGuard port changes while it runs (design/mesh.md sections 5.2 and 5.5,
+//! A `public` member's WireGuard port changes while it runs (design/mesh.md sections 5.2 and 5.4,
 //! design/prototype.md scenario 29): every desired state and every relay's assignment move b from
 //! the lab port to another, and every node and relay reloads. During an outage on the direct path
 //! a goes through a relay, which forwards to b's new port; b's probes on the WireGuard port move

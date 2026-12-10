@@ -59,7 +59,7 @@ pub enum Event {
         peers: usize,
     },
     /// The mesh interface is ready, or the WireGuard port changed: when the desired state carries no port,
-    /// the system assigns one (design/mesh.md section 5.5).
+    /// the system assigns one (design/mesh.md section 5.4).
     InterfaceReady {
         listen_port: u16,
     },
