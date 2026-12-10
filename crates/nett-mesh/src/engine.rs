@@ -61,6 +61,9 @@ pub(crate) const RETRY_MAX: Duration = Duration::from_secs(30);
 /// How often a mobile gateway installs its forwarding again: a firewall that started after the mesh
 /// process (Docker at boot) may have put a chain that drops forwarded traffic in front of it.
 const FORWARDING_RECHECK: Duration = Duration::from_secs(60);
+/// How often the routes to other members' prefixes are worked out again from this machine's own
+/// networks, and installed where the system's own route held them back (design/mesh.md section 10).
+const ROUTES_RECHECK: Duration = Duration::from_secs(10);
 
 /// The reason a desired state needs the other data plane, or `None` when the one running suits it.
 pub type DataPlaneFit = fn(&DesiredMesh) -> Option<&'static str>;
@@ -144,6 +147,10 @@ pub struct Engine<D> {
     /// The obfuscated ports applied to the data plane; `None` until applied, and after a failure.
     obfs: Option<ObfsSpec>,
     installed_routes: Option<Vec<IpPrefix>>,
+    /// Prefixes of `installed_routes` left to a route the system already had: tried again at each
+    /// check of the routes.
+    held_routes: Vec<IpPrefix>,
+    routes_checked_at: Option<Instant>,
     /// Node names in the most recently accepted desired state, and the time of acceptance (local status,
     /// design/status.md sections 5 and 6).
     names: BTreeMap<NodeId, NodeName>,
@@ -214,6 +221,8 @@ impl<D: DataPlane> Engine<D> {
             ingress: None,
             obfs: None,
             installed_routes: None,
+            held_routes: Vec::new(),
+            routes_checked_at: None,
             names: BTreeMap::new(),
             aliases: BTreeMap::new(),
             applied_at: None,
@@ -697,8 +706,7 @@ impl<D: DataPlane> Engine<D> {
             .collect();
         peers.extend(self.devices.served_by(&self.node_id).map(device_peer));
         self.sync_peers(peers, events);
-        let others: Vec<IpPrefix> = self.routes.of_others(&self.node_id).collect();
-        self.sync_routes(others, events);
+        self.update_routes(Instant::now(), events);
         self.guard_idle_tls(events);
     }
 
@@ -764,14 +772,53 @@ impl<D: DataPlane> Engine<D> {
         }
     }
 
-    /// Prefixes advertised by other members: adds routes on the mesh interface. On failure, retried on the
-    /// next desired state.
+    /// The prefixes advertised by other members that this machine routes into the mesh
+    /// (design/mesh.md section 10): those an allow rule lets one of its sources reach (its mesh
+    /// addresses, its Edge address, the devices it carries), outside the networks of its own
+    /// interfaces.
+    fn wanted_routes(&self) -> Vec<IpPrefix> {
+        let Some(me) = self.members.get(&self.node_id) else {
+            return Vec::new();
+        };
+        let mut sources = mesh_addrs(me);
+        sources.extend(edge_addrs(me));
+        sources.extend(
+            self.devices
+                .served_by(&self.node_id)
+                .flat_map(Device::addrs),
+        );
+        let mesh: Vec<IpPrefix> = self
+            .interface
+            .iter()
+            .flat_map(|i| &i.spec.addresses)
+            .filter_map(|a| IpPrefix::containing(a.addr, a.prefix_len))
+            .collect();
+        let local = self.dataplane.local_networks(&mesh);
+        self.routes
+            .of_others(&self.node_id)
+            .filter(|p| !local.iter().any(|n| n.covers(p)))
+            .filter(|p| self.access.allows_reaching(&sources, p))
+            .collect()
+    }
+
+    /// Works out the routes again, after a desired state and every [`ROUTES_RECHECK`]: this
+    /// machine's networks change as it moves, and a route the system held may have gone.
+    fn update_routes(&mut self, now: Instant, events: &mut impl EventSink) {
+        self.routes_checked_at = Some(now);
+        let routes = self.wanted_routes();
+        self.sync_routes(routes, events);
+    }
+
+    /// Makes nett's routes on the mesh interface `routes`. On failure, retried at the next check.
     fn sync_routes(&mut self, routes: Vec<IpPrefix>, events: &mut impl EventSink) {
-        if self.installed_routes.as_ref() == Some(&routes) {
+        if self.installed_routes.as_ref() == Some(&routes) && self.held_routes.is_empty() {
             return;
         }
         match self.dataplane.sync_routes(&routes) {
-            Ok(()) => self.installed_routes = Some(routes),
+            Ok(held) => {
+                self.held_routes = held;
+                self.installed_routes = Some(routes);
+            }
             Err(e) => {
                 self.installed_routes = None;
                 events.emit(Event::DataPlaneFailed {
@@ -1123,6 +1170,12 @@ impl<D: DataPlane> Engine<D> {
         self.retry_due(now, events);
         if self.interface.is_none() {
             return Vec::new();
+        }
+        if self
+            .routes_checked_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= ROUTES_RECHECK)
+        {
+            self.update_routes(now, events);
         }
         let carrying = matches!(&self.ingress, Some(Some(i)) if i.carries_devices());
         if carrying
@@ -1676,7 +1729,9 @@ mod tests {
     use super::*;
     use crate::event::VecSink;
     use crate::store::MemoryBackend;
-    use crate::testutil::{FAKE_AUTO_PORT, FakeDataPlane, Mesh, mesh_key, node_id, validated};
+    use crate::testutil::{
+        FAKE_AUTO_PORT, FakeDataPlane, Mesh, allow, mesh_key, node_id, validated,
+    };
     use nett_trust::revocation::Revocation;
 
     fn engine(me: u8) -> Engine<FakeDataPlane> {
@@ -2302,10 +2357,13 @@ mod tests {
         let with_routes = |me: u8| {
             let mut d = mesh.desired(me, members.clone());
             d.advertised_routes = vec![mesh.sign(&mesh.routes_doc(2, 1, &["192.0.2.10/32"]))];
+            d.access_rules =
+                Some(mesh.sign(&mesh.rules_doc(1, vec![allow("100.88.1.1/32", "192.0.2.10/32")])));
             validated(d)
         };
         let route: IpPrefix = "192.0.2.10/32".parse().expect("prefix");
-        // Other members: the peer's AllowedIPs and the routes on the mesh interface both have this prefix
+        // The member whose Edge a rule lets reach the prefix: the peer's AllowedIPs and the routes on
+        // the mesh interface both have it
         let mut edge = engine(1);
         edge.apply(&with_routes(1), &mut VecSink::default())
             .expect("accepted");
@@ -2319,8 +2377,8 @@ mod tests {
         assert_eq!(edge.dataplane.routes, [route]);
         assert_eq!(edge.dataplane.ingress, None);
 
-        // The smart gateway itself: forwards the Edge's traffic, rejects when the advertised prefixes have no
-        // rules, and adds no route for its own prefixes
+        // The smart gateway itself: forwards the Edge's traffic, which the rule lets in, and adds
+        // no route for its own prefixes
         let mut router = engine(2);
         router
             .apply(&with_routes(2), &mut VecSink::default())
@@ -2334,12 +2392,127 @@ mod tests {
         );
         assert!(router.dataplane.routes.is_empty());
         let filter = router.dataplane.filter.as_ref().expect("filter");
-        assert!(!filter.rules.iter().any(|r| {
+        let to_route = |r: &crate::access::FilterRule| {
             r.accept
                 && r.matches
                     .iter()
                     .any(|m| matches!(m, crate::access::Match::Destination(d) if d.covers(&route)))
+        };
+        assert_eq!(filter.rules.iter().filter(|r| to_route(r)).count(), 1);
+        assert!(filter.rules.iter().filter(|r| to_route(r)).all(|r| {
+            r.matches.contains(&crate::access::Match::Source(
+                "100.88.1.1/32".parse().expect("prefix"),
+            ))
         }));
+
+        // A member no rule lets reach it routes nothing into the mesh
+        let mut other = engine(3);
+        other
+            .apply(&with_routes(3), &mut VecSink::default())
+            .expect("accepted");
+        assert!(other.dataplane.routes.is_empty());
+    }
+
+    /// Every member installed a route for every advertised prefix, also one no rule let it reach:
+    /// its traffic to that prefix, which went over its LAN before, went into the mesh and was
+    /// dropped at the gateway. A member routes a prefix when an allow rule names one of its sources:
+    /// its mesh addresses, its Edge address, the devices it carries (design/mesh.md section 10)
+    #[test]
+    fn a_member_routes_only_the_prefixes_its_rules_let_it_reach() {
+        let mesh = Mesh::new(&[1, 2, 3, 4, 5]);
+        let members = vec![
+            mesh.material(1, 1),
+            mesh.router_material(2, 1),
+            mesh.material(3, 1),
+            mesh.gateway_material(4, 1),
+            mesh.edge_material(5, 1),
+        ];
+        let (lan, host, other): (IpPrefix, IpPrefix, IpPrefix) = (
+            "192.0.2.0/24".parse().expect("prefix"),
+            "192.0.2.10/32".parse().expect("prefix"),
+            "198.51.100.10/32".parse().expect("prefix"),
+        );
+        let doc = |me: u8| {
+            let mut d = mesh.desired(me, members.clone());
+            d.advertised_routes =
+                vec![mesh.sign(&mesh.routes_doc(2, 1, &["192.0.2.0/24", "198.51.100.10/32"]))];
+            d.devices = vec![mesh.device(9, 4)];
+            d.access_rules = Some(mesh.sign(&mesh.rules_doc(
+                1,
+                vec![
+                    // A rule naming one host of the LAN routes the whole advertised prefix
+                    allow("100.88.0.1/32", "192.0.2.10/32"),
+                    allow("100.88.0.9/32", "198.51.100.10/32"),
+                    allow("100.88.1.5/32", "198.51.100.10/32"),
+                    allow("100.88.0.3/32", "100.88.0.2/32"),
+                ],
+            )));
+            validated(d)
+        };
+        let routes = |me: u8| {
+            let mut e = engine(me);
+            e.apply(&doc(me), &mut VecSink::default())
+                .expect("accepted");
+            let allowed = e
+                .dataplane
+                .peers
+                .as_ref()
+                .and_then(|p| p.iter().find(|p| p.public_key == mesh_key(2)).cloned())
+                .map(|p| p.allowed_ips)
+                .unwrap_or_default();
+            assert!(
+                allowed.contains(&lan) && allowed.contains(&other),
+                "replies from every prefix are accepted: {allowed:?}"
+            );
+            e.dataplane.routes
+        };
+        assert_eq!(routes(1), [lan], "its mesh address reaches {host}");
+        assert_eq!(routes(3), [], "no rule names the prefixes");
+        assert_eq!(routes(4), [other], "the device it carries reaches it");
+        assert_eq!(routes(5), [other], "its Edge address reaches it");
+    }
+
+    /// A member's own LAN was routed into the mesh when another member advertised it, and on Linux
+    /// the route replaced the system's: once the routes were removed, the LAN had no route. A member
+    /// does not route a prefix on its own networks, leaves a route the system already has, and
+    /// takes the prefix up once that route or network goes (design/mesh.md section 10)
+    #[test]
+    fn a_member_leaves_its_own_networks_and_the_systems_routes_alone() {
+        let mesh = Mesh::new(&[1, 2]);
+        let mut d = mesh.desired(1, vec![mesh.material(1, 1), mesh.router_material(2, 1)]);
+        d.advertised_routes = vec![mesh.sign(&mesh.routes_doc(
+            2,
+            1,
+            &["192.0.2.0/24", "10.1.2.0/24", "198.51.100.10/32"],
+        ))];
+        d.access_rules = Some(mesh.sign(&mesh.rules_doc(
+            1,
+            vec![
+                allow("100.88.0.1/32", "192.0.2.0/24"),
+                allow("100.88.0.1/32", "10.1.2.0/24"),
+                allow("100.88.0.1/32", "198.51.100.10/32"),
+            ],
+        )));
+        let p = |s: &str| -> IpPrefix { s.parse().expect("prefix") };
+        let mut e = engine(1);
+        // On the LAN 192.0.2.0/24 itself, and on 10.1.0.0/16, which holds 10.1.2.0/24; the system
+        // has its own route to 198.51.100.10/32
+        e.dataplane.local_networks = vec![p("192.0.2.0/24"), p("10.1.0.0/16")];
+        e.dataplane.system_routes = vec![p("198.51.100.10/32")];
+        e.apply(&validated(d), &mut VecSink::default())
+            .expect("accepted");
+        assert!(e.dataplane.routes.is_empty(), "{:?}", e.dataplane.routes);
+
+        // The machine leaves 192.0.2.0/24 and the other program's route goes: both are routed at the
+        // next check
+        e.dataplane.local_networks = vec![p("10.1.0.0/16")];
+        e.dataplane.system_routes.clear();
+        let start = Instant::now();
+        e.tick(start + ROUTES_RECHECK, 0, &mut VecSink::default());
+        assert_eq!(
+            e.dataplane.routes,
+            [p("192.0.2.0/24"), p("198.51.100.10/32")]
+        );
     }
 
     /// The responder's names and `whois` come from the verified members: a name in the desired state

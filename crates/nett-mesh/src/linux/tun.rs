@@ -114,7 +114,7 @@ impl Platform for LinuxTun {
         Ok(listener)
     }
 
-    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<(), DataPlaneError> {
+    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError> {
         sync_routes(&mut self.route, self.ifindex, routes)
     }
 

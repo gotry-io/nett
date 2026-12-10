@@ -66,8 +66,8 @@ mod dataplane {
         fn bind_tunnel(&self, addr: SocketAddr) -> io::Result<UdpSocket>;
         /// A TCP listener on the mesh address, bound to the mesh interface.
         fn listen_tunnel(&self, addr: SocketAddr) -> io::Result<std::net::TcpListener>;
-        /// Makes the routes on the mesh interface exactly `routes`.
-        fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<(), DataPlaneError>;
+        /// Makes nett's routes on the mesh interface exactly `routes` ([`DataPlane::sync_routes`]).
+        fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError>;
         /// Whether the kernel's netfilter filters, translates Edge addresses and forwards on the mesh
         /// interface (design/userspace.md section 4.2): then the data plane hands it every packet
         /// whose source WireGuard authenticated, once its first rule set is in place.
@@ -305,7 +305,7 @@ mod dataplane {
             self.platform.ipv6_forwarding()
         }
 
-        fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<(), DataPlaneError> {
+        fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError> {
             self.platform.sync_routes(routes)
         }
 
@@ -446,8 +446,11 @@ mod dataplane {
             fn listen_tunnel(&self, _addr: SocketAddr) -> io::Result<std::net::TcpListener> {
                 Err(io::Error::other("not used"))
             }
-            fn sync_routes(&mut self, _routes: &[IpPrefix]) -> Result<(), DataPlaneError> {
-                Ok(())
+            fn sync_routes(
+                &mut self,
+                _routes: &[IpPrefix],
+            ) -> Result<Vec<IpPrefix>, DataPlaneError> {
+                Ok(Vec::new())
             }
         }
 

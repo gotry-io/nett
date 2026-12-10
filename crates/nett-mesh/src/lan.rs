@@ -15,6 +15,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Most LAN addresses listed.
 pub const MAX_LAN_ADDRESSES: usize = 8;
 
+/// Most networks of this machine's own interfaces the mesh keeps out of its routes (hard rule 14).
+pub const MAX_LOCAL_NETWORKS: usize = 256;
+
 /// Interfaces of containers, virtual machines and bridges carry addresses that are not a LAN shared with
 /// other machines.
 const VIRTUAL_PREFIXES: [&str; 9] = [
@@ -103,6 +106,23 @@ pub fn addresses(mesh: &[IpPrefix]) -> Vec<LanAddress> {
     out.sort();
     out.dedup();
     out.truncate(MAX_LAN_ADDRESSES);
+    out
+}
+
+/// The networks of the addresses on this machine's interfaces, leaving out loopback and the mesh
+/// interface's own (the addresses in `mesh`): an advertised prefix that equals or lies inside one of
+/// them is reached there rather than through the mesh (design/mesh.md section 10). At most
+/// [`MAX_LOCAL_NETWORKS`].
+pub fn networks(mesh: &[IpPrefix]) -> Vec<IpPrefix> {
+    let mut out: Vec<IpPrefix> = interfaces()
+        .into_iter()
+        .map(|(_, a)| a)
+        .filter(|a| !mesh.iter().any(|m| m.contains(a.addr)))
+        .filter_map(|a| a.network())
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(MAX_LOCAL_NETWORKS);
     out
 }
 

@@ -219,6 +219,22 @@ impl AccessRules {
         }))
     }
 
+    /// Whether an allow rule in the rule set in effect names one of `sources` and an address in
+    /// `prefix`: only then does this machine route an advertised prefix into the mesh (design/mesh.md
+    /// section 10). Without a rule set nothing is allowed, so nothing is routed.
+    pub fn allows_reaching(&self, sources: &[IpAddr], prefix: &IpPrefix) -> bool {
+        self.applied
+            .iter()
+            .flat_map(|a| &a.rules.rules)
+            .filter(|r| r.action == RuleAction::Allow)
+            .any(|r| {
+                r.from
+                    .iter()
+                    .any(|f| sources.iter().any(|s| f.contains(*s)))
+                    && r.to.iter().any(|t| t.overlaps(prefix))
+            })
+    }
+
     /// This machine's filter rules (design/mesh.md section 12):
     /// 1. Packets from members to the in-tunnel probe port of this machine are allowed: the mesh's own
     ///    measurement is not affected by access rules;

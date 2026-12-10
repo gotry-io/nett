@@ -59,6 +59,11 @@ impl IpPrefix {
     pub fn covers(&self, other: &IpPrefix) -> bool {
         other.len >= self.len && self.contains(other.addr)
     }
+
+    /// The two prefixes share an address: one covers the other.
+    pub fn overlaps(&self, other: &IpPrefix) -> bool {
+        self.covers(other) || other.covers(self)
+    }
 }
 
 fn max_len(addr: IpAddr) -> u8 {

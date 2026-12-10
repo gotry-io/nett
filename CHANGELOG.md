@@ -4,6 +4,14 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A member routes a prefix another machine advertises only when an access rule lets one of its own
+  addresses, or a device it carries, reach an address in it, and never a prefix equal to or inside
+  the network of one of its own interfaces. A member at home on the network a gateway advertised
+  sent that network into the mesh, and one with no rule to the prefix lost what it reached there
+  without the mesh. A route the system already has for a prefix stays: nett adds its own beside it
+  and takes the prefix up within 10 seconds of the system's route going away. On Linux nett replaced
+  such a route, and on Linux and macOS it removed the system's route with its own when the prefix
+  was withdrawn.
 - Names for devices and aliases: every machine resolves `<device>.nett.internal`, and `nett site
   alias <name> <machine or address>` gives a machine, or a host inside the routes a machine
   advertises, one more name under `nett.internal`; `nett site aliases` lists them. A machine

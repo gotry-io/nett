@@ -9,7 +9,8 @@ use nett_trust::anchors::TrustAnchorsDoc;
 use nett_trust::encoding::Timestamp;
 use nett_trust::keys::X25519PublicKey;
 use nett_trust::payload::{
-    Artifact, EdgeSources, MeshAddresses, Module, NodeAddresses, NodePolicy, PayloadDoc, Role,
+    AccessRule, AccessRuleSet, Artifact, EdgeSources, MeshAddresses, Module, NodeAddresses,
+    NodePolicy, PayloadDoc, Role, RuleAction,
 };
 use nett_trust::signed::SignedPayload;
 use nett_trust::signing::{EnrollmentKeyPair, RecoveryKeyPair};
@@ -193,6 +194,15 @@ impl Mesh {
         }
     }
 
+    /// The payload of an access rule set.
+    pub fn rules_doc(&self, version: u64, rules: Vec<AccessRule>) -> PayloadDoc {
+        PayloadDoc::EnrollmentPolicy {
+            v: 1,
+            artifacts: vec![Artifact::AccessRuleSet(AccessRuleSet { version, rules })],
+            expires_at: Timestamp::from_unix_seconds(0),
+        }
+    }
+
     /// Signs a payload with this set of nodes' recovery key.
     pub fn sign(&self, doc: &PayloadDoc) -> SignedPayload {
         self.recovery
@@ -243,6 +253,16 @@ impl Mesh {
             relay: None,
             obfs: None,
         }
+    }
+}
+
+/// A rule allowing `from` to reach `to` on every port.
+pub fn allow(from: &str, to: &str) -> AccessRule {
+    AccessRule {
+        action: RuleAction::Allow,
+        from: vec![from.parse().expect("prefix")],
+        to: vec![to.parse().expect("prefix")],
+        ports: Vec::new(),
     }
 }
 
@@ -319,6 +339,10 @@ pub struct FakeDataPlane {
     pub edge: Option<EdgeSpec>,
     pub ingress: Option<IngressSpec>,
     pub routes: Vec<IpPrefix>,
+    /// Routes the system already has: a prefix among them is left to it and reported held.
+    pub system_routes: Vec<IpPrefix>,
+    /// The networks of this machine's interfaces.
+    pub local_networks: Vec<IpPrefix>,
     /// Installing filter rules fails: `Some(true)` makes all installs fail, `Some(false)` lets only the
     /// deny-all rules install.
     pub fail_filter: Option<bool>,
@@ -350,6 +374,8 @@ impl FakeDataPlane {
             edge: None,
             ingress: None,
             routes: Vec::new(),
+            system_routes: Vec::new(),
+            local_networks: Vec::new(),
             obfs_endpoints: std::collections::HashSet::new(),
             underlay_interface: None,
             fail_filter: None,
@@ -485,10 +511,16 @@ impl DataPlane for FakeDataPlane {
         Ok(())
     }
 
-    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<(), DataPlaneError> {
+    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError> {
         self.calls.push("sync_routes");
-        self.routes = routes.to_vec();
-        Ok(())
+        let (held, added): (Vec<IpPrefix>, Vec<IpPrefix>) =
+            routes.iter().partition(|r| self.system_routes.contains(r));
+        self.routes = added;
+        Ok(held)
+    }
+
+    fn local_networks(&self, _mesh: &[IpPrefix]) -> Vec<IpPrefix> {
+        self.local_networks.clone()
     }
 
     fn wg_port_probes(&mut self, _listen_port: u16) -> Result<WgPortProbes, DataPlaneError> {

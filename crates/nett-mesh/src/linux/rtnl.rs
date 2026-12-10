@@ -235,11 +235,11 @@ fn rtmsg(family: u8, dst_len: u8) -> [u8; RTMSG_LEN] {
     b
 }
 
-/// A route to `prefix` via interface `index` (main routing table, `static`). Replaces it if it already
-/// exists.
+/// A route to `prefix` via interface `index` (main routing table, `static`). Fails with `EEXIST` when
+/// the table already has a route with this prefix and priority, which stays as it is.
 pub(crate) fn add_route(sock: &mut Socket, index: u32, prefix: IpPrefix) -> Result<(), NlError> {
     let (family, bytes) = addr_bytes(prefix.addr());
-    let mut m = Message::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
+    let mut m = Message::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL);
     m.fixed(&rtmsg(family, prefix.prefix_len()));
     m.attr(RTA_DST, &bytes);
     m.attr_u32(RTA_OIF, index);

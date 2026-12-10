@@ -259,9 +259,9 @@ impl MacTun {
         })
     }
 
-    /// Adds or deletes a route via the mesh interface; it counts as success if it already exists (add) or is
-    /// already gone (delete).
-    fn route(&mut self, kind: u8, prefix: &IpPrefix) -> Result<(), DataPlaneError> {
+    /// Adds or deletes a route via the mesh interface; `false` when the kernel already had a route
+    /// with this destination to add, or none to delete.
+    fn route(&mut self, kind: u8, prefix: &IpPrefix) -> Result<bool, DataPlaneError> {
         let via = self
             .addresses
             .iter()
@@ -274,9 +274,9 @@ impl MacTun {
         self.seq = self.seq.wrapping_add(1);
         let message = route::message(kind, prefix, via, self.seq);
         match rustix::io::write(&self.route, &message) {
-            Ok(_) => Ok(()),
-            Err(rustix::io::Errno::EXIST) if kind == route::RTM_ADD => Ok(()),
-            Err(rustix::io::Errno::SRCH) if kind == route::RTM_DELETE => Ok(()),
+            Ok(_) => Ok(true),
+            Err(rustix::io::Errno::EXIST) if kind == route::RTM_ADD => Ok(false),
+            Err(rustix::io::Errno::SRCH) if kind == route::RTM_DELETE => Ok(false),
             Err(e) => Err(DataPlaneError::Kernel {
                 op: if kind == route::RTM_ADD {
                     "add a route to the mesh interface"
@@ -377,7 +377,7 @@ impl Platform for MacTun {
         Ok(listener)
     }
 
-    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<(), DataPlaneError> {
+    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError> {
         // Monitoring of the physical interface starts after the mesh is ready, only once
         if self.monitor.is_none() {
             self.monitor = Some(
@@ -386,16 +386,24 @@ impl Platform for MacTun {
             );
         }
         let wanted: BTreeSet<IpPrefix> = routes.iter().copied().collect();
-        // Added again every time: routes deleted by other programs are restored here
-        for prefix in &wanted {
-            self.route(route::RTM_ADD, prefix)?;
-        }
         let stale: Vec<IpPrefix> = self.routes.difference(&wanted).copied().collect();
         for prefix in &stale {
             self.route(route::RTM_DELETE, prefix)?;
+            self.routes.remove(prefix);
         }
-        self.routes = wanted;
-        self.mesh_routes()
+        // Added again every time: routes deleted by other programs are restored here. A destination
+        // the kernel already routes and nett did not add belongs to someone else: it is left alone,
+        // and never deleted later
+        let mut held = Vec::new();
+        for prefix in &wanted {
+            if self.route(route::RTM_ADD, prefix)? {
+                self.routes.insert(*prefix);
+            } else if !self.routes.contains(prefix) {
+                held.push(*prefix);
+            }
+        }
+        self.mesh_routes()?;
+        Ok(held)
     }
 }
 
@@ -658,6 +666,27 @@ mod tests {
             }
         }
         drop(served);
+
+        // A destination the system already routes stays the system's: nett reports it held, and
+        // removing nett's routes leaves it (design/mesh.md section 10)
+        let theirs: IpPrefix = "198.51.100.0/24".parse().expect("prefix");
+        let route = |args: &[&str]| {
+            std::process::Command::new("/sbin/route")
+                .args(args)
+                .output()
+                .expect("run route")
+        };
+        let lo0 = ["-n", "add", "-net", "198.51.100.0/24", "-interface", "lo0"];
+        assert!(route(&lo0).status.success(), "a route on lo0");
+        let held = mac
+            .sync_routes(&["192.0.2.0/24".parse().expect("prefix"), theirs])
+            .expect("routes");
+        mac.sync_routes(&[]).expect("no routes");
+        let got = route(&["-n", "get", "198.51.100.1"]);
+        route(&["-n", "delete", "-net", "198.51.100.0/24"]);
+        assert_eq!(held, [theirs]);
+        let got = String::from_utf8_lossy(&got.stdout);
+        assert!(got.contains("interface: lo0"), "{got}");
 
         // The underlay socket is bound to the physical interface (when there is a default route)
         let underlay = mac.bind_underlay(0).expect("underlay");

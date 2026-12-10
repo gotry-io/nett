@@ -228,9 +228,18 @@ pub trait DataPlane: Send {
         None
     }
 
-    /// Makes the routes on the mesh interface exactly `routes`: the prefixes advertised by other members
+    /// Makes nett's routes on the mesh interface exactly `routes`, prefixes advertised by other members
+    /// (design/mesh.md section 10). Each is added beside the system's routes, and only routes nett
+    /// added are changed or removed: returns the prefixes left to a route the system already has with
+    /// the same prefix and priority.
+    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError>;
+
+    /// The networks of the addresses on this machine's interfaces other than the mesh interface,
+    /// whose addresses are in `mesh`: an advertised prefix on one of them is not routed into the mesh
     /// (design/mesh.md section 10).
-    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<(), DataPlaneError>;
+    fn local_networks(&self, mesh: &[IpPrefix]) -> Vec<IpPrefix> {
+        crate::lan::networks(mesh)
+    }
 
     /// Opens sending and receiving of probes on the WireGuard port. Called once after the interface is
     /// ready.

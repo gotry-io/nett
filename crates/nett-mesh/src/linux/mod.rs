@@ -23,6 +23,7 @@ use self::netlink::{NlError, Socket};
 
 /// What the kernel answers for a generic netlink family it does not have.
 const ENOENT: i32 = 2;
+const EEXIST: i32 = 17;
 use self::wg::PeerChange;
 use self::wgport::WgPort;
 use crate::access::{EdgeSpec, FilterSpec, IngressSpec};
@@ -228,12 +229,14 @@ fn sync_addresses(
     Ok(())
 }
 
-/// Makes the routes on the interface exactly `routes` ([`DataPlane::sync_routes`]).
+/// Makes nett's routes on the interface exactly `routes` ([`DataPlane::sync_routes`]): the routes
+/// listed and removed are those on the interface with protocol `static`, and a route the main table
+/// already has with the same prefix and priority is left there.
 fn sync_routes(
     route: &mut Socket,
     index: Option<u32>,
     routes: &[IpPrefix],
-) -> Result<(), DataPlaneError> {
+) -> Result<Vec<IpPrefix>, DataPlaneError> {
     let Some(index) = index else {
         return Err(DataPlaneError::Protocol {
             op: "sync routes",
@@ -246,10 +249,15 @@ fn sync_routes(
         rtnl::del_route(route, index, *r)
             .map_err(kernel("remove a route from the mesh interface"))?;
     }
+    let mut held = Vec::new();
     for r in routes.iter().filter(|r| !current.contains(r)) {
-        rtnl::add_route(route, index, *r).map_err(kernel("add a route to the mesh interface"))?;
+        match rtnl::add_route(route, index, *r) {
+            Ok(()) => {}
+            Err(e) if e.errno() == Some(EEXIST) => held.push(*r),
+            Err(e) => return Err(kernel("add a route to the mesh interface")(e)),
+        }
     }
-    Ok(())
+    Ok(held)
 }
 
 impl DataPlane for KernelWireGuard {
@@ -428,7 +436,7 @@ impl DataPlane for KernelWireGuard {
         ipv6_forwarding()
     }
 
-    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<(), DataPlaneError> {
+    fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError> {
         sync_routes(&mut self.route, self.ifindex, routes)
     }
 

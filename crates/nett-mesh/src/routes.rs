@@ -122,7 +122,7 @@ impl Routes {
                 if let Some(r) = routes
                     .routes
                     .iter()
-                    .find(|r| mesh.iter().any(|m| overlaps(m, r)))
+                    .find(|r| mesh.iter().any(|m| m.overlaps(r)))
                 {
                     events.emit(reject(format!("{r} overlaps the mesh prefixes")));
                     continue;
@@ -135,7 +135,7 @@ impl Routes {
                         routes
                             .routes
                             .iter()
-                            .find(|r| a.routes.iter().any(|o| overlaps(o, r)))
+                            .find(|r| a.routes.iter().any(|o| o.overlaps(r)))
                             .map(|r| (node.clone(), *r))
                     });
                 if let Some((other, r)) = taken {
@@ -166,10 +166,6 @@ impl Routes {
             .filter(move |(node, _)| *node != own)
             .flat_map(|(_, a)| a.routes.iter().copied())
     }
-}
-
-fn overlaps(a: &IpPrefix, b: &IpPrefix) -> bool {
-    a.covers(b) || b.covers(a)
 }
 
 #[cfg(test)]

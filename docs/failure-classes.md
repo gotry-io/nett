@@ -462,3 +462,21 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-site:every_policy_signed_again_before_it_expires_is_listed`
 
 **Not yet guarded**: the line of a kind of signed artifact added later. The listing compares each kind it knows, and each kind signed today has its line; a new kind needs one, with a test like the one above that the site is otherwise as it was.
+
+## 14. A route into the mesh takes only what the mesh delivers, and leaves the machine's own
+
+**Holds**: a member routes into the mesh only an advertised prefix that an allow rule lets one of its sources reach, outside the networks of its own interfaces, and its routes sit beside the system's: nett changes and removes only the routes it added.
+
+**Breaks when** a route is added for every advertised prefix whatever the rules say, so traffic the machine sent over its LAN goes into the mesh and is dropped at the gateway; a prefix equal to or inside a network the machine is on is routed into the mesh; adding a route replaces one the system has with the same prefix and priority, and removing nett's later leaves the system none; a route the kernel already had is taken for nett's and deleted with nett's.
+
+**Where it holds**
+
+- A member routes an advertised prefix only when an allow rule names one of its sources (its mesh addresses, its Edge address, the devices it carries) and an address in the prefix; the gateway's peer keeps every advertised prefix in its `AllowedIPs` (mesh.md section 10);
+- A member reads its interfaces when it applies a desired state and every 10 seconds, and routes no prefix on their networks (mesh.md section 10);
+- On Linux nett's routes are added only where the main table has no route with the same prefix and priority, and only the routes on the mesh interface with protocol `static` are listed and removed; on macOS a destination the kernel already routes is never counted as nett's; a prefix held back by the system's route is tried again at each check (mesh.md section 10).
+
+**Guards**
+
+- `nett-mesh:a_member_routes_only_the_prefixes_its_rules_let_it_reach`
+- `nett-mesh:a_member_leaves_its_own_networks_and_the_systems_routes_alone`
+- `ci:utun, addresses and routes (needs root)` (a route the system has on `lo0` stays)
