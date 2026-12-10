@@ -311,12 +311,7 @@ fn serve(sockets: &[UdpSocket], shared: &Mutex<Shared>, stop: &AtomicBool, mut f
                 .map(|f| f.revents().contains(PollFlags::IN))
                 .collect()
         };
-        // Taken after the wait, so what arrived is judged by the names in effect now
-        let (names, devices) = shared
-            .lock()
-            .map(|s| (Arc::clone(&s.names), Arc::clone(&s.devices)))
-            .unwrap_or_default();
-        if devices.is_empty() {
+        if shared.lock().map_or(true, |s| s.devices.is_empty()) {
             fwd.close();
         }
         let now = Instant::now();
@@ -341,6 +336,12 @@ fn serve(sockets: &[UdpSocket], shared: &Mutex<Shared>, stop: &AtomicBool, mut f
                     continue;
                 };
                 taken += 1;
+                // Read for each query once it has arrived: a query sent after the names or the
+                // devices changed is judged by the new ones, also within a batch
+                let (names, devices) = shared
+                    .lock()
+                    .map(|s| (Arc::clone(&s.names), Arc::clone(&s.devices)))
+                    .unwrap_or_default();
                 if q.host().is_none() && devices.contains(&from.ip()) {
                     if let Some(reply) = fwd.forward(query, q.end, via, from, &own, now) {
                         let _ = socket.send_to(&reply, from);
