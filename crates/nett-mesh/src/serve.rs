@@ -13,12 +13,13 @@ use nett_core::prefix::IpPrefix;
 use nett_trust::payload::ServedPort;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-/// Forwarded connections at once on this machine, over all served ports; a new connection beyond it
-/// is closed at once.
-pub const MAX_CONNECTIONS: usize = 256;
+/// Forwarded connections at once on this machine, over all served ports. A new connection beyond it
+/// waits until one closes: the browsers and proxies on the other end take a closed connection as a
+/// failed request (architecture.md section 13.2).
+pub const MAX_CONNECTIONS: usize = 1024;
 /// Buffer in each direction of a forwarded connection.
 const BUFFER: usize = 8 * 1024;
 /// How long connecting to the service may take, as in Tailscale's `tailscale serve`.
@@ -31,6 +32,8 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KEEPALIVE_PROBES: u32 = 3;
 /// After accepting fails (out of file descriptors, for example), the wait before accepting again.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// How often the log says that connections wait for the bound: each waiting one does not get a line.
+const FULL_REPORT: Duration = Duration::from_secs(60);
 
 /// The ports being forwarded, on the async runtime given at creation. Dropping it stops every port
 /// and closes their connections.
@@ -103,9 +106,12 @@ impl Drop for Served {
 }
 
 /// Accepts connections on one listener. Its connections are tasks of its own set, so stopping the
-/// listener closes them too.
+/// listener closes them too. A connection that finds the bound full waits for a place, and the
+/// listener accepts nothing more meanwhile: the next connections wait in the listen queue, and
+/// beyond the queue the system drops their handshake for the client to send again.
 async fn accept(listener: TcpListener, port: u16, mesh: Vec<IpPrefix>, permits: Arc<Semaphore>) {
     let mut connections = JoinSet::new();
+    let mut reported = None::<tokio::time::Instant>;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -114,9 +120,15 @@ async fn accept(listener: TcpListener, port: u16, mesh: Vec<IpPrefix>, permits: 
                         tracing::debug!(%peer, port, "closed a connection to a served port from outside the mesh");
                         continue;
                     }
-                    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                        tracing::warn!(%peer, port, limit = MAX_CONNECTIONS, "closed a connection to a served port: too many forwarded connections");
-                        continue;
+                    let permit = match Arc::clone(&permits).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            if reported.is_none_or(|at| at.elapsed() >= FULL_REPORT) {
+                                tracing::warn!(port, limit = MAX_CONNECTIONS, "served connections at their bound: new ones wait until one closes");
+                                reported = Some(tokio::time::Instant::now());
+                            }
+                            place(&permits, &mut connections).await
+                        }
                     };
                     connections.spawn(async move {
                         forward(stream, peer, port).await;
@@ -128,6 +140,18 @@ async fn accept(listener: TcpListener, port: u16, mesh: Vec<IpPrefix>, permits: 
                     tokio::time::sleep(ACCEPT_BACKOFF).await;
                 }
             },
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+/// Waits for a place under the bound, reaping this listener's connections as they end.
+async fn place(permits: &Arc<Semaphore>, connections: &mut JoinSet<()>) -> OwnedSemaphorePermit {
+    loop {
+        tokio::select! {
+            permit = Arc::clone(permits).acquire_owned() => {
+                return permit.expect("the semaphore is never closed");
+            }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
@@ -273,6 +297,44 @@ mod tests {
         let mut buf = [0u8; 1];
         let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf)).await;
         assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "{read:?}");
+    }
+
+    /// A served port closed each connection beyond its bound, and a reverse proxy in front of it
+    /// answered the request with an error. A connection beyond the bound waits, and is forwarded
+    /// once one closes.
+    #[tokio::test]
+    async fn a_connection_beyond_the_bound_waits_until_one_closes() {
+        let (port, _service) = service().await;
+        let (listener, front) = front();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let listener = TcpListener::from_std(listener).expect("listener");
+        let permits = Arc::new(Semaphore::new(1));
+        let _accepting = tokio::spawn(accept(listener, port, loopback_prefix(), permits));
+
+        let mut first = TcpStream::connect(front).await.expect("first");
+        first.write_all(b"abc").await.expect("first request");
+        let mut reply = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(2), first.read_exact(&mut reply))
+            .await
+            .expect("first answered")
+            .expect("first read");
+        assert_eq!(&reply, b"cba");
+
+        let mut second = TcpStream::connect(front).await.expect("second");
+        second.write_all(b"xyz").await.expect("second request");
+        let waiting =
+            tokio::time::timeout(Duration::from_millis(300), second.read(&mut reply)).await;
+        assert!(
+            waiting.is_err(),
+            "the second is not answered while the first holds the bound: {waiting:?}"
+        );
+
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), second.read_exact(&mut reply))
+            .await
+            .expect("second answered once the first closed")
+            .expect("second read");
+        assert_eq!(&reply, b"zyx");
     }
 
     #[test]

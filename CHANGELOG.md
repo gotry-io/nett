@@ -10,6 +10,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   new connection to a served port was reset, and a web page that loads many files at once through one
   failed to load. Where the hard limit is below what nett's bounds hold, `nett status` lists it as a
   problem.
+- Served ports forward up to 1024 connections at once, and a connection beyond them waits until one
+  closes. They forwarded 256 and closed each connection beyond them, which a reverse proxy in front of
+  the port answered with an error: a page loaded in two browsers at once could reach that.
 - The command nett gives for reading its log on macOS selects `process BEGINSWITH "nett"`. The system
   log names a process after the file its version first ran from on the machine, such as a downloaded
   `nett-0.12.2-aarch64-apple-darwin`, and the command with `process == "nett"` then found nothing.
