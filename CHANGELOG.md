@@ -4,6 +4,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- The command nett gives for reading its log on macOS selects `process BEGINSWITH "nett"`. The system
+  log names a process after the file its version first ran from on the machine, such as a downloaded
+  `nett-0.12.2-aarch64-apple-darwin`, and the command with `process == "nett"` then found nothing.
 - A smart gateway forwards to the routes it advertises every connection the access rules allow, from
   members and devices as from Edge addresses, with its own LAN address as the source; it forwarded
   only connections from Edge addresses. Connections from the mesh to its own containers' published

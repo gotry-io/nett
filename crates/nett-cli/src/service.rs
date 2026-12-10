@@ -63,8 +63,9 @@ fn ensure_running(
     };
     if !ok {
         bail!(
-            "launchctl could not start {}; see `log show --last 10m --predicate 'process == \"nett\"'`",
-            service.label
+            "launchctl could not start {}; see `{}`",
+            service.label,
+            nett_node::platform::macos::log_command("10m")
         );
     }
     Ok(Some(message))
@@ -157,7 +158,7 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
         outln!("{m}");
     }
     if plist_changed || binary_changed {
-        outln!("Logs: log show --last 1h --predicate 'process == \"nett\"'");
+        outln!("Logs: {}", nett_node::platform::macos::log_command("1h"));
         // With a Hub, the desired state and approved upgrades arrive through it
         if !linked {
             outln!("Run `sudo nett install` again after the site changes or nett is upgraded.");

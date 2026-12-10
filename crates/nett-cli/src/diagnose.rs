@@ -650,8 +650,8 @@ fn ufw_drops_the_mesh(conf: &str, defaults: &str, rules: &[String]) -> bool {
 fn service_log_hint(systemd: &str, launchd: &str) -> String {
     if cfg!(target_os = "macos") && launchd != "-" {
         format!(
-            "see `sudo launchctl print system/{launchd}` and \
-             `log show --last 1h --predicate 'process == \"nett\"'`"
+            "see `sudo launchctl print system/{launchd}` and `{}`",
+            nett_node::platform::macos::log_command("1h")
         )
     } else {
         format!("see `journalctl -u {systemd}` and `systemctl status {systemd}`")

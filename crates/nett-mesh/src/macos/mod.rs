@@ -69,8 +69,9 @@ impl crate::clock::Clock for SystemClock {
 }
 
 /// Logging when running as a launchd service (design/userspace.md section 6.3): goes into the system log
-/// through syslog, with its size managed by the system, and can be viewed with
-/// `log show --predicate 'process == "nett"'`.
+/// through syslog, with its size managed by the system. The system log names the process after the
+/// file its build first ran from on the machine, which is why the command nett gives for reading it
+/// (`nett_node::platform::macos::log_command`) selects names beginning with `nett`.
 pub struct SystemLog;
 
 impl SystemLog {

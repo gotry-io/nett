@@ -126,6 +126,12 @@ jobs:
         run: |
           cargo build --locked -p nett-cli
           nett="$PWD/target/debug/nett"
+          # The system log names a process after the file its build first ran from on the machine
+          # (design/userspace.md section 6.3): this build first runs, and logs, under a release's
+          # download name, so the log reads below find the service as users must
+          cp "$nett" "$RUNNER_TEMP/nett-0.0.0-aarch64-apple-darwin"
+          if "$RUNNER_TEMP/nett-0.0.0-aarch64-apple-darwin" daemon --dir "$RUNNER_TEMP/missing" \
+            < /dev/null 2> /dev/null; then exit 1; fi
           "$nett" site init
           keys=$(sudo "$nett" install | sed -n 's/^  nett site add <name> --keys "\(.*\)"$/\1/p')
           test -n "$keys"
@@ -196,10 +202,10 @@ jobs:
           "$nett" site relay relay1 --fingerprint "sha256:$(printf '%064d' 0)" --yes
           sudo "$nett" install
           for _ in $(seq 20); do
-            log show --last 2m --predicate 'process == "nett"' | grep -q 'transport config applied' && break
+            log show --last 2m --predicate 'process BEGINSWITH "nett"' | grep -q 'transport config applied' && break
             sleep 1
           done
-          log show --last 2m --predicate 'process == "nett"' | grep -F 'transport config applied'
+          log show --last 2m --predicate 'process BEGINSWITH "nett"' | grep -F 'transport config applied'
           pid=$(sudo launchctl print system/io.gotry.nett \
             | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p')
           sudo lsof -nP -a -p "$pid" -iUDP@127.0.0.1 | grep -F 'UDP 127.0.0.1:'
@@ -243,7 +249,7 @@ jobs:
           "$nett" site status | tee site-status.log
           grep -E '^ci +100\.88\.[0-9.]+ +online +[0-9.]+ +current' site-status.log
           # One service: it runs nett-node too (ADR 0013)
-          log show --last 5m --predicate 'process == "nett"' | grep -F 'nett-node starting'
+          log show --last 5m --predicate 'process BEGINSWITH "nett"' | grep -F 'nett-node starting'
           # The service brings its launchd configuration up to its program when it starts, as after
           # an upgrade; launchd reads it the next time it loads the service
           sudo /usr/libexec/PlistBuddy -c 'Add :StandardErrorPath string /dev/null' \

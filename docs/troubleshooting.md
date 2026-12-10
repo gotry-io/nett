@@ -85,7 +85,7 @@ Machines installed with `sudo nett install`, containers and the Hub upgrade them
 ## What to collect for a report
 
 - `nett status --json` and `sudo nett doctor` on the machines involved;
-- the logs: `journalctl -u nett` on Linux (with `-u nett-relay` on a relay), `log show --last 1h --predicate 'process == "nett"'` on macOS (with sudo);
+- the logs: `journalctl -u nett` on Linux (with `-u nett-relay` on a relay), `log show --last 1h --predicate 'process BEGINSWITH "nett"'` on macOS (with sudo; the system log names nett after the file its version first ran from, such as `nett-0.12.2-aarch64-apple-darwin`);
 - `nett site status --json` from the computer that holds the site.
 
 None of these contain keys or tokens.

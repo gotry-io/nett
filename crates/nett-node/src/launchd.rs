@@ -131,8 +131,9 @@ pub fn bootstrap(service: &Service) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "launchctl could not start {}; see `log show --last 10m --predicate 'process == \"nett\"'`",
-            service.what
+            "launchctl could not start {}; see `{}`",
+            service.what,
+            crate::platform::macos::log_command("10m")
         ))
     }
 }

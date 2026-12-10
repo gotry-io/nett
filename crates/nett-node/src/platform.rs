@@ -136,6 +136,14 @@ pub mod macos {
     pub const LAUNCHCTL: &str = "/bin/launchctl";
     /// The launchd service that runs `nett daemon` (ADR 0013).
     pub const LABEL: &str = "io.gotry.nett";
+
+    /// The command that shows the service's log for the `last` period (`10m`, `1h`). The system log
+    /// names a process after the file its build first ran from on the machine, such as a downloaded
+    /// `nett-0.12.2-aarch64-apple-darwin`, not after the file it runs from now (design/userspace.md
+    /// section 6.3), so the command selects every name that begins with `nett`.
+    pub fn log_command(last: &str) -> String {
+        format!("log show --last {last} --predicate 'process BEGINSWITH \"nett\"'")
+    }
 }
 
 /// The most of a command's standard output nett reads (hard rule 14).

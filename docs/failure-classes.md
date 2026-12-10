@@ -336,6 +336,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A follower's path comes from WireGuard's current endpoint, and an endpoint that came in on the machine's obfuscated port shows as `direct_obfs`: the peer sends from the same address over plain and obfuscated UDP, so only the port the data plane records tells them apart (status.md section 6);
 - A command whose reader has gone ends quietly with success, a message that cannot be written leaves the exit status alone, and any other failure to write the output says why: the programs write through `nett_core::output`, and the workspace lints deny `println!` and its kin, which panic instead (architecture.md section 14.3);
 - A program the installed one runs through its open file names its process after the installed program, not after the file descriptor's number (release.md section 7);
+- The command nett gives for its log on macOS finds the service's lines whatever file the build first ran from on the machine, which the system log names the process after: it selects names beginning with `nett`, and every message that gives it takes it from one place (userspace.md section 6.3);
 - A live view whose terminal hung up, as when the screen or tmux session holding it closes without SIGHUP reaching it, ends with success: it reads the terminal itself, as crossterm's event reader reads an ended input in a loop it never leaves, and it skips ratatui's restoring and the terminal's drop, which report with `eprintln!` (top.md section 7).
 
 **Guards**
