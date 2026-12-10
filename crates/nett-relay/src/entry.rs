@@ -434,6 +434,61 @@ mod tests {
         });
     }
 
+    /// The public entry's clients are nett's own members, which retry: a connection over the bound
+    /// of those waiting to authenticate is closed as it is accepted, so its member learns at once,
+    /// and once one of them ends, a new one is taken (architecture.md section 13.2).
+    #[test]
+    fn a_connection_over_the_bound_is_closed_as_it_is_accepted() {
+        use tokio::io::AsyncReadExt as _;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
+            let listener = tls_listener("127.0.0.1:0".parse().expect("addr")).expect("listener");
+            let addr = listener.local_addr().expect("addr");
+            let ingress = TlsIngress {
+                listener,
+                acceptor: None,
+            };
+            let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(serve(ingress, handoff, async {
+                drop(stopped.await);
+            }));
+            // Connections that say nothing wait for their handshake; the entry counts each as it
+            // accepts it, in the order they arrived
+            let mut waiting = Vec::with_capacity(MAX_UNAUTHENTICATED);
+            for _ in 0..MAX_UNAUTHENTICATED {
+                waiting.push(TcpStream::connect(addr).await.expect("connect"));
+            }
+            let mut buf = [0u8; 1];
+            let mut over = TcpStream::connect(addr).await.expect("connect");
+            let read = tokio::time::timeout(Duration::from_secs(2), over.read(&mut buf)).await;
+            assert!(
+                matches!(read, Ok(Ok(0) | Err(_))),
+                "closed as it is accepted, well before the handshake's time limit: {read:?}"
+            );
+
+            drop(waiting.pop());
+            let mut taken = false;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut next = TcpStream::connect(addr).await.expect("connect");
+                let read =
+                    tokio::time::timeout(Duration::from_millis(300), next.read(&mut buf)).await;
+                if read.is_err() {
+                    taken = true;
+                    break;
+                }
+            }
+            assert!(taken, "a connection is taken once one of the waiting ends");
+            stop.send(()).expect("entry running");
+            server.await.expect("task").expect("serve");
+        });
+    }
+
     /// The mesh behind a member's TLS transport: it sends a relay probe to the transport's loopback
     /// port each time the transport asks for one, numbered from 0.
     struct ProbingMesh {

@@ -500,4 +500,6 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - `nett-mesh:a_service_started_with_launchds_limit_forwards_every_connection_its_bound_allows`
 - `nett-mesh:a_connection_beyond_the_bound_waits_until_one_closes`
+- `nett-relay:a_connection_over_the_bound_is_closed_as_it_is_accepted`
+- `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
 - `ci:Full flow of sudo nett install (needs root)` (the service launchd starts raises its limit)
