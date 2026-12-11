@@ -1,6 +1,6 @@
 //! Data plane thread (design/userspace.md section 4): uses `poll` to wait on the TUN, the WireGuard port,
-//! the obfuscated port and control commands at the same time; the sessions, peer table, connection table
-//! and obfuscation keys belong only to this thread. Control commands arrive through a bounded queue, and
+//! the obfuscated port, the UDP flows a smart gateway forwards and control commands at the same time;
+//! the sessions, peer table, connection table, flows and obfuscation keys belong only to this thread. Control commands arrive through a bounded queue, and
 //! the sender waits for the reply with a timeout; the engine's probes arrive through another, so this
 //! thread wraps those that go to an obfuscated port.
 
@@ -16,8 +16,11 @@ use nett_trust::keys::X25519PublicKey;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::Tun;
+use super::forward::Flows;
 use super::plane::{Action, Plane, UnknownPeer};
 use super::session::{Sessions, TIMER_TICK};
+use nett_core::prefix::IpPrefix;
+
 use crate::access::FilterSpec;
 use crate::dataplane::{
     DataPlaneError, ObfsSpec, PeerSpec, PeerStat, UdpPort, WgPortRecv, WgPortSend,
@@ -59,6 +62,10 @@ pub(super) enum Command {
     /// The obfuscation keys, and the obfuscated port's socket when it changes (`Some`): bound by the
     /// caller, so a port that cannot be bound is reported there.
     Obfs(ObfsSpec, Option<Option<UdpSocket>>, SyncSender<()>),
+    /// The advertised prefixes this machine forwards connections to (design/mesh.md section 10.2).
+    Forward(Vec<IpPrefix>, SyncSender<()>),
+    /// The forwarding port once it is bound, `None` while it is not.
+    ForwardPort(Option<u16>, SyncSender<()>),
     Shutdown,
 }
 
@@ -101,6 +108,7 @@ impl Worker {
             commands: rx,
             probes: probes_tx,
             probes_out: probes_out_rx,
+            flows: Flows::default(),
             #[cfg(target_os = "linux")]
             batch: Batch {
                 recv: super::mmsg::RecvBatch::new(),
@@ -239,6 +247,7 @@ struct Loop<S, T> {
     commands: Receiver<Command>,
     probes: SyncSender<(UdpPort, SocketAddr, Vec<u8>)>,
     probes_out: Receiver<(UdpPort, SocketAddr, Vec<u8>)>,
+    flows: Flows,
     /// Batched receive and send on Linux (design/userspace.md section 4).
     #[cfg(target_os = "linux")]
     batch: Batch,
@@ -258,6 +267,8 @@ struct Ready {
     udp: bool,
     tun: bool,
     obfs: bool,
+    /// The UDP flows with datagrams waiting.
+    flows: Vec<(SocketAddr, SocketAddr)>,
 }
 
 impl<S: Sessions, T: Tun> Loop<S, T> {
@@ -275,6 +286,7 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                     udp: true,
                     tun: true,
                     obfs: true,
+                    flows: Vec::new(),
                 }
             });
             if ready.commands && !self.commands_ready(&mut out) {
@@ -298,8 +310,14 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                 }
                 self.execute(&mut out);
             }
+            for key in &ready.flows {
+                self.receive_flow(key, &mut buf, now, &mut out);
+                self.execute(&mut out);
+            }
             if Instant::now() >= next_tick {
-                self.plane.tick(Instant::now(), &mut out);
+                let now = Instant::now();
+                self.plane.tick(now, &mut out);
+                self.flows.expire(now);
                 self.execute(&mut out);
                 next_tick = Instant::now() + TIMER_TICK;
             }
@@ -340,16 +358,48 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
         }
     }
 
+    /// Takes what came back on a UDP flow, at most [`BATCH`] datagrams.
+    fn receive_flow(
+        &mut self,
+        key: &(SocketAddr, SocketAddr),
+        buf: &mut [u8],
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let (member, target) = *key;
+        for _ in 0..BATCH {
+            let Some(socket) = self.flows.socket(key) else {
+                return;
+            };
+            match socket.recv(buf) {
+                Ok(len) => {
+                    self.flows.touch(key, now);
+                    self.plane.from_flow(member, target, &buf[..len], now, out);
+                }
+                // An ICMP error the target's network sent back is not forwarded
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Waits until any source is readable, for at most `wait`.
     fn wait(&self, wait: Duration) -> io::Result<Ready> {
-        let obfs = self.obfs.as_ref().map(|(s, _)| s.as_fd());
-        let mut fds = [
+        let mut fds = vec![
             PollFd::new(&self.wake, PollFlags::IN),
             PollFd::new(&self.socket, PollFlags::IN),
             PollFd::new(&self.tun, PollFlags::IN),
-            PollFd::from_borrowed_fd(obfs.unwrap_or(self.wake.as_fd()), PollFlags::IN),
         ];
-        let watched = if obfs.is_some() { 4 } else { 3 };
+        let obfs = self.obfs.as_ref().map(|(s, _)| s.as_fd());
+        if let Some(obfs) = obfs {
+            fds.push(PollFd::from_borrowed_fd(obfs, PollFlags::IN));
+        }
+        let first_flow = fds.len();
+        let mut keys = Vec::new();
+        for (key, socket) in self.flows.sockets() {
+            fds.push(PollFd::new(socket, PollFlags::IN));
+            keys.push(key);
+        }
         let timeout = Timespec::try_from(wait).unwrap_or(Timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -359,18 +409,25 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
             udp: false,
             tun: false,
             obfs: false,
+            flows: Vec::new(),
         };
-        match poll(&mut fds[..watched], Some(&timeout)) {
+        match poll(&mut fds, Some(&timeout)) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => return Ok(none),
             Err(e) => return Err(e.into()),
         }
-        let readable = |i: usize| i < watched && !fds[i].revents().is_empty();
+        let readable = |i: usize| fds.get(i).is_some_and(|fd| !fd.revents().is_empty());
         Ok(Ready {
             commands: readable(0),
             udp: readable(1),
             tun: readable(2),
-            obfs: readable(3),
+            obfs: obfs.is_some() && readable(3),
+            flows: keys
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| readable(first_flow + i))
+                .map(|(_, key)| key)
+                .collect(),
         })
     }
 
@@ -432,6 +489,15 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                     self.plane.set_obfs(&spec);
                     let _ = reply.send(());
                 }
+                Command::Forward(prefixes, reply) => {
+                    self.flows.retain(&prefixes);
+                    self.plane.set_forwarding(prefixes);
+                    let _ = reply.send(());
+                }
+                Command::ForwardPort(port, reply) => {
+                    self.plane.set_forward_port(port);
+                    let _ = reply.send(());
+                }
                 Command::Shutdown => return false,
             }
         }
@@ -485,6 +551,11 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                 Action::Probe { port, from, data } => {
                     let _ = self.probes.try_send((port, from, data));
                 }
+                Action::Forward {
+                    member,
+                    target,
+                    payload,
+                } => self.flows.send(member, target, &payload, Instant::now()),
             }
         }
         #[cfg(target_os = "linux")]

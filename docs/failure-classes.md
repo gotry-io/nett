@@ -492,13 +492,14 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: what a program's bounds let it hold at once (connections, sockets) is sized from the use it serves and fits in the limits the system and the service manager give its process, and a limit the program may raise itself is raised before the bound is needed rather than inherited from a default sized for other programs. At a full bound, a connection nett carries for another program waits for a place instead of being refused (hard rule 14).
 
-**Breaks when** a bound is sized on its own, or fails what arrives beyond it. launchd starts a service with 256 open files, so the nett daemon on macOS ran out of descriptors well before the connections its served ports allow, two descriptors each, and reset every connection beyond that unread: a web page that loads a hundred files at once through a served port failed to load. A bound that closes each connection beyond it fails the same way at a busier moment: the reverse proxy in front of the port answers the request with an error, where waiting only makes the page load more slowly.
+**Breaks when** a bound is sized on its own, or fails what arrives beyond it. launchd starts a service with 256 open files, so the nett daemon on macOS ran out of descriptors well before the connections its served ports allow, two descriptors each, and reset every connection beyond that unread: a web page that loads a hundred files at once through a served port failed to load. A bound that closes each connection beyond it fails the same way at a busier moment: the reverse proxy in front of the port answers the request with an error, where waiting only makes the page load more slowly. A queue in front of the bound that is shorter than it loses what the bound would hold: 1024 connections opened at once through a smart gateway, behind the standard library's listen queue of 128, left 83 of them connected on the member and absent on the gateway until the member closed them 30 seconds later.
 
 **Where it holds**
 
 - Each nett service raises its soft limit on open files to the hard limit when it starts, and knows what its bounds hold at once; a hard limit below that is listed as a problem by the nett daemon and logged as an error by nett-relay and the Hub (architecture.md section 13.2, status.md section 6).
 - Served ports forward 1024 connections at once, and one beyond waits until another closes; the relay's public entry and the Hub refuse a connection over their bound at once, since their clients are nett's own programs, which retry (architecture.md section 13.2).
-- The listen queue of a served port is as long as the bound, so a burst of handshakes the bound lets through waits in it; behind a shorter queue the system answers the burst with SYN cookies and drops a final ACK that finds the queue full, and the client stays connected to nothing until it sends again (architecture.md section 13.2).
+- A smart gateway without nftables forwards 1024 connections at once, within the same bound as served ports, and drops the first packet of one beyond, so the member's TCP sends it again until a place frees (mesh.md section 10.2).
+- The listen queue of a served port and of the forwarding port is as long as the bound, so a burst of handshakes the bound lets through waits in it; behind a shorter queue the system answers the burst with SYN cookies and drops a final ACK that finds the queue full, and the client stays connected to nothing until it sends again (architecture.md section 13.2).
 
 **Guards**
 
@@ -506,5 +507,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_connection_beyond_the_bound_waits_until_one_closes`
 - `nett-relay:a_connection_over_the_bound_is_closed_as_it_is_accepted`
 - `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
+- `nett-mesh:a_full_table_makes_new_connections_wait`
 - `nett-mesh:the_listen_queue_holds_as_many_handshakes_as_the_bound`
+- `lab:gateway-forwarding` (1100 connections at once through the gateway, each forwarded)
 - `ci:Full flow of sudo nett install (needs root)` (the service launchd starts raises its limit)

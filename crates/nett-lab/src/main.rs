@@ -89,6 +89,10 @@ const USAGE: &str = "usage:
   nett-lab run gateway --topology gateway.toml --nett <path/to/nett> --out <dir>
       (scenario 37: a smart gateway forwards what the rules allow to a LAN host that runs no nett)
       (WireGuard clients through a mobile gateway whose FORWARD chain drops, as Docker sets it)
+  nett-lab run gateway-forwarding --topology gateway-forwarding.toml --nett <path/to/nett> --out <dir> [--duration IDLE_SECONDS]
+      (scenario 38: a smart gateway without nftables, as on DSM, forwards connections; it then
+      rests IDLE_SECONDS, 600 by default, and its daemon's memory is measured against the idle
+      budget, which needs a release build; 0 leaves the measurement out)
   nett-lab down --topology <file.toml>
   nett-lab material --topology <real-machines.toml> --out <dir>   (lab B: configs for real machines)
 measurement helpers (started by the scenarios inside a node's network namespace):
@@ -96,9 +100,11 @@ measurement helpers (started by the scenarios inside a node's network namespace)
   nett-lab probe-recv --listen <addr:port> --out <file>
   nett-lab tcp-source --to <addr:port>
   nett-lab tcp-sink --listen <addr:port> --out <file>
-  nett-lab accept-log --listen <addr:port> --out <file>
+  nett-lab accept-log --listen <addr:port> --out <file> [--hold]   with --hold, each connection stays open until its peer closes it
   nett-lab connect --to <addr:port> --duration SECONDS
-  nett-lab dns-answer --listen <addr:port> --answer <ipv4>   answer every A query with <ipv4>
+  nett-lab closes --to <addr:port> --duration SECONDS        connects, then waits for the other end to close
+  nett-lab connect-many --to <addr:port> --count N --duration HOLD_SECONDS   N connections at once, each held HOLD_SECONDS
+  nett-lab dns-answer --listen <addr:port> --answer <ipv4> [--out <file>]   answer every A query with <ipv4>, logging who asked
   nett-lab resolve --to <addr:port> --name <name>            one A query: answer, rcode or no reply
   nett-lab bulk-send --to <addr:port> --bytes N
   nett-lab bulk-recv --listen <addr:port> --bytes N --out <file>
@@ -137,6 +143,7 @@ fn run() -> anyhow::Result<bool> {
     let mut userspace = Vec::new();
     let mut soak = None::<u64>;
     let (mut query_name, mut answer) = (None::<String>, None::<std::net::Ipv4Addr>);
+    let (mut hold, mut count) = (false, None::<usize>);
     while let Some(arg) = parser.next()? {
         match arg {
             Value(v) => words.push(v.string()?),
@@ -162,6 +169,8 @@ fn run() -> anyhow::Result<bool> {
             Long("soak") => soak = Some(parser.value()?.string()?.parse()?),
             Long("name") => query_name = Some(parser.value()?.string()?),
             Long("answer") => answer = Some(parser.value()?.string()?.parse()?),
+            Long("hold") => hold = true,
+            Long("count") => count = Some(parser.value()?.string()?.parse()?),
             Long("help") => {
                 outln!("{USAGE}");
                 return Ok(true);
@@ -184,16 +193,31 @@ fn run() -> anyhow::Result<bool> {
         }
         ["tcp-source"] => measure::tcp_source(to.context(USAGE)?).map(|()| true),
         ["accept-log"] => {
-            measure::accept_log(listen.context(USAGE)?, &out.context(USAGE)?).map(|()| true)
+            measure::accept_log(listen.context(USAGE)?, &out.context(USAGE)?, hold).map(|()| true)
         }
+        ["closes"] => measure::closes(
+            to.context(USAGE)?,
+            std::time::Duration::from_secs(duration_s),
+        )
+        .map(|()| true),
+        ["connect-many"] => measure::connect_many(
+            to.context(USAGE)?,
+            count.context(USAGE)?,
+            std::time::Duration::from_secs(duration_s),
+            scenario::PROMPT,
+        )
+        .map(|()| true),
         ["connect"] => measure::connect(
             to.context(USAGE)?,
             std::time::Duration::from_secs(duration_s),
         )
         .map(|()| true),
-        ["dns-answer"] => {
-            measure::dns_answer(listen.context(USAGE)?, answer.context(USAGE)?).map(|()| true)
-        }
+        ["dns-answer"] => measure::dns_answer(
+            listen.context(USAGE)?,
+            answer.context(USAGE)?,
+            out.as_deref(),
+        )
+        .map(|()| true),
         ["resolve"] => {
             measure::resolve(to.context(USAGE)?, &query_name.context(USAGE)?).map(|()| true)
         }
@@ -256,6 +280,12 @@ fn run() -> anyhow::Result<bool> {
                 "hub-restart" => scenario::hub_restart(&topology, &nett()?, &out, with_tailscale)?,
                 "devices" => scenario::devices(&topology, &nett()?, &out)?,
                 "gateway" => scenario::gateway(&topology, &nett()?, &out)?,
+                "gateway-forwarding" => scenario::gateway_forwarding(
+                    &topology,
+                    &nett()?,
+                    &out,
+                    std::time::Duration::from_secs(if duration_given { duration_s } else { 600 }),
+                )?,
                 "throughput" => {
                     scenario::throughput(&topology, &nett()?, &out, duration_s, rate_mbit)?
                 }

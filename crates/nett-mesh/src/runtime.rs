@@ -4,7 +4,8 @@
 //! one measurement).
 //!
 //! Served ports (design/mesh.md section 12.1) are listened on once the mesh interface is ready, and
-//! their connections are forwarded on the async runtime handed to [`Runtime::spawn`].
+//! their connections are forwarded on the async runtime handed to [`Runtime::spawn`]; so is a smart
+//! gateway's forwarding port, where its data plane forwards connections (section 10.2).
 //!
 //! Sockets: the probe port on the mesh address (sends and receives only packets that pass through the
 //! mesh interface); probes to TLS relays are sent from the mesh's own port to the transport's
@@ -52,6 +53,9 @@ const QUEUE: usize = 1024;
 /// Read timeout of the receive thread: used to periodically check whether it should exit.
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_DATAGRAM: usize = 2048;
+/// Attempts at binding the forwarding port on every mesh address: the port the system picks on the
+/// first address can be taken on another.
+const FORWARD_BINDS: usize = 8;
 
 enum Msg {
     /// A desired state, plus the party waiting for the apply result (design/status.md section 4.1).
@@ -141,6 +145,8 @@ impl Runtime {
                     names_sent: None,
                     served: crate::serve::Served::new(serve),
                     serve_failing: BTreeSet::new(),
+                    forward_port: None,
+                    forward_failing: false,
                     sockets_retry: None,
                 };
                 if let Some(short) = open_files {
@@ -431,6 +437,10 @@ struct Worker<D, E> {
     /// The ports forwarded to `127.0.0.1` now, and those that failed to bind and wait for a retry.
     served: crate::serve::Served,
     serve_failing: BTreeSet<ServedPort>,
+    /// The forwarding port while the forwarder listens on it (design/mesh.md section 10.2), and
+    /// whether binding it failed and waits for a retry.
+    forward_port: Option<u16>,
+    forward_failing: bool,
     /// After opening the probe sockets or the DNS responder failed: when to try again, and the wait
     /// that led there (doubling like the engine's retries).
     sockets_retry: Option<(Instant, Duration)>,
@@ -448,6 +458,7 @@ impl<D: DataPlane, E: EventSink> Worker<D, E> {
                 .is_none_or(|s| s.wg_port.port != interface.listen_port)
                 || (self.dns.is_none() && self.dns_port != 0)
                 || self.unserved().next().is_some()
+                || (self.forward_port.is_none() && self.engine.dataplane().redirects().is_some())
         })
     }
 
@@ -477,8 +488,26 @@ impl<D: DataPlane, E: EventSink> Worker<D, E> {
         }
     }
 
+    /// Closes the forwarding port once this machine no longer forwards connections to routes.
+    fn stop_forwarding(&mut self) {
+        if self.engine.dataplane().redirects().is_some() {
+            return;
+        }
+        if self.forward_port.take().is_some() {
+            self.served.stop_forwarding();
+            if let Err(e) = self.engine.dataplane_mut().redirect_to(None) {
+                tracing::warn!(error = %e, "telling the data plane the forwarding port is closed");
+            }
+            self.events.emit(Event::ForwardingStopped);
+        } else if self.forward_failing {
+            self.events.emit(Event::ForwardingStopped);
+        }
+        self.forward_failing = false;
+    }
+
     fn ensure_sockets(&mut self) {
         self.stop_unserved();
+        self.stop_forwarding();
         let Some(interface) = self.engine.interface() else {
             return;
         };
@@ -492,7 +521,9 @@ impl<D: DataPlane, E: EventSink> Worker<D, E> {
         let listen_port = interface.listen_port;
         let now = Instant::now();
         if self.sockets_retry.is_none_or(|(due, _)| now >= due) {
-            let failed = self.open_sockets(&addrs, listen_port) | self.open_served(&addrs, &mesh);
+            let failed = self.open_sockets(&addrs, listen_port)
+                | self.open_served(&addrs, &mesh)
+                | self.open_forwarding(&addrs);
             self.sockets_retry = failed.then(|| {
                 let delay = self
                     .sockets_retry
@@ -598,6 +629,79 @@ impl<D: DataPlane, E: EventSink> Worker<D, E> {
             }
         }
         failed
+    }
+
+    /// Listens on the forwarding port when the data plane forwards connections and the port is not
+    /// open yet; returns whether it failed. Until it is open, new connections to the routes are
+    /// dropped (design/mesh.md section 10.2).
+    fn open_forwarding(&mut self, addrs: &[IpAddr]) -> bool {
+        if self.forward_port.is_some() {
+            return false;
+        }
+        let Some(redirects) = self.engine.dataplane().redirects() else {
+            return false;
+        };
+        let started = self.listen_forwarding(addrs).and_then(|(port, listeners)| {
+            self.served
+                .forward(listeners, redirects)
+                .map_err(|e| format!("forwarding TCP port {port}: {e}"))?;
+            if let Err(e) = self.engine.dataplane_mut().redirect_to(Some(port)) {
+                self.served.stop_forwarding();
+                return Err(e.to_string());
+            }
+            Ok(port)
+        });
+        match started {
+            Ok(port) => {
+                self.forward_port = Some(port);
+                self.forward_failing = false;
+                self.events.emit(Event::Forwarding { port });
+                false
+            }
+            Err(reason) => {
+                self.forward_failing = true;
+                self.events.emit(Event::ForwardingUnavailable { reason });
+                true
+            }
+        }
+    }
+
+    /// Listens on one TCP port on every mesh address: the first address takes a port the system
+    /// picks, and the others the same port, tried again with another where one has it taken.
+    fn listen_forwarding(
+        &mut self,
+        addrs: &[IpAddr],
+    ) -> Result<(u16, Vec<std::net::TcpListener>), String> {
+        let dataplane = self.engine.dataplane_mut();
+        let mut reason = String::new();
+        for _ in 0..FORWARD_BINDS {
+            let mut port = 0;
+            let mut listeners = Vec::new();
+            for addr in addrs {
+                let at = SocketAddr::new(*addr, port);
+                match dataplane.listen_tunnel(at) {
+                    Ok(listener) => {
+                        if port == 0 {
+                            port = listener
+                                .local_addr()
+                                .map_err(|e| format!("reading the port bound on {at}: {e}"))?
+                                .port();
+                        }
+                        listeners.push(listener);
+                    }
+                    Err(e) if port != 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                        reason = format!("binding TCP {at}: {e}");
+                        listeners.clear();
+                        break;
+                    }
+                    Err(e) => return Err(format!("binding TCP {at}: {e}")),
+                }
+            }
+            if !listeners.is_empty() {
+                return Ok((port, listeners));
+            }
+        }
+        Err(reason)
     }
 
     /// Hands the names of the desired state in effect to the DNS responder and the data plane.

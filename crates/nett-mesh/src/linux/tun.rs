@@ -36,6 +36,15 @@ impl LinuxTun {
         })
     }
 
+    /// Leaves the kernel's nftables alone, as on a kernel without them: the lab stands a machine in
+    /// for DSM with it (design/prototype.md scenario 38).
+    #[cfg(feature = "lab")]
+    #[must_use]
+    pub fn without_netfilter(mut self) -> Self {
+        self.netfilter = false;
+        self
+    }
+
     fn configure_link(&mut self, spec: &InterfaceSpec) -> Result<(), DataPlaneError> {
         let link = rtnl::get_link(&mut self.route, &spec.name)
             .map_err(kernel("look up interface"))?
@@ -138,15 +147,12 @@ impl Platform for LinuxTun {
         super::filter::install_edge(edge).map_err(kernel("install edge address rules"))
     }
 
+    /// Without nftables (DSM), the data plane forwards connections (design/mesh.md section 10.2).
+    fn forwards_connections(&self) -> bool {
+        !self.netfilter
+    }
+
     fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
-        if !self.netfilter {
-            return match ingress {
-                None => Ok(()),
-                Some(_) => Err(DataPlaneError::Unsupported(
-                    "forwarding to advertised routes and for devices without nftables",
-                )),
-            };
-        }
         super::apply_ingress(ingress)
     }
 

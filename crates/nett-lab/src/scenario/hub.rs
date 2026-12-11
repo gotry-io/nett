@@ -123,6 +123,21 @@ impl<'a> HubLab<'a> {
         public: bool,
         userspace: bool,
     ) -> anyhow::Result<LabNode> {
+        self.join_with(lab, out, name, netns, public, userspace, &[])
+    }
+
+    /// [`Self::join`], with `extra` options for the daemon.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn join_with(
+        &self,
+        lab: &mut Lab,
+        out: &Path,
+        name: &str,
+        netns: &str,
+        public: bool,
+        userspace: bool,
+        extra: &[String],
+    ) -> anyhow::Result<LabNode> {
         let mut args = vec!["add", name, "--yes"];
         if public {
             args.push("--public");
@@ -159,7 +174,7 @@ impl<'a> HubLab<'a> {
             userspace,
         };
         // Joined: the daemon also connects to the Hub (ADR 0013)
-        lab.spawn(&node, self.nett)?;
+        lab.spawn_with(&node, self.nett, extra, &[])?;
         Ok(node)
     }
 

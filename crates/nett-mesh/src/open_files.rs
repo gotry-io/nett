@@ -11,11 +11,13 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 /// local sockets, the mesh interface and the files it reads.
 pub const RESERVE: u64 = 128;
 
-/// What the nett daemon's bounds hold at once: a served connection holds two descriptors (from the
-/// mesh and to `127.0.0.1`), a served port listens on IPv4 and IPv6, and a transport target holds its
-/// loopback port and its connection.
+/// What the nett daemon's bounds hold at once: a served or forwarded connection holds two
+/// descriptors (from the mesh and on to its destination), a served port and a smart gateway's
+/// forwarding port listen on IPv4 and IPv6, a UDP flow through the gateway holds its socket, and a
+/// transport target holds its loopback port and its connection.
 pub const DAEMON: u64 = 2 * crate::serve::MAX_CONNECTIONS as u64
-    + 2 * nett_trust::payload::MAX_SERVED_PORTS as u64
+    + 2 * (nett_trust::payload::MAX_SERVED_PORTS as u64 + 1)
+    + crate::userspace::forward::MAX_FLOWS as u64
     + 2 * crate::loopback::MAX_PORTS as u64
     + RESERVE;
 

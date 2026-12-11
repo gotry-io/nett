@@ -2,7 +2,7 @@
 //! few flags. Packets come from the tunnel or the TUN and are always validated as untrusted data (hard
 //! rule 13); those with a bad format return `None` and are dropped by the caller.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
@@ -22,6 +22,8 @@ pub enum Transport {
         dst_port: u16,
         syn: bool,
         ack: bool,
+        fin: bool,
+        rst: bool,
     },
     Udp {
         src_port: u16,
@@ -159,6 +161,8 @@ fn transport(protocol: u8, l4: &[u8], v6: bool) -> Transport {
                 dst_port,
                 syn: flags & 0x02 != 0,
                 ack: flags & 0x10 != 0,
+                fin: flags & 0x01 != 0,
+                rst: flags & 0x04 != 0,
             },
             _ => Transport::Other,
         },
@@ -283,6 +287,53 @@ pub fn fill_checksum(packet: &mut [u8]) {
     }
     let sum = transport_checksum(ip.src, ip.dst, protocol, segment, field);
     segment[field..field + 2].copy_from_slice(&sum.to_be_bytes());
+}
+
+/// Gives a TCP packet the source `src` and the destination `dst`, adjusting its checksums for the
+/// change (RFC 1624) as a router that translates addresses does, so the cost does not grow with the
+/// payload. Returns `false`, leaving the packet as it was, for a packet that is not TCP or whose TCP
+/// header does not follow the IP header directly (a fragment, IPv6 extension headers), or when the
+/// addresses are of another family than the packet's.
+pub fn rewrite_tcp(packet: &mut [u8], src: SocketAddr, dst: SocketAddr) -> bool {
+    let Some((at, PROTO_TCP)) = transport_at(packet) else {
+        return false;
+    };
+    let (addrs, len) = match (packet[0] >> 4, src.ip(), dst.ip()) {
+        (4, IpAddr::V4(_), IpAddr::V4(_)) => (12, 4),
+        (6, IpAddr::V6(_), IpAddr::V6(_)) => (8, 16),
+        _ => return false,
+    };
+    if packet.len() < at + 20 {
+        return false;
+    }
+    let octets = |ip: IpAddr| match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    let mut new_addrs = octets(src.ip());
+    new_addrs.extend(octets(dst.ip()));
+    let mut new_ports = src.port().to_be_bytes().to_vec();
+    new_ports.extend(dst.port().to_be_bytes());
+    let old_addrs = packet[addrs..addrs + 2 * len].to_vec();
+    let old_ports = packet[at..at + 4].to_vec();
+    // The addresses are in the IPv4 header's checksum and in TCP's pseudo-header
+    if len == 4 {
+        let sum = adjust(u16_at(packet, 10).unwrap_or(0), &old_addrs, &new_addrs);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    }
+    let sum = adjust(u16_at(packet, at + 16).unwrap_or(0), &old_addrs, &new_addrs);
+    let sum = adjust(sum, &old_ports, &new_ports);
+    packet[at + 16..at + 18].copy_from_slice(&sum.to_be_bytes());
+    packet[addrs..addrs + 2 * len].copy_from_slice(&new_addrs);
+    packet[at..at + 4].copy_from_slice(&new_ports);
+    true
+}
+
+/// A checksum over data whose 16-bit words `old` become `new`: RFC 1624 equation 3,
+/// HC' = ~(~HC + ~m + m').
+fn adjust(checksum: u16, old: &[u8], new: &[u8]) -> u16 {
+    let complement: Vec<u8> = old.iter().map(|b| !b).collect();
+    fold(add_words(add_words(u32::from(!checksum), &complement), new))
 }
 
 /// The UDP payload of a packet whose UDP header follows the IP header directly.
@@ -491,7 +542,9 @@ mod tests {
                     src_port: 40000,
                     dst_port: 22,
                     syn: true,
-                    ack: false
+                    ack: false,
+                    fin: false,
+                    rst: false,
                 }
             );
             let udp = parse(&build::udp(a, 5353, b, 53)).expect("udp");
@@ -559,6 +612,73 @@ mod tests {
         short.truncate(30);
         short[2..4].copy_from_slice(&30u16.to_be_bytes());
         assert_eq!(parse(&short).expect("ip").transport, Transport::Other);
+    }
+
+    /// The TCP checksum `packet` carries, and the one computed over it from scratch.
+    fn tcp_sums(packet: &[u8]) -> (u16, u16) {
+        let (at, _) = transport_at(packet).expect("tcp");
+        let carried = u16::from_be_bytes([packet[at + 16], packet[at + 17]]);
+        let mut whole = packet.to_vec();
+        fill_checksum(&mut whole);
+        (
+            carried,
+            u16::from_be_bytes([whole[at + 16], whole[at + 17]]),
+        )
+    }
+
+    #[test]
+    fn rewriting_tcp_addresses_keeps_the_checksums_right() {
+        for (a, b, c, d) in [
+            ("100.88.0.2", "192.0.2.50", "100.88.0.1", "100.88.0.2"),
+            ("fd00:88::2", "2001:db8::50", "fd00:88::1", "fd00:88::2"),
+        ] {
+            let mut packet = build::tcp(ip(a), 40000, ip(b), 8080, 0x18);
+            packet.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n!");
+            let total = u16::try_from(packet.len()).expect("len");
+            if ip(a).is_ipv4() {
+                packet[2..4].copy_from_slice(&total.to_be_bytes());
+                packet[10..12].copy_from_slice(&[0, 0]);
+                let sum = fold(add_words(0, &packet[..20]));
+                packet[10..12].copy_from_slice(&sum.to_be_bytes());
+            } else {
+                packet[4..6].copy_from_slice(&(total - 40).to_be_bytes());
+            }
+            fill_checksum(&mut packet);
+            let to = SocketAddr::new(ip(c), 61000);
+            let from = SocketAddr::new(ip(d), 1024);
+            assert!(rewrite_tcp(&mut packet, from, to));
+            let parsed = parse(&packet).expect("parses");
+            assert_eq!((parsed.src, parsed.dst), (ip(d), ip(c)));
+            assert!(matches!(
+                parsed.transport,
+                Transport::Tcp {
+                    src_port: 1024,
+                    dst_port: 61000,
+                    ..
+                }
+            ));
+            let (carried, computed) = tcp_sums(&packet);
+            assert_eq!(carried, computed, "{a}");
+            if ip(a).is_ipv4() {
+                assert_eq!(fold(add_words(0, &packet[..20])), 0, "IPv4 header checksum");
+            }
+        }
+    }
+
+    #[test]
+    fn only_whole_tcp_packets_of_the_same_family_are_rewritten() {
+        let v4 = |s: &str| SocketAddr::new(ip(s), 1);
+        let mut udp = build::udp(ip("100.88.0.2"), 1, ip("192.0.2.50"), 2);
+        assert!(!rewrite_tcp(&mut udp, v4("100.88.0.2"), v4("100.88.0.1")));
+        let mut tcp = build::tcp(ip("100.88.0.2"), 1, ip("192.0.2.50"), 2, 0x02);
+        let before = tcp.clone();
+        let v6 = SocketAddr::new(ip("fd00:88::1"), 1);
+        assert!(!rewrite_tcp(&mut tcp, v6, v6));
+        // A first fragment: more fragments follow
+        tcp[6] = 0x20;
+        assert!(!rewrite_tcp(&mut tcp, v4("100.88.0.2"), v4("100.88.0.1")));
+        tcp[6] = 0;
+        assert_eq!(tcp, before);
     }
 
     #[test]

@@ -2,10 +2,15 @@
 //! mesh addresses on a port its signed node policy serves are forwarded unchanged to the same port on
 //! `127.0.0.1`, for services that listen only on loopback. The access rules have already decided who
 //! may connect; this side makes sure that only connections that came through the mesh reach loopback.
+//!
+//! The forwarding port of a smart gateway without nftables (design/mesh.md section 10.2, ADR 0033)
+//! takes the connections the data plane redirected there and connects each to its original
+//! destination, with the same bounds: its connections and the served ones share one bound.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +21,11 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-/// Forwarded connections at once on this machine, over all served ports. A new connection beyond it
-/// waits until one closes: the browsers and proxies on the other end take a closed connection as a
-/// failed request (architecture.md section 13.2).
+use crate::userspace::forward::Redirects;
+
+/// Forwarded connections at once on this machine, over all served ports and the forwarding port. A
+/// new connection beyond it waits until one closes: the browsers and proxies on the other end take a
+/// closed connection as a failed request (architecture.md section 13.2).
 pub const MAX_CONNECTIONS: usize = 1024;
 /// The listen queue of each port, as long as the bound, so the system holds every handshake the
 /// bound lets through. Beyond a shorter queue the system answers a burst with SYN cookies and drops
@@ -32,7 +39,8 @@ const BACKLOG: i32 = 1024;
 const _: () = assert!(BACKLOG as usize == MAX_CONNECTIONS);
 /// Buffer in each direction of a forwarded connection.
 const BUFFER: usize = 8 * 1024;
-/// How long connecting to the service may take, as in Tailscale's `tailscale serve`.
+/// How long connecting to the service or the destination may take, as in Tailscale's `tailscale
+/// serve`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// TCP keepalive on both sides: a connection whose peer has gone closes after the idle time plus
 /// the lost probes, about 90 seconds; one whose peers are still there stays open however long it is
@@ -51,6 +59,8 @@ pub struct Served {
     handle: Handle,
     permits: Arc<Semaphore>,
     ports: BTreeMap<ServedPort, Vec<JoinHandle<()>>>,
+    /// The forwarding port's listeners, while this machine forwards connections to its routes.
+    forwarding: Vec<JoinHandle<()>>,
 }
 
 impl Served {
@@ -59,6 +69,7 @@ impl Served {
             handle,
             permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             ports: BTreeMap::new(),
+            forwarding: Vec::new(),
         }
     }
 
@@ -80,20 +91,53 @@ impl Served {
             .into_iter()
             .map(listening)
             .collect::<io::Result<Vec<_>>>()?;
-        let tasks = listeners
-            .into_iter()
-            .map(|listener| {
-                self.handle.spawn(accept(
-                    listener,
-                    port.port,
-                    mesh.to_vec(),
-                    Arc::clone(&self.permits),
-                ))
-            })
-            .collect();
+        let target = Target::Served {
+            port: port.port,
+            mesh: mesh.to_vec(),
+        };
+        let tasks = self.spawn(listeners, &target);
         self.stop(port);
         self.ports.insert(port, tasks);
         Ok(())
+    }
+
+    /// Starts the forwarding port from `listeners`, bound to the mesh addresses on the mesh
+    /// interface: a connection the data plane recorded in `redirects` is connected to its original
+    /// destination, and any other is closed at once. TCP keepalive is set on the listeners, so the
+    /// connections they accept have it from the start, even those waiting for a place.
+    pub fn forward(
+        &mut self,
+        listeners: Vec<std::net::TcpListener>,
+        redirects: Arc<Redirects>,
+    ) -> io::Result<()> {
+        let _runtime = self.handle.enter();
+        let listeners = listeners
+            .into_iter()
+            .map(|l| {
+                keepalive(&l)?;
+                listening(l)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        self.stop_forwarding();
+        self.forwarding = self.spawn(listeners, &Target::Redirected(redirects));
+        Ok(())
+    }
+
+    /// Stops the forwarding port and closes its connections.
+    pub fn stop_forwarding(&mut self) {
+        for task in self.forwarding.drain(..) {
+            task.abort();
+        }
+    }
+
+    fn spawn(&self, listeners: Vec<TcpListener>, target: &Target) -> Vec<JoinHandle<()>> {
+        listeners
+            .into_iter()
+            .map(|listener| {
+                self.handle
+                    .spawn(accept(listener, target.clone(), Arc::clone(&self.permits)))
+            })
+            .collect()
     }
 
     /// Stops forwarding `port` and closes its connections.
@@ -106,8 +150,29 @@ impl Served {
 
 impl Drop for Served {
     fn drop(&mut self) {
-        for task in self.ports.values().flatten() {
+        for task in self.ports.values().flatten().chain(&self.forwarding) {
             task.abort();
+        }
+    }
+}
+
+/// Where a listener's connections go.
+#[derive(Clone)]
+enum Target {
+    /// A port the node policy serves: the same port on `127.0.0.1`, for peers in the mesh prefixes.
+    Served { port: u16, mesh: Vec<IpPrefix> },
+    /// The forwarding port: the original destination of a connection the data plane redirected.
+    Redirected(Arc<Redirects>),
+}
+
+impl Target {
+    /// Where the connection from `peer` goes; `None` closes it at once.
+    fn of(&self, peer: SocketAddr) -> Option<SocketAddr> {
+        match self {
+            Self::Served { port, mesh } => {
+                from_mesh(peer.ip(), mesh).then_some(SocketAddr::from((Ipv4Addr::LOCALHOST, *port)))
+            }
+            Self::Redirected(redirects) => redirects.destination(peer),
         }
     }
 }
@@ -116,29 +181,30 @@ impl Drop for Served {
 /// listener closes them too. A connection that finds the bound full waits for a place, and the
 /// listener accepts nothing more meanwhile: the next connections wait in the listen queue, and
 /// beyond the queue the system drops their handshake for the client to send again.
-async fn accept(listener: TcpListener, port: u16, mesh: Vec<IpPrefix>, permits: Arc<Semaphore>) {
+async fn accept(listener: TcpListener, target: Target, permits: Arc<Semaphore>) {
+    let port = listener.local_addr().map_or(0, |a| a.port());
     let mut connections = JoinSet::new();
     let mut reported = None::<tokio::time::Instant>;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
-                    if !from_mesh(peer.ip(), &mesh) {
-                        tracing::debug!(%peer, port, "closed a connection to a served port from outside the mesh");
+                    let Some(to) = target.of(peer) else {
+                        tracing::debug!(%peer, port, "closed a connection that is not to be forwarded");
                         continue;
-                    }
+                    };
                     let permit = match Arc::clone(&permits).try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => {
                             if reported.is_none_or(|at| at.elapsed() >= FULL_REPORT) {
-                                tracing::warn!(port, limit = MAX_CONNECTIONS, "served connections at their bound: new ones wait until one closes");
+                                tracing::warn!(port, limit = MAX_CONNECTIONS, "forwarded connections at their bound: new ones wait until one closes");
                                 reported = Some(tokio::time::Instant::now());
                             }
                             place(&permits, &mut connections).await
                         }
                     };
                     connections.spawn(async move {
-                        forward(stream, peer, port).await;
+                        forward(stream, peer, to).await;
                         drop(permit);
                     });
                 }
@@ -175,18 +241,17 @@ fn from_mesh(peer: IpAddr, mesh: &[IpPrefix]) -> bool {
     mesh.iter().any(|p| p.contains(peer))
 }
 
-/// Copies one connection to the service on `127.0.0.1` and back until either side closes it.
-async fn forward(mut inbound: TcpStream, peer: SocketAddr, port: u16) {
-    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+/// Copies one connection to `target` and back until either side closes it.
+async fn forward(mut inbound: TcpStream, peer: SocketAddr, target: SocketAddr) {
     let mut outbound = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target)).await
     {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
-            tracing::debug!(%peer, port, %error, "the served service did not take the connection");
+            tracing::debug!(%peer, %target, %error, "the destination did not take the connection");
             return;
         }
         Err(_) => {
-            tracing::debug!(%peer, port, "the served service did not answer within 10 seconds");
+            tracing::debug!(%peer, %target, "the destination did not answer within 10 seconds");
             return;
         }
     };
@@ -209,12 +274,12 @@ fn listening(listener: std::net::TcpListener) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
-fn keepalive(stream: &TcpStream) -> io::Result<()> {
+fn keepalive(socket: impl AsFd) -> io::Result<()> {
     use rustix::net::sockopt;
-    sockopt::set_socket_keepalive(stream, true)?;
-    sockopt::set_tcp_keepidle(stream, KEEPALIVE_IDLE)?;
-    sockopt::set_tcp_keepintvl(stream, KEEPALIVE_INTERVAL)?;
-    sockopt::set_tcp_keepcnt(stream, KEEPALIVE_PROBES)?;
+    sockopt::set_socket_keepalive(&socket, true)?;
+    sockopt::set_tcp_keepidle(&socket, KEEPALIVE_IDLE)?;
+    sockopt::set_tcp_keepintvl(&socket, KEEPALIVE_INTERVAL)?;
+    sockopt::set_tcp_keepcnt(&socket, KEEPALIVE_PROBES)?;
     Ok(())
 }
 
@@ -345,7 +410,11 @@ mod tests {
         listener.set_nonblocking(true).expect("nonblocking");
         let listener = TcpListener::from_std(listener).expect("listener");
         let permits = Arc::new(Semaphore::new(1));
-        let _accepting = tokio::spawn(accept(listener, port, loopback_prefix(), permits));
+        let target = Target::Served {
+            port,
+            mesh: loopback_prefix(),
+        };
+        let _accepting = tokio::spawn(accept(listener, target, permits));
 
         let mut first = TcpStream::connect(front).await.expect("first");
         first.write_all(b"abc").await.expect("first request");
@@ -371,6 +440,52 @@ mod tests {
             .expect("second answered once the first closed")
             .expect("second read");
         assert_eq!(&reply, b"zyx");
+    }
+
+    /// The forwarding port takes only a connection the data plane redirected, and connects it to
+    /// the destination it recorded (design/mesh.md section 10.2).
+    #[tokio::test]
+    async fn the_forwarding_port_connects_only_recorded_connections_to_their_destination() {
+        use crate::userspace::forward::Flags;
+        let (port, _service) = service().await;
+        let (listener, front) = front();
+        let redirects = Arc::new(Redirects::default());
+        let mut served = Served::new(Handle::current());
+        served
+            .forward(vec![listener], Arc::clone(&redirects))
+            .expect("started");
+
+        // The data plane gives the connection a source port; the client takes it, as the
+        // redirected packets carry it (the first free one where a port is in use here)
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let syn = Flags {
+            syn: true,
+            ..Flags::default()
+        };
+        let client = (40000..40016)
+            .find_map(|member_port| {
+                let member = SocketAddr::from((Ipv4Addr::LOCALHOST, member_port));
+                let mapped =
+                    redirects.inbound(member, target, syn, std::time::Instant::now(), || true)?;
+                let socket = tokio::net::TcpSocket::new_v4().ok()?;
+                socket
+                    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, mapped)))
+                    .ok()?;
+                Some(socket)
+            })
+            .expect("a recorded port to connect from");
+        let mut client = client.connect(front).await.expect("accepted");
+        client.write_all(b"abc").await.expect("request");
+        let mut reply = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+            .await
+            .expect("answered")
+            .expect("read");
+        assert_eq!(&reply, b"cba");
+
+        // From a port the data plane did not record: closed before anything is copied
+        assert!(round_trip(front).await.is_err());
+        served.stop_forwarding();
     }
 
     #[test]

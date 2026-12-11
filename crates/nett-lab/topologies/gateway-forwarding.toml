@@ -1,0 +1,25 @@
+# Scenario 38, a smart gateway without nftables (design/mesh.md section 10.2): h runs the Hub and
+# the site; g is behind the home router, whose LAN also holds a host that runs no nett (added by the
+# scenario), and its daemon leaves the kernel's nftables alone, as on DSM; m is a public member.
+# The access rules and routes are set with `nett site` commands in the scenario.
+
+[mesh]
+ipv4 = "100.88.0.0/16"
+ipv6 = "fd00:88::/48"
+
+[[node]]
+name = "h"
+reachability = "public"
+
+[[node]]
+name = "g"
+reachability = "dial-only"
+behind = "home"
+
+[[node]]
+name = "m"
+reachability = "public"
+
+[[router]]
+name = "home"
+nat = "cone"

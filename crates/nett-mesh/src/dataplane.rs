@@ -3,12 +3,14 @@
 //! The core logic operates on the data plane only through this interface; tests use a stand-in.
 
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use nett_trust::keys::X25519PublicKey;
 
 use crate::access::{EdgeSpec, FilterSpec, IngressSpec};
 use crate::key::PrivateKey;
+use crate::userspace::forward::Redirects;
 use nett_core::prefix::IpPrefix;
 
 /// The MTU of `nett0` is fixed at 1280 (design/mesh.md section 4).
@@ -221,6 +223,19 @@ pub trait DataPlane: Send {
     /// Returns an error when forwarding is not enabled or the system drops it (the rules are installed
     /// as usual).
     fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError>;
+
+    /// The connections this data plane redirects to the forwarding port, while it forwards
+    /// connections to the routes this machine advertises instead of packets (design/mesh.md section
+    /// 10.2): the forwarder listening on that port looks each one up as it accepts it.
+    fn redirects(&self) -> Option<Arc<Redirects>> {
+        None
+    }
+
+    /// The forwarding port once it is bound on the mesh addresses; `None` while it is not, and new
+    /// connections to the routes are then dropped.
+    fn redirect_to(&mut self, _port: Option<u16>) -> Result<(), DataPlaneError> {
+        Ok(())
+    }
 
     /// Whether this machine forwards IPv6, where the data plane can tell: a mobile gateway that does not
     /// carries its devices' IPv4 traffic only.

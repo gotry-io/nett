@@ -93,6 +93,19 @@ pub enum Event {
     ServeStopped {
         port: u16,
     },
+    /// This smart gateway forwards connections to its routes through `port` on the mesh addresses
+    /// (design/mesh.md section 10.2).
+    Forwarding {
+        port: u16,
+    },
+    /// The forwarding port could not be bound: new connections to the routes are dropped until it
+    /// is, tried again like the DNS responder.
+    ForwardingUnavailable {
+        reason: String,
+    },
+    /// This machine no longer forwards connections to routes: the port and its connections are
+    /// closed.
+    ForwardingStopped,
     /// The limit on open files stays below what the daemon's bounds hold at once, under a hard limit
     /// that low (architecture.md section 13.2).
     OpenFilesShort {
@@ -243,6 +256,15 @@ pub fn log_event(event: &Event) {
             tracing::warn!(port, %reason, "a served port is not forwarded")
         }
         Event::ServeStopped { port } => tracing::info!(port, "stopped serving the port"),
+        Event::Forwarding { port } => {
+            tracing::info!(port, "forwarding connections to the advertised routes")
+        }
+        Event::ForwardingUnavailable { reason } => {
+            tracing::warn!(%reason, "connections to the advertised routes are not forwarded")
+        }
+        Event::ForwardingStopped => {
+            tracing::info!("stopped forwarding connections to advertised routes")
+        }
         Event::OpenFilesShort { limit, need } => tracing::error!(
             "{}",
             crate::open_files::Shortfall {

@@ -69,6 +69,9 @@ struct LabArgs {
     clock_trusted: Option<bool>,
     /// Uses the userspace data plane instead of kernel WireGuard (design/userspace.md section 8).
     userspace: bool,
+    /// Uses the userspace data plane as on a kernel without nftables, as on DSM (design/prototype.md
+    /// scenario 38).
+    without_nftables: bool,
 }
 
 pub const USAGE: &str = "usage: nett daemon --dir <directory> [--socket <path>]\n\n\
@@ -79,7 +82,7 @@ pub const KEYS_USAGE: &str = "usage: nett keys --dir <directory>\n\n\
 Existing keys are kept and the same line is printed again. On macOS, `sudo nett install` does this.";
 #[cfg(feature = "lab")]
 const LAB_USAGE: &str = "lab options: [--events <events.jsonl>] [--clock-offset-ms <ms>] \
-[--clock-trusted <yes|no>] [--userspace]";
+[--clock-trusted <yes|no>] [--userspace] [--without-nftables]";
 
 fn parse(mut parser: lexopt::Parser) -> anyhow::Result<Args> {
     let mut dir = None;
@@ -121,6 +124,10 @@ fn parse_lab(lab: &mut LabArgs, name: &str, parser: &mut lexopt::Parser) -> anyh
     match name {
         "events" => lab.events = Some(PathBuf::from(parser.value()?)),
         "userspace" => lab.userspace = true,
+        "without-nftables" => {
+            lab.userspace = true;
+            lab.without_nftables = true;
+        }
         "clock-offset-ms" => lab.clock_offset_ms = parser.value()?.parse()?,
         "clock-trusted" => {
             lab.clock_trusted = Some(match parser.value()?.string()?.as_str() {
@@ -408,6 +415,12 @@ pub fn run(parser: lexopt::Parser) -> anyhow::Result<()> {
         None => {
             use nett_mesh::userspace::Platform as _;
             let tun = LinuxTun::open()?;
+            #[cfg(feature = "lab")]
+            let tun = if args.lab.without_nftables {
+                tun.without_netfilter()
+            } else {
+                tun
+            };
             // Taken for the obfuscated port where kernel WireGuard is there to go back to
             let for_obfs = obfs && !userspace && tun.netfilter();
             let engine = Engine::new(node_id, key, UserspaceDataPlane::new(tun))

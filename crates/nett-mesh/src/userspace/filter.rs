@@ -119,8 +119,9 @@ impl Filter {
             .retain(|_, seen| now.saturating_duration_since(*seen) < FLOW_IDLE);
     }
 
-    /// In rule order, the first matching rule decides; reject when none match.
-    fn allowed(&self, ip: &Ip) -> bool {
+    /// Whether the rules allow a new connection, or a datagram, with these addresses and port: in
+    /// rule order, the first matching rule decides; reject when none match.
+    pub fn allowed(&self, ip: &Ip) -> bool {
         self.rules
             .rules
             .iter()

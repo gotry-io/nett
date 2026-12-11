@@ -481,6 +481,9 @@ pub(crate) fn problem_text(p: &Problem) -> String {
         ProblemKind::AccessRulesRejected => format!("access rules rejected: {reason}"),
         ProblemKind::Names => format!("names under nett.internal do not resolve: {reason}"),
         ProblemKind::Serve => format!("a served port is not forwarded: {reason}"),
+        ProblemKind::Forwarding => {
+            format!("connections to the advertised routes are not forwarded: {reason}")
+        }
         ProblemKind::OpenFiles => reason.clone(),
         ProblemKind::RoutesRejected => match &p.node {
             Some(node) => format!("routes of {} rejected: {reason}", node_label(node)),

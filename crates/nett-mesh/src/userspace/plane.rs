@@ -7,16 +7,23 @@
 //! Outbound: TUN -> longest prefix match of the destination address to a peer -> record the connection ->
 //! encrypt -> the peer's current endpoint, wrapped where it is obfuscated. A packet that fails any step
 //! is dropped with no response.
+//!
+//! A smart gateway without the kernel's netfilter forwards connections to its advertised prefixes
+//! instead (design/mesh.md section 10.2): after the filter, a TCP connection is redirected to the
+//! forwarding port and its replies translated back ([`super::forward::Redirects`]), and a UDP
+//! datagram goes out through its flow's socket ([`Action::Forward`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nett_core::prefix::IpPrefix;
 use nett_trust::keys::X25519PublicKey;
 
 use super::filter::Filter;
-use super::packet;
+use super::forward::{Flags, Redirects};
+use super::packet::{self, Transport};
 use super::session::{Output, Sessions};
 use crate::access::FilterSpec;
 use crate::config::{ObfsPadding, ObfsSecret};
@@ -96,6 +103,13 @@ pub enum Action {
         port: UdpPort,
         from: SocketAddr,
         data: Vec<u8>,
+    },
+    /// Send `payload` from `member` on to `target` through the flow's socket (design/mesh.md
+    /// section 10.2).
+    Forward {
+        member: SocketAddr,
+        target: SocketAddr,
+        payload: Vec<u8>,
     },
 }
 
@@ -192,6 +206,12 @@ pub struct Plane<S> {
     rng: ring::rand::SystemRandom,
     /// Reused for what a datagram opens to.
     opened: Vec<u8>,
+    /// The prefixes this machine forwards connections to, without the kernel's netfilter.
+    forwarding: Vec<IpPrefix>,
+    /// The forwarding port, while it is bound: without it new TCP connections to the prefixes are
+    /// dropped.
+    forward_port: Option<u16>,
+    redirects: Arc<Redirects>,
 }
 
 impl<S: Sessions> Plane<S> {
@@ -209,7 +229,28 @@ impl<S: Sessions> Plane<S> {
             peer_obfs: HashMap::new(),
             rng: ring::rand::SystemRandom::new(),
             opened: Vec::new(),
+            forwarding: Vec::new(),
+            forward_port: None,
+            redirects: Arc::default(),
         }
+    }
+
+    /// The connections redirected to the forwarding port, for the forwarder to look up.
+    pub fn redirects(&self) -> Arc<Redirects> {
+        Arc::clone(&self.redirects)
+    }
+
+    /// The advertised prefixes to forward connections to (design/mesh.md section 10.2), replacing
+    /// the previous ones: connections to a prefix no longer among them are forgotten at once.
+    pub fn set_forwarding(&mut self, prefixes: Vec<IpPrefix>) {
+        self.redirects.retain(&prefixes);
+        self.forwarding = prefixes;
+    }
+
+    /// The forwarding port on this machine's mesh addresses once it is bound, `None` while it is
+    /// not.
+    pub fn set_forward_port(&mut self, port: Option<u16>) {
+        self.forward_port = port;
     }
 
     /// This machine's obfuscated port and the peers' ports (design/userspace.md section 4.1). A peer
@@ -458,6 +499,13 @@ impl<S: Sessions> Plane<S> {
         let Some(ip) = packet::parse(packet) else {
             return;
         };
+        if let (Some(port), Transport::Tcp { src_port, .. }) = (self.forward_port, ip.transport)
+            && src_port == port
+            && self.local.contains(&ip.src)
+        {
+            self.forward_out(packet, &ip, now, out);
+            return;
+        }
         // macOS routes this machine's own mesh address into the utun (design/userspace.md section 4):
         // a DNS query is answered here, anything else is handed back with its checksum filled in
         if self.local.contains(&ip.dst) {
@@ -495,6 +543,34 @@ impl<S: Sessions> Plane<S> {
         self.sessions.tick(&mut outputs);
         self.apply(outputs, now, out);
         self.filter.expire(now);
+        self.redirects.expire(now);
+    }
+
+    /// A datagram that came back on a UDP flow through this smart gateway: it goes to the member as
+    /// from the target it sent to.
+    pub fn from_flow(
+        &mut self,
+        member: SocketAddr,
+        target: SocketAddr,
+        payload: &[u8],
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(packet) = packet::udp(
+            target.ip(),
+            target.port(),
+            member.ip(),
+            member.port(),
+            payload,
+        ) else {
+            return;
+        };
+        let Some(key) = self.route(member.ip()) else {
+            return;
+        };
+        let mut outputs = Vec::new();
+        self.sessions.send(&key, &packet, &mut outputs);
+        self.apply(outputs, now, out);
     }
 
     fn apply(&mut self, outputs: Vec<Output>, now: Instant, out: &mut Vec<Action>) {
@@ -588,11 +664,115 @@ impl<S: Sessions> Plane<S> {
         }
         // With the kernel's netfilter, the kernel filters what is for this machine and forwards the
         // rest (Edge, advertised routes, devices), as on kernel WireGuard
-        if !self.netfilter && (!self.local.contains(&ip.dst) || !self.filter.inbound(&ip, now)) {
-            return;
+        if !self.netfilter {
+            if !self.local.contains(&ip.dst) {
+                if self.forwarding.iter().any(|p| p.contains(ip.dst)) {
+                    self.forward_in(packet, &ip, now, out);
+                }
+                return;
+            }
+            // Only the data plane's own redirects reach the forwarding port (hard rule 2)
+            let to_forwarder = matches!(
+                (self.forward_port, ip.transport),
+                (Some(port), Transport::Tcp { dst_port, .. }) if dst_port == port
+            );
+            if to_forwarder || !self.filter.inbound(&ip, now) {
+                return;
+            }
         }
         packet.truncate(ip.len);
         out.push(Action::Tun(packet));
+    }
+
+    /// A packet from a member to an advertised prefix, its source already checked: the rules decide
+    /// on its original addresses and port, then a TCP connection is redirected to the forwarding
+    /// port and a UDP datagram goes out through its flow. ICMP and fragments are not forwarded.
+    fn forward_in(
+        &mut self,
+        mut packet: Vec<u8>,
+        ip: &packet::Ip,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        match ip.transport {
+            Transport::Tcp {
+                src_port,
+                dst_port,
+                syn,
+                ack,
+                fin,
+                rst,
+            } => {
+                let Some(port) = self.forward_port else {
+                    return;
+                };
+                let Some(local) = self.local.iter().find(|a| a.is_ipv4() == ip.dst.is_ipv4())
+                else {
+                    return;
+                };
+                let local = SocketAddr::new(*local, port);
+                let member = SocketAddr::new(ip.src, src_port);
+                let target = SocketAddr::new(ip.dst, dst_port);
+                let flags = Flags { syn, ack, fin, rst };
+                let filter = &self.filter;
+                let Some(mapped) = self
+                    .redirects
+                    .inbound(member, target, flags, now, || filter.allowed(ip))
+                else {
+                    return;
+                };
+                packet.truncate(ip.len);
+                if packet::rewrite_tcp(&mut packet, SocketAddr::new(ip.src, mapped), local) {
+                    out.push(Action::Tun(packet));
+                }
+            }
+            Transport::Udp { src_port, dst_port } => {
+                // Each datagram is matched, as the in-process filter matches what a member sends
+                // to this machine
+                if !self.filter.allowed(ip) {
+                    return;
+                }
+                if let Some(payload) = packet::udp_payload(&packet, ip) {
+                    out.push(Action::Forward {
+                        member: SocketAddr::new(ip.src, src_port),
+                        target: SocketAddr::new(ip.dst, dst_port),
+                        payload: payload.to_vec(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A packet this machine's TCP sends from the forwarding port: it goes to the member as from
+    /// the target of its connection, and without a recorded connection it is dropped.
+    fn forward_out(&mut self, packet: &[u8], ip: &packet::Ip, now: Instant, out: &mut Vec<Action>) {
+        let Transport::Tcp {
+            dst_port,
+            syn,
+            ack,
+            fin,
+            rst,
+            ..
+        } = ip.transport
+        else {
+            return;
+        };
+        let flags = Flags { syn, ack, fin, rst };
+        let Some((target, member_port)) = self.redirects.outbound(ip.dst, dst_port, flags, now)
+        else {
+            return;
+        };
+        let mut packet = packet[..ip.len].to_vec();
+        if !packet::rewrite_tcp(&mut packet, target, SocketAddr::new(ip.dst, member_port)) {
+            return;
+        }
+        let Some(key) = self.route(ip.dst) else {
+            return;
+        };
+        let mut outputs = Vec::new();
+        self.sessions.send(&key, &packet, &mut outputs);
+        self.apply(outputs, now, out);
     }
 }
 
@@ -767,6 +947,219 @@ mod tests {
         let out = send(&mut b, &reply);
         let (_, at_a) = exchange(&mut b, &mut a, out);
         assert_eq!(at_a, [reply]);
+    }
+
+    /// The forwarding port in the tests.
+    const FORWARD_PORT: u16 = 41000;
+
+    fn lan_host() -> IpAddr {
+        ip("192.0.2.50")
+    }
+
+    /// g is a smart gateway without netfilter forwarding to 192.0.2.0/24, and m a member whose
+    /// rules on g allow the host's TCP port 8080 and UDP port 53.
+    fn gateway_pair() -> (Node, Node) {
+        let mut m = node("100.88.0.2", "198.51.100.2:41820");
+        let mut g = node("100.88.0.1", "198.51.100.1:41820");
+        m.plane.sync_peers(&[PeerSpec {
+            public_key: g.key,
+            allowed_ips: vec![
+                IpPrefix::host(g.mesh),
+                "192.0.2.0/24".parse().expect("prefix"),
+            ],
+            endpoint: Some(g.at),
+            persistent_keepalive: None,
+        }]);
+        g.plane.sync_peers(&[spec(&m, None)]);
+        let to_host = |protocol, port| FilterRule {
+            matches: vec![
+                Match::Source(IpPrefix::host(m.mesh)),
+                Match::Destination(IpPrefix::host(lan_host())),
+                Match::Port(nett_trust::payload::PortRange {
+                    protocol,
+                    first: port,
+                    last: port,
+                }),
+            ],
+            accept: true,
+        };
+        g.plane.set_filter(FilterSpec {
+            rules: vec![
+                to_host(nett_trust::payload::Protocol::Tcp, 8080),
+                to_host(nett_trust::payload::Protocol::Udp, 53),
+            ],
+        });
+        g.plane
+            .set_forwarding(vec!["192.0.2.0/24".parse().expect("prefix")]);
+        g.plane.set_forward_port(Some(FORWARD_PORT));
+        (m, g)
+    }
+
+    /// Like [`exchange`], but returns every action other than sending that each side took.
+    fn exchange_actions(
+        a: &mut Node,
+        b: &mut Node,
+        from_a: Vec<Action>,
+    ) -> (Vec<Action>, Vec<Action>) {
+        let now = Instant::now();
+        let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
+        let mut pending: Vec<(bool, Action)> = from_a.into_iter().map(|x| (true, x)).collect();
+        while let Some((by_a, action)) = pending.pop() {
+            let (sender, receiver, taken) = if by_a {
+                (&*a, &mut *b, &mut at_b)
+            } else {
+                (&*b, &mut *a, &mut at_a)
+            };
+            if let Action::Udp { datagram, .. } = action {
+                let mut out = Vec::new();
+                receiver.plane.from_udp(sender.at, &datagram, now, &mut out);
+                for o in out {
+                    match o {
+                        Action::Udp { .. } => pending.push((!by_a, o)),
+                        other => taken.push(other),
+                    }
+                }
+            }
+        }
+        (at_a, at_b)
+    }
+
+    /// A TCP packet with its checksum filled in, as a system sends it.
+    fn tcp(src: IpAddr, sport: u16, dst: IpAddr, dport: u16, flags: u8) -> Vec<u8> {
+        let mut p = build::tcp(src, sport, dst, dport, flags);
+        packet::fill_checksum(&mut p);
+        p
+    }
+
+    fn checksum_holds(p: &[u8]) -> bool {
+        let mut whole = p.to_vec();
+        packet::fill_checksum(&mut whole);
+        whole == p
+    }
+
+    /// A connection to a host behind a gateway without netfilter is redirected to the forwarding
+    /// port, and the gateway's replies go back as from the host (design/mesh.md section 10.2).
+    #[test]
+    fn a_gateway_redirects_an_allowed_connection_and_translates_the_replies() {
+        let (mut m, mut g) = gateway_pair();
+        let syn = tcp(m.mesh, 40000, lan_host(), 8080, SYN);
+        let out = send(&mut m, &syn);
+        let (_, at_g) = exchange(&mut m, &mut g, out);
+        let [redirected] = &at_g[..] else {
+            panic!("one packet into the gateway's TUN: {at_g:?}");
+        };
+        let parsed = packet::parse(redirected).expect("parses");
+        assert_eq!((parsed.src, parsed.dst), (m.mesh, g.mesh));
+        let Transport::Tcp {
+            src_port: mapped,
+            dst_port: FORWARD_PORT,
+            syn: true,
+            ..
+        } = parsed.transport
+        else {
+            panic!("to the forwarding port: {parsed:?}");
+        };
+        assert!(checksum_holds(redirected));
+        assert_eq!(
+            g.plane
+                .redirects()
+                .destination(SocketAddr::new(m.mesh, mapped)),
+            Some(SocketAddr::new(lan_host(), 8080))
+        );
+
+        let syn_ack = tcp(g.mesh, FORWARD_PORT, m.mesh, mapped, SYN | 0x10);
+        let out = send(&mut g, &syn_ack);
+        let (_, at_m) = exchange(&mut g, &mut m, out);
+        let [reply] = &at_m[..] else {
+            panic!("one packet into the member's TUN: {at_m:?}");
+        };
+        let parsed = packet::parse(reply).expect("parses");
+        assert_eq!((parsed.src, parsed.dst), (lan_host(), m.mesh));
+        assert!(matches!(
+            parsed.transport,
+            Transport::Tcp {
+                src_port: 8080,
+                dst_port: 40000,
+                ..
+            }
+        ));
+        assert!(checksum_holds(reply));
+    }
+
+    #[test]
+    fn a_gateway_forwards_nothing_the_rules_or_its_port_do_not_allow() {
+        let (mut m, mut g) = gateway_pair();
+        let blocked = [
+            // No rule for the port, or for ICMP
+            tcp(m.mesh, 40000, lan_host(), 2222, SYN),
+            build::echo(m.mesh, lan_host(), true, 1),
+            // A packet of no connection
+            tcp(m.mesh, 40001, lan_host(), 8080, 0x10),
+        ];
+        for packet in &blocked {
+            let out = send(&mut m, packet);
+            let (_, at_g) = exchange_actions(&mut m, &mut g, out);
+            assert!(at_g.is_empty(), "{:?}", packet::parse(packet));
+        }
+        // What the gateway's TCP sends from the forwarding port for no connection
+        let stray = tcp(g.mesh, FORWARD_PORT, m.mesh, 1024, SYN | 0x10);
+        assert!(send(&mut g, &stray).is_empty());
+
+        // Straight to the forwarding port, even with a rule that allows everything from m
+        g.plane.set_filter(FilterSpec {
+            rules: vec![FilterRule {
+                matches: vec![Match::Source(IpPrefix::host(m.mesh))],
+                accept: true,
+            }],
+        });
+        let direct = tcp(m.mesh, 40002, g.mesh, FORWARD_PORT, SYN);
+        let out = send_raw(&mut m, &g, &direct);
+        assert!(exchange(&mut m, &mut g, out).1.is_empty());
+        let other = tcp(m.mesh, 40002, g.mesh, 22, SYN);
+        let out = send_raw(&mut m, &g, &other);
+        assert_eq!(exchange(&mut m, &mut g, out).1, [other]);
+
+        // Without the forwarding port bound, or once the prefix is no longer forwarded
+        let allowed = tcp(m.mesh, 40003, lan_host(), 8080, SYN);
+        g.plane.set_forward_port(None);
+        let out = send(&mut m, &allowed);
+        assert!(exchange(&mut m, &mut g, out).1.is_empty(), "port not bound");
+        g.plane.set_forward_port(Some(FORWARD_PORT));
+        g.plane.set_forwarding(Vec::new());
+        let out = send(&mut m, &allowed);
+        assert!(exchange(&mut m, &mut g, out).1.is_empty(), "prefix gone");
+    }
+
+    #[test]
+    fn a_gateway_forwards_udp_through_a_flow_and_back() {
+        let (mut m, mut g) = gateway_pair();
+        let query = build::udp(m.mesh, 5353, lan_host(), 53);
+        let out = send(&mut m, &query);
+        let (_, at_g) = exchange_actions(&mut m, &mut g, out);
+        let member = SocketAddr::new(m.mesh, 5353);
+        let target = SocketAddr::new(lan_host(), 53);
+        assert_eq!(
+            at_g,
+            [Action::Forward {
+                member,
+                target,
+                payload: vec![0; 4],
+            }]
+        );
+        let denied = build::udp(m.mesh, 5353, lan_host(), 54);
+        let out = send(&mut m, &denied);
+        assert!(exchange_actions(&mut m, &mut g, out).1.is_empty());
+
+        let mut out = Vec::new();
+        g.plane
+            .from_flow(member, target, b"answer", Instant::now(), &mut out);
+        let (_, at_m) = exchange(&mut g, &mut m, out);
+        let [reply] = &at_m[..] else {
+            panic!("one datagram for the member: {at_m:?}");
+        };
+        let parsed = packet::parse(reply).expect("parses");
+        assert_eq!((parsed.src, parsed.dst), (lan_host(), m.mesh));
+        assert_eq!(packet::udp_payload(reply, &parsed), Some(&b"answer"[..]));
     }
 
     const OBFS_KEY: ObfsSecret = ObfsSecret([5; 32]);

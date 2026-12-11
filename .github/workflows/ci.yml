@@ -826,6 +826,7 @@ jobs:
               Userspace data plane interoperating with kernel WireGuard: admission and direct (design/userspace.md section 8) | admission --userspace b --topology crates/nett-lab/topologies/direct.toml
               Userspace data plane: direct path fails and switches to the relay, then returns to direct after recovery | failover --userspace b --topology crates/nett-lab/topologies/failover.toml
               Userspace data plane: cone NAT on both ends, hole punching | punch --userspace b --topology crates/nett-lab/topologies/punch-cone.toml
+              Scenario 38: a smart gateway without nftables forwards the connections the rules allow to a LAN host, closes those its destination does not take, and makes connections beyond its bound wait (the idle budget after the load is measured with a release build in acceptance) | gateway-forwarding --duration 0 --topology crates/nett-lab/topologies/gateway-forwarding.toml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

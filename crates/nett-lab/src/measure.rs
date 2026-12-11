@@ -209,19 +209,115 @@ pub fn flood(to: SocketAddr, public_key: &[u8; 32], secs: u64) -> anyhow::Result
 }
 
 /// Receiver for access control: accepts connections, writes the source address of each connection
-/// as one line, and closes the connection immediately.
-pub fn accept_log(listen: SocketAddr, out: &Path) -> anyhow::Result<()> {
+/// as one line, and closes the connection immediately; with `hold`, keeps each open until its peer
+/// closes it.
+pub fn accept_log(listen: SocketAddr, out: &Path, hold: bool) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen).context("binding the accept logger")?;
+    // Room for a whole burst a gateway forwards at once: behind the standard library's queue of 128
+    // the kernel answers the rest with SYN cookies and drops a final ACK that finds the queue full,
+    // so this host would see those connections only when the gateway next sends on them
+    rustix::net::listen(&listener, ACCEPT_QUEUE)
+        .context("lengthening the accept logger's queue")?;
     let mut file = File::options()
         .create(true)
         .append(true)
         .open(out)
         .with_context(|| format!("opening {}", out.display()))?;
     for stream in listener.incoming() {
-        let peer = stream.context("accepting")?.peer_addr()?;
-        writeln!(file, "{}", peer.ip())?;
+        let mut stream = stream.context("accepting")?;
+        writeln!(file, "{}", stream.peer_addr()?.ip())?;
         file.flush()?;
+        if hold {
+            std::thread::Builder::new()
+                .stack_size(HELD_STACK)
+                .spawn(move || {
+                    let mut buf = [0u8; 256];
+                    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+                })
+                .context("starting a thread for a held connection")?;
+        }
     }
+    Ok(())
+}
+
+/// Stack of each thread that holds one connection: it only reads into a small buffer.
+const HELD_STACK: usize = 64 * 1024;
+/// The accept logger's listen queue: more than a gateway forwards at once.
+const ACCEPT_QUEUE: i32 = 4096;
+
+/// Connects to `to` and waits up to `limit` for the other end to close the connection: prints
+/// `closed <ms>` with the time from connecting, `open` when it is still open, or `blocked <reason>`
+/// when connecting failed.
+pub fn closes(to: SocketAddr, limit: Duration) -> anyhow::Result<()> {
+    let mut stream = match TcpStream::connect_timeout(&to, limit) {
+        Ok(stream) => stream,
+        Err(e) => {
+            outln!("blocked {:?}", e.kind());
+            return Ok(());
+        }
+    };
+    let started = std::time::Instant::now();
+    stream.set_read_timeout(Some(limit))?;
+    let mut buf = [0u8; 64];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                outln!("open");
+                return Ok(());
+            }
+            Err(_) => break,
+        }
+    }
+    outln!("closed {}", started.elapsed().as_millis());
+    Ok(())
+}
+
+/// Opens `count` connections to `to` at once, each held for `hold` once connected and then closed,
+/// and prints how many connected within `prompt`, how many later, and how many failed.
+pub fn connect_many(
+    to: SocketAddr,
+    count: usize,
+    hold: Duration,
+    prompt: Duration,
+) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
+    let threads = (0..count)
+        .map(|_| {
+            std::thread::Builder::new()
+                .stack_size(HELD_STACK)
+                .spawn(move || {
+                    let stream = TcpStream::connect(to).ok()?;
+                    let at = started.elapsed();
+                    std::thread::sleep(hold);
+                    drop(stream);
+                    Some(at)
+                })
+                .context("starting a connecting thread")
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let (mut soon, mut later, mut failed) = (0, 0, 0);
+    let mut last = Duration::ZERO;
+    for thread in threads {
+        match thread.join().ok().flatten() {
+            Some(at) if at <= prompt => soon += 1,
+            Some(at) => {
+                later += 1;
+                last = last.max(at);
+            }
+            None => failed += 1,
+        }
+    }
+    outln!(
+        "soon {soon} later {later} failed {failed} last {}",
+        last.as_millis()
+    );
     Ok(())
 }
 
@@ -236,12 +332,26 @@ pub fn connect(to: SocketAddr, timeout: Duration) -> anyhow::Result<()> {
 }
 
 /// A DNS server outside the mesh, for a gateway to forward its devices' queries to: answers every A
-/// query with `answer` and other types with no records, until it is killed.
-pub fn dns_answer(listen: SocketAddr, answer: Ipv4Addr) -> anyhow::Result<()> {
+/// query with `answer` and other types with no records, until it is killed. With `out`, writes the
+/// address of each query's sender there as one line.
+pub fn dns_answer(listen: SocketAddr, answer: Ipv4Addr, out: Option<&Path>) -> anyhow::Result<()> {
     let socket = UdpSocket::bind(listen).with_context(|| format!("binding {listen}"))?;
+    let mut log = out
+        .map(|out| {
+            File::options()
+                .create(true)
+                .append(true)
+                .open(out)
+                .with_context(|| format!("opening {}", out.display()))
+        })
+        .transpose()?;
     let mut buf = [0u8; 512];
     loop {
         let (len, from) = socket.recv_from(&mut buf).context("receiving a query")?;
+        if let Some(log) = &mut log {
+            writeln!(log, "{}", from.ip())?;
+            log.flush()?;
+        }
         if let Some(reply) = dns_reply(&buf[..len], answer) {
             socket.send_to(&reply, from).ok();
         }

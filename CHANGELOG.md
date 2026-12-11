@@ -4,6 +4,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A Linux machine without nftables, such as a Synology NAS, can be a smart gateway: it forwards the
+  TCP connections and UDP flows the access rules allow to the routes it advertises, through its own
+  TCP stack, with its own LAN address as the source. ICMP is not forwarded, so a host behind it
+  answers on its ports but not to `ping`. Such a machine listed its routes as a failed data plane
+  operation and forwarded nothing.
 - A burst of new connections to a served port waits in its listen queue, which now holds as many
   as the 1024 connections the port forwards at once (macOS caps it at 128). Behind the queue of 128
   it had, a client in a burst beyond it could count itself connected while nett had no connection

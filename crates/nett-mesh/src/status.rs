@@ -370,6 +370,8 @@ pub enum ProblemKind {
     Names,
     /// A port this machine serves is not forwarded (design/mesh.md section 12.1).
     Serve,
+    /// This smart gateway's forwarding port is not bound (design/mesh.md section 10.2).
+    Forwarding,
     /// The limit on open files is below what the daemon's bounds hold at once (architecture.md
     /// section 13.2).
     OpenFiles,
@@ -489,6 +491,9 @@ struct Problems {
     /// Served ports that could not be bound (at most `MAX_SERVED_PORTS`); they stay listed across
     /// desired states until the port is forwarded or no longer served.
     serve: BTreeMap<u16, (Timestamp, String)>,
+    /// Stays listed across desired states until the port is bound or routes are no longer
+    /// advertised.
+    forwarding: Option<(Timestamp, String)>,
     /// Found when the daemon starts; only a restart under a higher limit clears it.
     open_files: Option<(Timestamp, String)>,
 }
@@ -511,11 +516,13 @@ impl<E: EventSink> Recorder<E> {
         let data_plane = self.problems.data_plane.take();
         let trust_store = self.problems.trust_store.take();
         let serve = std::mem::take(&mut self.problems.serve);
+        let forwarding = self.problems.forwarding.take();
         let open_files = self.problems.open_files.take();
         self.problems = Problems {
             data_plane,
             trust_store,
             serve,
+            forwarding,
             open_files,
             ..Problems::default()
         };
@@ -608,6 +615,9 @@ impl<E: EventSink> Recorder<E> {
                 &(*at, format!("port {port}/tcp: {reason}")),
             );
         }
+        if let Some(f) = &p.forwarding {
+            push(ProblemKind::Forwarding, None, f);
+        }
         if let Some(o) = &p.open_files {
             push(ProblemKind::OpenFiles, None, o);
         }
@@ -662,6 +672,10 @@ impl<E: EventSink> Recorder<E> {
             Event::Serving { port } | Event::ServeStopped { port } => {
                 self.problems.serve.remove(port);
             }
+            Event::ForwardingUnavailable { reason } => {
+                self.problems.forwarding = Some((now, reason.clone()));
+            }
+            Event::Forwarding { .. } | Event::ForwardingStopped => self.problems.forwarding = None,
             Event::OpenFilesShort { limit, need } => {
                 let short = crate::open_files::Shortfall {
                     limit: *limit,

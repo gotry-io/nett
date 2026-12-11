@@ -4,6 +4,7 @@
 //! macOS, DSM and Linux with old kernels.
 
 pub mod filter;
+pub mod forward;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod mmsg;
@@ -21,10 +22,12 @@ mod dataplane {
     use std::io;
     use std::net::{IpAddr, SocketAddr, UdpSocket};
     use std::os::fd::AsFd;
+    use std::sync::Arc;
 
     use nett_core::prefix::IpPrefix;
     use nett_trust::keys::X25519PublicKey;
 
+    use super::forward::Redirects;
     use super::plane::Plane;
     use super::session::Gotatun;
     use super::worker::{Command, ProbeQueue, ProbeSender, Worker};
@@ -87,6 +90,12 @@ mod dataplane {
                 )),
             }
         }
+        /// Whether the data plane forwards connections to the routes this machine advertises, as on a
+        /// Linux kernel without nftables (design/mesh.md section 10.2); otherwise the platform
+        /// forwards them in [`Self::apply_ingress`].
+        fn forwards_connections(&self) -> bool {
+            false
+        }
         /// Forwarding to advertised routes and for devices, which only the kernel's netfilter does.
         fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
             match ingress {
@@ -112,6 +121,9 @@ mod dataplane {
         /// The obfuscated port the data plane thread listens on.
         obfs_port: Option<u16>,
         probes: Option<ProbeQueue>,
+        redirects: Arc<Redirects>,
+        /// The data plane forwards connections to routes this machine advertises.
+        forwarding: bool,
     }
 
     /// The userspace [`DataPlane`]: sessions and filtering are in the data plane thread, and the platform
@@ -223,6 +235,7 @@ mod dataplane {
             let (socket, listen_port) = self.bind_wireguard(spec.listen_port)?;
             let mut plane = Plane::new(Gotatun::new(private_key));
             plane.set_local(local(spec));
+            let redirects = plane.redirects();
             let os = |op| move |source| DataPlaneError::Os { op, source };
             let worker_socket = socket
                 .try_clone()
@@ -238,6 +251,8 @@ mod dataplane {
                 listen_port,
                 obfs_port: None,
                 probes: Some(probes),
+                redirects,
+                forwarding: false,
             });
             Ok(InterfaceState {
                 public_key,
@@ -298,7 +313,34 @@ mod dataplane {
         }
 
         fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
-            self.platform.apply_ingress(ingress)
+            if !self.platform.forwards_connections() {
+                return self.platform.apply_ingress(ingress);
+            }
+            let routes = match ingress {
+                // A mobile gateway forwards packets, which needs the kernel's netfilter
+                Some(i) if !i.devices.is_empty() => {
+                    return Err(DataPlaneError::Unsupported(
+                        "forwarding for devices without nftables",
+                    ));
+                }
+                Some(i) => i.routes.clone(),
+                None => Vec::new(),
+            };
+            let forwarding = !routes.is_empty();
+            self.worker()?.call(|r| Command::Forward(routes, r))?;
+            if let Some(running) = &mut self.running {
+                running.forwarding = forwarding;
+            }
+            Ok(())
+        }
+
+        fn redirects(&self) -> Option<Arc<Redirects>> {
+            let running = self.running.as_ref()?;
+            running.forwarding.then(|| Arc::clone(&running.redirects))
+        }
+
+        fn redirect_to(&mut self, port: Option<u16>) -> Result<(), DataPlaneError> {
+            self.worker()?.call(|r| Command::ForwardPort(port, r))
         }
 
         fn ipv6_forwarding(&self) -> Option<bool> {
@@ -422,6 +464,8 @@ mod dataplane {
         #[derive(Default)]
         struct Fake {
             host: Option<UnixDatagram>,
+            /// Stands in for a Linux kernel without nftables.
+            forwards_connections: bool,
         }
 
         impl Platform for Fake {
@@ -451,6 +495,9 @@ mod dataplane {
                 _routes: &[IpPrefix],
             ) -> Result<Vec<IpPrefix>, DataPlaneError> {
                 Ok(Vec::new())
+            }
+            fn forwards_connections(&self) -> bool {
+                self.forwards_connections
             }
         }
 
@@ -639,6 +686,31 @@ mod dataplane {
                 recv_a.recv().expect("recv"),
                 [(UdpPort::WireGuard, free, probe)]
             );
+        }
+
+        /// Without nftables, advertised routes are forwarded as connections, for the runtime to
+        /// open the forwarding port; devices are refused, as a mobile gateway needs nftables.
+        #[test]
+        fn without_nftables_routes_are_forwarded_as_connections() {
+            let mut a = node("100.88.0.1");
+            a.plane.platform.forwards_connections = true;
+            let routes = |devices| IngressSpec {
+                routes: vec!["192.0.2.0/24".parse().expect("prefix")],
+                devices,
+            };
+            assert!(a.plane.redirects().is_none());
+            a.plane
+                .apply_ingress(Some(&routes(vec![])))
+                .expect("forwarding");
+            assert!(a.plane.redirects().is_some());
+            a.plane.redirect_to(Some(41000)).expect("port");
+            assert!(matches!(
+                a.plane
+                    .apply_ingress(Some(&routes(vec!["100.88.200.1".parse().expect("ip")]))),
+                Err(DataPlaneError::Unsupported(_))
+            ));
+            a.plane.apply_ingress(None).expect("stopped");
+            assert!(a.plane.redirects().is_none());
         }
 
         #[test]
