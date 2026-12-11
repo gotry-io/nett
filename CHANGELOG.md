@@ -4,6 +4,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A burst of new connections to a served port waits in its listen queue, which now holds as many
+  as the 1024 connections the port forwards at once (macOS caps it at 128). Behind the queue of 128
+  it had, a client in a burst beyond it could count itself connected while nett had no connection
+  until the client sent again, so a protocol whose server speaks first, such as SSH, waited.
 - An upgrade that brings a changed unit for nett-relay restarts nett-relay once, after the new
   version has settled, on the new program with the new unit. It restarted nett-relay as soon as the
   new version started and again once it settled, so the relay's TLS connections closed twice, the

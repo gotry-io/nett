@@ -498,6 +498,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - Each nett service raises its soft limit on open files to the hard limit when it starts, and knows what its bounds hold at once; a hard limit below that is listed as a problem by the nett daemon and logged as an error by nett-relay and the Hub (architecture.md section 13.2, status.md section 6).
 - Served ports forward 1024 connections at once, and one beyond waits until another closes; the relay's public entry and the Hub refuse a connection over their bound at once, since their clients are nett's own programs, which retry (architecture.md section 13.2).
+- The listen queue of a served port is as long as the bound, so a burst of handshakes the bound lets through waits in it; behind a shorter queue the system answers the burst with SYN cookies and drops a final ACK that finds the queue full, and the client stays connected to nothing until it sends again (architecture.md section 13.2).
 
 **Guards**
 
@@ -505,4 +506,5 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_connection_beyond_the_bound_waits_until_one_closes`
 - `nett-relay:a_connection_over_the_bound_is_closed_as_it_is_accepted`
 - `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
+- `nett-mesh:the_listen_queue_holds_as_many_handshakes_as_the_bound`
 - `ci:Full flow of sudo nett install (needs root)` (the service launchd starts raises its limit)

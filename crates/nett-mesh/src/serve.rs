@@ -20,6 +20,16 @@ use tokio::task::{JoinHandle, JoinSet};
 /// waits until one closes: the browsers and proxies on the other end take a closed connection as a
 /// failed request (architecture.md section 13.2).
 pub const MAX_CONNECTIONS: usize = 1024;
+/// The listen queue of each port, as long as the bound, so the system holds every handshake the
+/// bound lets through. Beyond a shorter queue the system answers a burst with SYN cookies and drops
+/// a final ACK that finds the queue full: the client counts itself connected while this machine
+/// has no connection until the client sends again, and a protocol whose server speaks first waits.
+/// HAProxy passes its `maxconn` to `listen()` (v3.2.0 `doc/configuration.txt`, `backlog`) and Go
+/// the system's limit (go1.25.0 `src/net/sock_linux.go`), where Rust's standard library passes 128.
+/// The system caps it at `net.core.somaxconn`: 4096 by default on Linux (v5.4
+/// `include/linux/socket.h`), 65535 on DSM 7.2, 128 on macOS (architecture.md section 13.2).
+const BACKLOG: i32 = 1024;
+const _: () = assert!(BACKLOG as usize == MAX_CONNECTIONS);
 /// Buffer in each direction of a forwarded connection.
 const BUFFER: usize = 8 * 1024;
 /// How long connecting to the service may take, as in Tailscale's `tailscale serve`.
@@ -68,10 +78,7 @@ impl Served {
         let _runtime = self.handle.enter();
         let listeners = listeners
             .into_iter()
-            .map(|l| {
-                l.set_nonblocking(true)?;
-                TcpListener::from_std(l)
-            })
+            .map(listening)
             .collect::<io::Result<Vec<_>>>()?;
         let tasks = listeners
             .into_iter()
@@ -194,6 +201,14 @@ async fn forward(mut inbound: TcpStream, peer: SocketAddr, port: u16) {
         tokio::io::copy_bidirectional_with_sizes(&mut inbound, &mut outbound, BUFFER, BUFFER).await;
 }
 
+/// A listener bound on a mesh address, with the listen queue of [`BACKLOG`], on this runtime.
+fn listening(listener: std::net::TcpListener) -> io::Result<TcpListener> {
+    // Listening again only sets the queue's length
+    rustix::net::listen(&listener, BACKLOG)?;
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
 fn keepalive(stream: &TcpStream) -> io::Result<()> {
     use rustix::net::sockopt;
     sockopt::set_socket_keepalive(stream, true)?;
@@ -210,6 +225,27 @@ mod tests {
 
     fn loopback_prefix() -> Vec<IpPrefix> {
         vec!["127.0.0.0/8".parse().expect("prefix")]
+    }
+
+    /// A burst of handshakes waits in the queue for the forwarder to take it, as many as the bound
+    /// lets through: none is dropped for a full queue while the forwarder is busy. Linux only: macOS
+    /// caps every queue at 128.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_listen_queue_holds_as_many_handshakes_as_the_bound() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let at = listener.local_addr().expect("address");
+        // Never accepts: each handshake stays in the queue
+        let _listener = listening(listener).expect("listening");
+        let burst = 300;
+        let mut clients = Vec::new();
+        for i in 0..burst {
+            match std::net::TcpStream::connect_timeout(&at, Duration::from_millis(500)) {
+                Ok(client) => clients.push(client),
+                Err(e) => panic!("handshake {i} of {burst} did not complete: {e}"),
+            }
+        }
+        assert_eq!(clients.len(), burst);
     }
 
     /// A service on loopback that answers each line with the line reversed, and the port it is on.
