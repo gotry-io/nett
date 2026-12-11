@@ -12,6 +12,9 @@
 //!   LAN address for each connection;
 //! - m reaches a port g publishes as Docker publishes a container's, translated to a LAN address g
 //!   does not advertise;
+//! - a container on g and one on m, each on a bridge network behind its gateway's masquerade as
+//!   Docker runs them, reach a port on the other gateway: the replies arrive on `nett0` to be
+//!   forwarded to the container;
 //! - m had its own route to the host's IPv6 address before g advertised it: that route stays, and
 //!   once it is removed m routes the address through the mesh within a check of its routes and
 //!   reaches the host over IPv6, which sees g's IPv6 address;
@@ -34,7 +37,9 @@ use super::devices::{until, wireguard_device};
 use super::hub::HubLab;
 use super::{Lab, Report, nett_status};
 use crate::cmd::{run, run_in};
-use crate::net::{DEVICE_NETNS, INET_NETNS, LAN_HOST_NETNS, Underlay, add_netns, attach, netns};
+use crate::net::{
+    CONTAINER_NETNS, DEVICE_NETNS, INET_NETNS, LAN_HOST_NETNS, Underlay, add_netns, attach, netns,
+};
 use crate::topology::Topology;
 
 /// Upper bound for a first connection through the gateway: the paths come up after the change is
@@ -58,6 +63,8 @@ const HOST: u8 = 50;
 /// publishes to it.
 const PUBLISHED: u8 = 51;
 const PUBLISHED_PORT: u16 = 9090;
+/// The port on m that g's container connects to.
+const M_PORT: u16 = 7070;
 
 pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Report> {
     let topo = Topology::load(topology)?;
@@ -152,6 +159,22 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
     ] {
         run_in(&ns_g, "nft", [&rule])?;
     }
+    // A container on g, whose `FORWARD` chains accept what leaves its bridge as Docker's do, and
+    // one on m
+    let containers = [
+        (&ns_g, CONTAINER_NETNS[0], 1),
+        (&ns_m, CONTAINER_NETNS[1], 2),
+    ];
+    for (node, ns, subnet) in containers {
+        container(node, ns, subnet)?;
+    }
+    // Written through iptables, as Docker writes them, so iptables still reads the chain
+    for rule in [
+        "-A FORWARD -i ctr0 -j ACCEPT",
+        "-A FORWARD -o ctr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+    ] {
+        run_in(&ns_g, "iptables", rule.split(' '))?;
+    }
     // m carries phone; it already routes the host's IPv6 address elsewhere, as another program
     // might
     run_in(&ns_m, "sysctl", ["-w", "net.ipv4.ip_forward=1"])?;
@@ -193,6 +216,18 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
             &log.with_extension("log"),
         )?;
     }
+    let m_log = out.join("accept-m.txt");
+    lab.helper_in(
+        &ns_m,
+        &[
+            "accept-log",
+            "--listen",
+            &SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), M_PORT).to_string(),
+            "--out",
+            &m_log.to_string_lossy(),
+        ],
+        &m_log.with_extension("log"),
+    )?;
     let seen = |i: usize| -> Vec<String> {
         std::fs::read_to_string(&logs[i].1)
             .unwrap_or_default()
@@ -214,11 +249,13 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
         routes.unwrap_or_else(|e| format!("{e:#}")),
     );
     let published_port = format!("{PUBLISHED_PORT}/tcp");
+    let m_port = format!("{M_PORT}/tcp");
     for (from, to, ports) in [
         ("m", "g.routes", Some("8080/tcp")),
         ("l", "g.routes", None),
         ("n", "g", Some("22/tcp")),
         ("m", "g", Some(published_port.as_str())),
+        ("g", "m", Some(m_port.as_str())),
     ] {
         let mut args = vec!["allow", from, to];
         args.extend(ports);
@@ -345,6 +382,20 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
         reaches(&ns_m, to_published) && only(3, IpAddr::V4(g_v4)),
         format!("m connects to {to_published}; the host saw {:?}", seen(3)),
     );
+
+    // Each gateway's container to a port on the other: the replies arrive on nett0 to be forwarded
+    // to the container, past the gateway's own forwarding chain
+    let to_m = SocketAddr::new(IpAddr::V4(nodes[2].mesh_ipv4), M_PORT);
+    for (who, ns, to) in [
+        ("g", CONTAINER_NETNS[0], to_m),
+        ("m", CONTAINER_NETNS[1], to_published),
+    ] {
+        report.check(
+            &format!("{who}:its-container-reaches-a-member"),
+            reaches(ns, to),
+            format!("the container on {who} to {to}: {}", connect(ns, to, 2)),
+        );
+    }
 
     // phone through m and g: a device reaches every port
     for i in [0, 1] {
@@ -508,4 +559,37 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
 
     drop(lab);
     Ok(report)
+}
+
+/// A container on the node in `node_ns`, as Docker runs one on a bridge network: its own namespace
+/// behind a veth, a default route through the node, and the node masquerading what it sends out of
+/// any other interface, `nett0` included.
+fn container(node_ns: &str, ns: &str, subnet: u8) -> anyhow::Result<()> {
+    let gateway = Ipv4Addr::new(172, 30, subnet, 1);
+    let addr = Ipv4Addr::new(172, 30, subnet, 2);
+    add_netns(ns)?;
+    run(
+        "ip",
+        [
+            "link", "add", "ctr0", "netns", node_ns, "type", "veth", "peer", "name", "eth0",
+            "netns", ns,
+        ],
+    )?;
+    for (netns, args) in [
+        (node_ns, format!("addr add {gateway}/24 dev ctr0")),
+        (node_ns, "link set ctr0 up".to_owned()),
+        (ns, format!("addr add {addr}/24 dev eth0")),
+        (ns, "link set eth0 up".to_owned()),
+        (ns, format!("route add default via {gateway}")),
+    ] {
+        run_in(netns, "ip", args.split(' '))?;
+    }
+    for rule in [
+        "add table ip containers".to_owned(),
+        "add chain ip containers post { type nat hook postrouting priority 100 ; }".to_owned(),
+        format!("add rule ip containers post ip saddr {addr} oifname != ctr0 masquerade"),
+    ] {
+        run_in(node_ns, "nft", [&rule])?;
+    }
+    Ok(())
 }

@@ -14,7 +14,8 @@
 //!   source replaced by the address on the outgoing interface (design/mesh.md section 10.1); as a
 //!   mobile gateway, back out of the mesh interface from or to the devices it carries
 //!   (design/devices.md section 6); and to its own containers through the system's destination NAT.
-//!   Other forwarding from the mesh interface is dropped.
+//!   Replies to connections already established pass, those this machine forwards into the mesh
+//!   included; other forwarding from the mesh interface is dropped.
 
 use std::net::IpAddr;
 
@@ -199,6 +200,15 @@ pub(crate) fn install_ingress(ingress: Option<&IngressSpec>) -> Result<(), NlErr
         0,
         "filter",
     ));
+    // Replies: to the connections this machine forwards into the mesh, such as its containers'
+    // behind their masquerade, and to those the rules below let through. A drop in any base chain
+    // is final, so none of the system's own accepts can let them pass; a connection this chain drops
+    // never becomes established
+    messages.push(rule(INGRESS_TABLE, "fwd", |m| {
+        ifname(m, NFT_META_IIFNAME, NFT_CMP_EQ);
+        ct_any(m, NFT_CT_STATE, CT_ESTABLISHED_OR_RELATED);
+        verdict(m, NF_ACCEPT);
+    }));
     for device in &ingress.devices {
         for source in [true, false] {
             messages.push(rule(INGRESS_TABLE, "fwd", |m| {

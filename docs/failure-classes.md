@@ -238,6 +238,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Calls into the C library are built for musl, which releases link, as well as for glibc, which the tests and the lab run on: the two declare some arguments differently, such as the flags of `recvmmsg` (userspace.md section 4);
 - On macOS the nett service runs without the allocator's nano zone, which keeps a page per size and CPU it has used and held megabytes for kilobytes of live objects; the running service is checked for it, since only the system shows which zones a process uses (architecture.md section 13.1);
 - On macOS the allocator keeps the heap pages a burst freed, counted in the footprint, until it is told to let them go: the nett service hands them back every 30 seconds, and a test measures the footprint fall to what is still in use (architecture.md section 13.1);
+- On a Docker host a container's connection into the mesh leaves behind Docker's masquerade, and its replies arrive on `nett0` to be forwarded to the container; a drop in any base chain is final, whatever accepts other tables hold, so nett's forwarding chain passes connections already established before it drops anything, and the lab runs containers behind a smart and a mobile gateway (mesh.md section 10.1);
 - nett's rules in the system's `filter FORWARD` chain are written as `iptables-nft` writes them, the state of a connection with the xtables `conntrack` match: iptables, and Docker through it, cannot read a chain that holds nftables' own `ct state`, and the lab reads the chain with iptables (mesh.md section 10.1).
 
 **Guards**
@@ -257,7 +258,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `ci:utun, addresses and routes (needs root)`
 - `ci:Build this version and 99.0.0 of nett and nett-hub, statically linked`
 - `ci:Full flow of sudo nett install (needs root)`
-- `lab:gateway` (iptables reads the `FORWARD` chain with nett's rules in it)
+- `lab:gateway` (iptables reads the `FORWARD` chain with nett's rules in it; containers on both gateways reach other members)
 
 ## 6. A mechanism some roles skip is not what all roles rely on
 

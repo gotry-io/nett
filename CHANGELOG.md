@@ -4,6 +4,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- Docker containers on a gateway, a machine that advertises routes or carries devices, reach other
+  members again: nett's forwarding chain passes the replies to connections already established. In
+  0.13.0 it dropped the replies to every connection a container opened into the mesh, so each one
+  timed out, while the machine's own programs were not affected.
 - A Linux machine without nftables, such as a Synology NAS, can be a smart gateway: it forwards the
   TCP connections and UDP flows the access rules allow to the routes it advertises, through its own
   TCP stack, with its own LAN address as the source. ICMP is not forwarded, so a host behind it

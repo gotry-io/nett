@@ -61,7 +61,8 @@ impl FilterSpec {
 /// whatever member, device or Edge sent it. As a mobile gateway (design/devices.md section 6): back
 /// out of the mesh interface, from or to a device it carries. To this machine's own containers, which
 /// the system's destination NAT sends there (published ports). Other forwarding from the mesh
-/// interface is dropped.
+/// interface is dropped, except replies to connections already established, such as those this
+/// machine's containers open into the mesh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressSpec {
     /// The prefixes this machine advertises.
