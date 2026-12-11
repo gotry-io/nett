@@ -69,6 +69,7 @@ If that answers and programs still do not resolve the name, the system resolver 
 
 - **IPv4 forwarding**: a gateway forwards its devices' traffic, so `net.ipv4.ip_forward` has to be 1; nett checks it and does not change it, and `nett status` on the gateway lists the problem while it is 0 (Docker turns it on when it starts). Without IPv6 forwarding (`net.ipv6.conf.all.forwarding`), devices reach other machines over IPv4 only, and the status says so.
 - **A firewall that drops forwarded traffic**: nett adds its accept to the system's `filter FORWARD` chain in nftables, which is where Docker and ufw put theirs. A chain in another nftables table that drops forwarded traffic by default is listed as a problem that names it; accept traffic from `nett0` to `nett0` there. With `iptables-legacy`, which nett cannot read, add `iptables -I FORWARD -i nett0 -o nett0 -j ACCEPT` and keep it across reboots.
+- **A device does not reach a route advertised after it was added**: its configuration lists the routes advertised when it was exported; add the new prefix to the device's `AllowedIPs` (design/devices.md section 8).
 - **A device does not connect**: `nett status` on the gateway lists each device with where it last connected from and its last handshake. No handshake means the device does not reach the gateway's WireGuard port (check the cloud security group) or uses a removed configuration.
 
 ## The container
