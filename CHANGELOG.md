@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-11
+
 - Docker containers on a gateway, a machine that advertises routes or carries devices, reach other
   members again: nett's forwarding chain passes the replies to connections already established. In
   0.13.0 it dropped the replies to every connection a container opened into the mesh, so each one
