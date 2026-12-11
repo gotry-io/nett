@@ -4,6 +4,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- An upgrade that brings a changed unit for nett-relay restarts nett-relay once, after the new
+  version has settled, on the new program with the new unit. It restarted nett-relay as soon as the
+  new version started and again once it settled, so the relay's TLS connections closed twice, the
+  first time before the new version had proved it works.
+
 ## [0.13.0] - 2026-12-10
 
 - The nett service raises its limit on open files to the hard limit when it starts, and nett-relay

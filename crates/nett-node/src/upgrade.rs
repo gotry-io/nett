@@ -42,8 +42,8 @@ pub const MARKER_FILE: &str = "upgrade-pending.json";
 pub trait Services: Send + Sync {
     /// Whether the mesh answers: its worker hands over its status.
     fn mesh_answers(&self) -> bool;
-    /// The relay, when it runs: it runs the same program, and moves to the new one once it has
-    /// settled.
+    /// The relay, when it runs: it runs the same program, and moves to the new one, with the unit
+    /// that came with it, once it has settled.
     fn restart_helpers(&self);
 }
 
@@ -87,7 +87,7 @@ impl Services for ServiceManager {
             let mut args = vec!["try-restart"];
             args.extend(&units);
             if !crate::platform::run(systemctl, &args, SERVICE_TIMEOUT).unwrap_or(false) {
-                tracing::warn!(?units, "restarting the relay on the new program failed");
+                tracing::warn!(?units, "restarting the relay failed");
             }
         }
     }
@@ -443,6 +443,23 @@ impl Upgrader {
         }
         paths.clear_marker();
         Start::RolledBack(reason)
+    }
+
+    /// A helper's unit differed from this program's copy when nett-node started, and was rewritten
+    /// (design/release.md section 7). A version an upgrade has just installed moves the helpers to
+    /// their new units with the program, in the one restart once it has settled; otherwise, such as
+    /// after a rollback or a unit changed by hand, they restart now.
+    pub fn helper_units_changed(&self) {
+        let Install::Replace { services, .. } = &self.install else {
+            return;
+        };
+        let settling = self
+            .clone_paths()
+            .marker()
+            .is_some_and(|m| m.version == self.current.to_string());
+        if !settling {
+            services.restart_helpers();
+        }
     }
 
     /// The new version works: it connected to the Hub or ran long enough.
@@ -928,5 +945,38 @@ mod tests {
         assert_eq!(services.helper_restarts.load(Ordering::SeqCst), 1);
         assert_eq!(up.on_start(), Start::Continue);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An upgrade whose program brings a changed relay unit restarts the relay once, on the new
+    /// program with its new unit, after the new version has settled; outside an upgrade a changed
+    /// unit restarts it at once
+    #[test]
+    fn an_upgrade_restarts_the_relay_once_with_its_new_unit() {
+        let (_dir_tmp, dir) = temp("units");
+        let (keys, _) = release("0.2.0", "x86_64-unknown-linux-musl", b"x");
+        let (mut up, services) = upgrader(&dir, keys, true);
+        // as an upgrade installed it: the new version runs with its marker
+        up.current = "0.2.0".parse().expect("v");
+        up.clone_paths()
+            .write_marker(&Marker {
+                version: "0.2.0".into(),
+                previous: "0.1.5".into(),
+                starts: 1,
+            })
+            .expect("marker");
+        assert_eq!(up.on_start(), Start::Continue);
+        // nett-node found the relay's unit changed with the program and rewrote it
+        up.helper_units_changed();
+        assert_eq!(
+            services.helper_restarts.load(Ordering::SeqCst),
+            0,
+            "the relay waits for the new version to settle"
+        );
+        up.settled();
+        assert_eq!(services.helper_restarts.load(Ordering::SeqCst), 1);
+
+        // a unit changed outside an upgrade, by hand or by a program a rollback restored
+        up.helper_units_changed();
+        assert_eq!(services.helper_restarts.load(Ordering::SeqCst), 2);
     }
 }

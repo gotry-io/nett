@@ -11,6 +11,16 @@ use nett_mesh::config::DesiredMeshDoc;
 #[cfg(not(target_os = "macos"))]
 pub use systemd::{reconcile, refresh_units};
 
+/// The units [`refresh_units`] rewrote because they differ from the program's copies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refreshed {
+    /// The nett service's own unit: the service exits, and systemd starts it again with it.
+    pub own: bool,
+    /// A helper's unit (nett-relay's): the helper moves to it when it restarts, which the caller
+    /// decides (`Upgrader::helper_units_changed`).
+    pub helpers: bool,
+}
+
 /// The optional services a desired state needs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Wants {
@@ -50,12 +60,11 @@ pub fn reconcile(_wants: Wants) -> Vec<String> {
 }
 
 /// After an upgrade the launchd configuration follows the program (design/release.md section 7);
-/// launchd reads it the next time it loads the service. Returns `false`: the service keeps
-/// running.
+/// launchd reads it the next time it loads the service, so the service keeps running.
 #[cfg(target_os = "macos")]
-pub fn refresh_units() -> Result<bool, String> {
+pub fn refresh_units() -> Result<Refreshed, String> {
     crate::launchd::refresh()?;
-    Ok(false)
+    Ok(Refreshed::default())
 }
 
 /// systemd units on Linux.
@@ -145,11 +154,9 @@ mod systemd {
     }
 
     /// After an upgrade the units may have changed with the program (design/release.md section 7):
-    /// rewrites the ones that differ from the embedded copies, reloads systemd, and restarts the relay
-    /// when its unit changed and it runs; the relay's is only rewritten while it exists. Returns
-    /// whether the nett service's own unit changed: it then exits, and systemd starts it again with
-    /// the new unit.
-    pub fn refresh_units() -> Result<bool, String> {
+    /// rewrites the ones that differ from the embedded copies and reloads systemd; the relay's is
+    /// only rewritten while it exists. Restarts nothing: it returns which units it rewrote.
+    pub fn refresh_units() -> Result<super::Refreshed, String> {
         let flavor = Flavor::detect();
         let mut changed = Vec::new();
         for &unit in flavor.units() {
@@ -163,23 +170,20 @@ mod systemd {
             write_unit(&path, unit.content).map_err(|e| format!("writing {path}: {e}"))?;
             changed.push(unit);
         }
+        let mut refreshed = super::Refreshed::default();
         if changed.is_empty() {
-            return Ok(false);
+            return Ok(refreshed);
         }
         daemon_reload()?;
-        let mut own = false;
         for unit in changed {
             tracing::info!(unit = unit.name, "unit updated with the program");
             if unit.name == linux::DAEMON_UNIT {
-                own = true;
-            } else if !systemctl(&["try-restart", unit.name])? {
-                tracing::warn!(
-                    unit = unit.name,
-                    "restarting a service with its new unit failed"
-                );
+                refreshed.own = true;
+            } else {
+                refreshed.helpers = true;
             }
         }
-        Ok(own)
+        Ok(refreshed)
     }
 
     /// Writes a unit through a temporary file, mode `0644`.

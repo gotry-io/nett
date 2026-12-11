@@ -12,7 +12,7 @@ use nett_mesh::status::StatusSource;
 use nett_node::config::{HUB_FILE, HubConfig};
 use nett_node::daemon::{Ended, NodeThread};
 use nett_node::session::{Exit, Node};
-use nett_node::upgrade::{Install, ServiceManager, Start, Upgrader};
+use nett_node::upgrade::{Install, ServiceManager, Services as _, Start, Upgrader};
 
 use crate::daemon::{DESIRED_FILE, IDENTITY_KEY_FILE};
 
@@ -83,8 +83,18 @@ impl InDaemon {
         let managed = nett_node::services::managed();
         if managed {
             match nett_node::services::refresh_units() {
-                Ok(true) => return Ok(Ended::UnitChanged),
-                Ok(false) => {}
+                Ok(refreshed) => {
+                    if refreshed.helpers {
+                        match &self.upgrader {
+                            Some(upgrader) => upgrader.helper_units_changed(),
+                            // Without an upgrader no upgrade installed this program
+                            None => self.services.restart_helpers(),
+                        }
+                    }
+                    if refreshed.own {
+                        return Ok(Ended::UnitChanged);
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "refreshing nett's units"),
             }
         }
