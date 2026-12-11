@@ -212,6 +212,9 @@ pub fn flood(to: SocketAddr, public_key: &[u8; 32], secs: u64) -> anyhow::Result
 /// as one line, and closes the connection immediately; with `hold`, keeps each open until its peer
 /// closes it.
 pub fn accept_log(listen: SocketAddr, out: &Path, hold: bool) -> anyhow::Result<()> {
+    if hold {
+        enough_files(ACCEPT_QUEUE.unsigned_abs().into())?;
+    }
     let listener = TcpListener::bind(listen).context("binding the accept logger")?;
     // Room for a whole burst a gateway forwards at once: behind the standard library's queue of 128
     // the kernel answers the rest with SYN cookies and drops a final ACK that finds the queue full,
@@ -244,6 +247,22 @@ pub fn accept_log(listen: SocketAddr, out: &Path, hold: bool) -> anyhow::Result<
 const HELD_STACK: usize = 64 * 1024;
 /// The accept logger's listen queue: more than a gateway forwards at once.
 const ACCEPT_QUEUE: i32 = 4096;
+/// Descriptors a helper keeps besides its connections: standard streams, listener, log file.
+const HELPER_FILES: u64 = 16;
+
+/// Raises the limit on open files for `connections` held at once, as nett's services raise theirs:
+/// `sudo` starts the lab with a soft limit of 1024, below the connections of a load past a bound of
+/// 1024.
+fn enough_files(connections: u64) -> anyhow::Result<()> {
+    match nett_mesh::open_files::raise_for(connections + HELPER_FILES) {
+        None => Ok(()),
+        Some(short) => anyhow::bail!(
+            "the limit on open files is {}, below the {} this helper holds at once",
+            short.limit,
+            short.need
+        ),
+    }
+}
 
 /// Connects to `to` and waits up to `limit` for the other end to close the connection: prints
 /// `closed <ms>` with the time from connecting, `open` when it is still open, or `blocked <reason>`
@@ -287,6 +306,7 @@ pub fn connect_many(
     hold: Duration,
     prompt: Duration,
 ) -> anyhow::Result<()> {
+    enough_files(count as u64)?;
     let started = std::time::Instant::now();
     let threads = (0..count)
         .map(|_| {
