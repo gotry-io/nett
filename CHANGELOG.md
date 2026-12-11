@@ -21,6 +21,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   version has settled, on the new program with the new unit. It restarted nett-relay as soon as the
   new version started and again once it settled, so the relay's TLS connections closed twice, the
   first time before the new version had proved it works.
+- A path left for its loss is taken back only once its probes have shown the loss low for a minute
+  and a loss check, 40 probes in 2 seconds, then finds it clean. The minute alone, judged again at
+  every probe, came out low by chance over time: a direct path losing 20% was taken back within a
+  day nine times in ten, and one losing 15% within about half an hour, each time only to be left
+  again seconds later.
 
 ## [0.13.0] - 2026-12-10
 
