@@ -1,0 +1,75 @@
+# Engineering map and work queue
+
+Use this map to find the owner before editing a concept. Start with its tests. For a
+change across owners, agree on the boundary and its compatibility tests before splitting
+the work. The [design index](design/README.md) covers behavior. [ADR 0034](adr/0034-workspace-boundaries.md)
+covers dependency changes.
+
+## Direct dependencies
+
+Each row points to its direct workspace dependencies across all targets. Names in the two
+dependency columns omit `nett-`. The test column lists only edges added for tests. Features
+and platform conditions live in each Cargo manifest.
+
+| Package | Direct | Test only | Entry points and responsibility |
+|---|---|---|---|
+| `nett-core` | — | — | IDs, names, IP prefixes, transport configuration, command output |
+| `nett-proto` | — | — | HTTP types and routes in `api`, tokens, control messages, Noise and framing |
+| `nett-proto-gen` | — | — | Development tool, generates `proto` Rust messages from the versioned schema |
+| `nett-trust` | core | — | Signed payloads, anchors, admission, revocations, releases, signing and backup features |
+| `nett-mesh` | core trust | — | Desired state, engine, paths, data planes, local status and helper contracts |
+| `nett-site` | core mesh trust | — | Site state, changes, operations, signing, composition and local storage |
+| `nett-transport` | core mesh | — | Loopback targets, TLS client, outbound packet forwarding and queues |
+| `nett-relay` | core mesh transport trust | — | Relay assignments, forwarding, service, separate public TLS entry |
+| `nett-node` | core mesh proto relay transport trust | site | Hub session, enrollment, HTTP client, service and upgrade lifecycle |
+| `nett-hub` | core mesh node proto site trust | — | API, node gateway, SQLite, live views and release mirror |
+| `nett-cli` | core mesh node proto relay site transport trust | — | Commands, daemon composition, installation, rendering and diagnostics |
+| `nett-lab` | core hub mesh node proto relay site trust | — | Development tool, Linux topology, scenarios and measurements |
+
+The Hub uses node code for HTTP, fetching, staged programs and upgrade history. Its tests
+also drive a real node session. The site composes mesh documents without a running daemon.
+The mesh receives local configuration even when the Hub is unavailable. Only the CLI
+assembles the node-side roles into a running service. See [architecture](architecture.md#11-code-organization)
+for the stack, packaging and resource limits.
+
+## Ownership and data flow
+
+| Change | Authority and lifetime | Consumers and checks |
+|---|---|---|
+| User intent and permission | `site::state` and `ops` change the local site under `dir`'s lock. `changes` describes the diff and `sign` signs the expanded result. | `compose` builds per-machine documents. The Hub checks a push against anchors and prior state. `trust` verifies signed material. `site::tests` drives composition through acceptance. |
+| Hub persistence | `hub::db` owns SQLite queries, migrations and retention. `hub::Hub` coordinates site generations, learned values, online sessions and backup state. | `api` and `gateway` consume snapshots. `site::updates` reconciles enrollment and leave. Test real routes and temporary databases in `nett-hub/tests`. |
+| External contracts | `proto::api` owns JSON and paths. Hub handlers declare OpenAPI metadata. `proto/nett/v1/control.proto` owns field numbers. | CLI and node clients, Hub router, gateway and live SSE. Check OpenAPI, regenerate Protobuf and retain offline SQL data. |
+| Identity and application | Node configuration pins the Hub. `session` receives desired bytes, writes them and asks the mesh to reload. `mesh::config` validates, `members`, `access` and `routes` enforce signed decisions. | `engine` applies filters before peers. `store` preserves trust and accepted state across restart. Test rejection, replay, failed writes and recovery. |
+| Live networking | `path` owns per-peer choices, `prober` observations, `engine` reconciliation, `runtime` I/O. `dataplane` is the platform contract. | Kernel and userspace backends, DNS and served connections. Fake planes and clocks exercise policy. Linux lab scenarios exercise real flows. |
+| Forwarding and limits | The mesh issues helper assignments. Relay bindings and target queues live with their serving tasks. Each bounded table owns expiry and overload behavior. | Transport and relay tests cover restart and delivery. `open_files` accounts for descriptor demand. See [resource rules](architecture.md#132-how-it-runs). |
+| Observations and UI | Mesh events and local status feed the node. Hub live subscriptions and durable events have separate lifetimes. | CLI `layout`, `status`, `diagnose` and `top` project snapshots and streams. The static install page lives in `packaging/site`. The console is deferred (ADR 0024). |
+| Installation and updates | CLI parses options and environment. Node platform code describes installed services. Trust verifies releases. Hub mirrors them. Each machine owns pending and failed upgrades. | Startup and rollback tests, service templates and CI install flows. [Release design §8](design/release.md) lists installed files. |
+| Errors and retry | Typed library errors cross domain boundaries. Commands add context. HTTP problems, session acknowledgements and structured events describe different failure audiences. | Preserve redaction, timeouts and per-operation backoff. See [failure classes](failure-classes.md) for regression tests. |
+
+## Work queue
+
+Checked items describe the current guards. Git records the individual changes. For each
+open item, compare the behavior of every caller before sharing an implementation.
+
+- [ ] Check the dependency table and workspace policy in CI, including generator and test dependencies.
+- [ ] Remove reverse references between the path model and its driver, platform backends and the data plane, and forwarding and serving.
+- [ ] Give the transport supervisor sole ownership of target restart and loopback binding.
+- [ ] Separate persistent upgrade state from the two installation strategies.
+- [ ] Share machine file names, separate logging from daemon construction, and direct install commands into platform implementations.
+- [ ] Give the access port grammar and range invariant one owner for CLI, lab and signed input.
+- [ ] Consolidate mapped addresses, transport bounds and wall-clock conversions where their units and fallback agree.
+- [ ] Separate topology validation and namespace ownership from material generation and comparison scenarios. Review repeated scenario startup.
+- [ ] Check internal dependency direction and link route metadata to runtime contracts.
+
+### Decisions that need separate approval
+
+- Moving site authority to the Hub, adding a console or changing the signing model affects
+  product behavior. Follow the [roadmap](roadmap.md) and ADR 0024.
+- Splitting release installation and HTTPS out of the node crate would change the package
+  boundary shared with the Hub. Keep that edge until a separate design weighs build cost
+  against reuse.
+- Keep the site's owner credentials and the node's Hub pin separate even though both files
+  are called `hub.json`. Keep the relay assignment ceiling separate from the site's member
+  ceiling. Changing these formats or capacities needs a compatibility or resource decision.
+- Preserve distinct certificate lifetimes, sender-specific protocol timestamps, and
+  create-only, atomic replacement and mode-preserving file writes. Their contracts differ.

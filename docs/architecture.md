@@ -267,11 +267,14 @@ nett contains no AI logic. AI, like any other external program, uses nett only t
 
 ## 11. Code organization
 
+See the [engineering map](engineering.md) for direct dependencies and state ownership.
+
 ```
 nett/
 ├── proto/              # Protobuf definitions for node ↔ Hub
 ├── crates/             # node, mesh, transport, relay, cli are linked into the same nett executable
 │   ├── nett-proto/
+│   ├── nett-proto-gen/ # development tool for the committed Protobuf messages
 │   ├── nett-core/      # shared domain model
 │   ├── nett-trust/     # verification of signed payloads, trust anchors, admission material and revocations (shared by nett-node and the mesh)
 │   ├── nett-hub/
@@ -282,13 +285,12 @@ nett/
 │   ├── nett-site/      # site model and composition of desired state (shared by the signing tool and the Hub, design/site.md)
 │   ├── nett-cli/       # the nett command
 │   └── nett-lab/       # lab tooling: generates lab configuration, builds topologies, injects faults, collects measurements (development and testing only, not in release packages)
-├── web/                # web console (React SPA, ADR 0024); src/api is generated from OpenAPI
 ├── keys/               # release signing public keys (ADR 0020)
 ├── packaging/          # systemd units, container images, the install script and the project website (section 13.2)
 └── docs/
 ```
 
-Generation chain: `proto → prost → Rust`; `Hub code → utoipa → openapi.json → TypeScript client`. CI checks that the generated files are up to date.
+Generation chain: `proto → prost → Rust`; `Hub code → utoipa → openapi.json`. The web console and its generated TypeScript client are deferred (ADR 0024). CI checks that the generated files are up to date.
 
 ## 12. Failure and availability
 
