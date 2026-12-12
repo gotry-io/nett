@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 use nett_mesh::dataplane::DataPlaneKind;
 use nett_mesh::status::PathKindDoc;
 use serde_json::Value;
@@ -22,7 +23,7 @@ use super::{
 };
 use crate::cmd::run;
 use crate::material::{self, LabNode};
-use crate::measure::{now_ms, probe_stats};
+use crate::measure::probe_stats;
 use crate::net::Underlay;
 use crate::topology::Topology;
 

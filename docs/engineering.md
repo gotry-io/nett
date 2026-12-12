@@ -13,7 +13,7 @@ and platform conditions live in each Cargo manifest.
 
 | Package | Direct | Test only | Entry points and responsibility |
 |---|---|---|---|
-| `nett-core` | — | — | IDs, names, IP prefixes, transport configuration, command output |
+| `nett-core` | — | — | IDs, names, IP prefixes, wall time, transport configuration, command output |
 | `nett-proto` | — | — | HTTP types and routes in `api`, tokens, control messages, Noise and framing |
 | `nett-proto-gen` | — | — | Development tool, generates `proto` Rust messages from the versioned schema |
 | `nett-trust` | core | — | Signed payloads, anchors, admission, revocations, releases, signing and backup features |
@@ -60,7 +60,10 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `mesh::config` and `mesh::key` own machine file names. CLI services share `logging::init`. Leave tests check literal on-disk names independently.
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
-- [ ] Consolidate mapped addresses, transport bounds and wall-clock conversions where their units and fallback agree.
+- [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.
+- [ ] Consolidate dual-stack socket addressing and the message size shared across transports.
+- [ ] Validate the transport's padding range once at construction. Keep the serialized field names and error text stable.
+- [ ] Check the ownership of bounded file reads used by five packages. Preserve caller-specific file opening and replacement constraints.
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
 - [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
 - [x] `proto::api` paths drive clients, routing and OpenAPI. `published_owner_operations_require_authentication` checks methods and permissions against the running router.

@@ -6,6 +6,7 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -799,7 +800,7 @@ pub fn write_report(out: &Path, report: &Report) -> anyhow::Result<PathBuf> {
 /// themselves are accurate. Not an acceptance scenario for nett.
 pub fn selftest(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Report> {
     use crate::fault::{self, Netem};
-    use crate::measure::{now_ms, probe_stats, tcp_stats};
+    use crate::measure::{probe_stats, tcp_stats};
 
     let topo = Topology::load(topology)?;
     let underlay = Underlay::plan(&topo)?;
@@ -907,7 +908,7 @@ pub fn selftest(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repo
 /// the G2 scenarios.
 pub fn tailscale(topology: &Path, out: &Path) -> anyhow::Result<Report> {
     use crate::fault::{self, Netem};
-    use crate::measure::{now_ms, probe_stats, tcp_stats};
+    use crate::measure::{probe_stats, tcp_stats};
     use crate::tailscale::{TailscaleLab, versions};
 
     let topo = Topology::load(topology)?;
@@ -1119,7 +1120,7 @@ impl PathMonitor {
         let (s, st) = (samples.clone(), stop.clone());
         let handle = std::thread::spawn(move || {
             while !st.load(Ordering::Relaxed) {
-                let now = crate::measure::now_ms();
+                let now = now_ms();
                 let rx: Vec<u64> = watched
                     .iter()
                     .map(|(ns, dev)| crate::fault::counters(ns, dev).map(|c| c.0).unwrap_or(0))
@@ -1367,7 +1368,7 @@ fn failover_run(
     cut: Cut,
 ) -> anyhow::Result<FailoverRun> {
     use crate::fault;
-    use crate::measure::{now_ms, probe_stats, tcp_stats};
+    use crate::measure::{probe_stats, tcp_stats};
     let start_ms = now_ms();
     let monitor = PathMonitor::start(relay_links);
     let (probe_file, tcp_file) = start_workload(lab, "a", "b", target, out)?;
@@ -1662,7 +1663,7 @@ fn settle_on_relay(
     probe_file: &Path,
     system: &str,
 ) -> anyhow::Result<usize> {
-    use crate::measure::{now_ms, probe_stats};
+    use crate::measure::probe_stats;
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -1688,7 +1689,7 @@ fn relay_fault_run(
     links: &[(String, String, String)],
     mut fault: impl FnMut(&mut Lab, usize) -> anyhow::Result<()>,
 ) -> anyhow::Result<RelayRun> {
-    use crate::measure::{now_ms, probe_stats, tcp_stats};
+    use crate::measure::{probe_stats, tcp_stats};
     let monitor = PathMonitor::start(
         links
             .iter()
@@ -1979,7 +1980,7 @@ fn wave_run(
     mut impair: impl FnMut(&mut Lab, usize, Option<&crate::fault::Netem>) -> anyhow::Result<()>,
 ) -> anyhow::Result<WaveRun> {
     use crate::fault::Netem;
-    use crate::measure::{PROBE_INTERVAL, now_ms, probe_stats, tcp_stats};
+    use crate::measure::{PROBE_INTERVAL, probe_stats, tcp_stats};
     let monitor = PathMonitor::start(
         links
             .iter()
@@ -2322,7 +2323,7 @@ pub fn roaming(
     out: &Path,
     duration: Duration,
 ) -> anyhow::Result<Report> {
-    use crate::measure::{now_ms, probe_stats, tcp_stats};
+    use crate::measure::{probe_stats, tcp_stats};
     let topo = Topology::load(topology)?;
     let underlay = Underlay::plan(&topo)?;
     underlay.down()?;
@@ -2762,7 +2763,7 @@ fn nett_pair_once(
     out: &Path,
     fault: PairFault,
 ) -> anyhow::Result<PairRun> {
-    use crate::measure::{now_ms, probe_stats, tcp_stats};
+    use crate::measure::{probe_stats, tcp_stats};
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     let generated = material::generate(topo, &underlay, out, false)?;
@@ -2861,7 +2862,7 @@ fn nett_pair_once(
 /// Tailscale group (scenario 17, results only recorded): no direct connection between the two ends,
 /// traffic goes via DERP; Headscale and the current DERP are stopped at the same time.
 fn tailscale_pair_once(topo: &Topology, out: &Path) -> anyhow::Result<PairRun> {
-    use crate::measure::{now_ms, tcp_stats};
+    use crate::measure::tcp_stats;
     use crate::net::derp_netns;
     use crate::tailscale::TailscaleLab;
     let underlay = Underlay::plan(topo)?;
@@ -3072,7 +3073,7 @@ fn punch_watch(
     target: std::net::IpAddr,
     relay_links: Vec<(String, String)>,
 ) -> anyhow::Result<PunchRun> {
-    use crate::measure::{now_ms, probe_stats, tcp_stats};
+    use crate::measure::{probe_stats, tcp_stats};
     let monitor = PathMonitor::start(relay_links);
     let (probe_file, tcp_file) = start_workload(lab, "a", "b", target, out)?;
     let deadline = Instant::now() + SETTLE_TIMEOUT;
@@ -3558,7 +3559,7 @@ impl WgRun {
     fn wait_flowing(&self, limit: Duration) -> anyhow::Result<()> {
         let deadline = Instant::now() + limit;
         loop {
-            let now = crate::measure::now_ms();
+            let now = now_ms();
             if crate::measure::probe_stats(&self.probe_file, now.saturating_sub(3000), now)
                 .is_ok_and(|p| p.received >= 25)
             {
@@ -3599,7 +3600,7 @@ impl WgRun {
     /// to recover, then restores this relay. Returns the moment of failure.
     fn fail_current_relay(&self, limit: Duration) -> anyhow::Result<(u64, Option<u64>)> {
         let relay = self.current_relay()?;
-        let at = crate::measure::now_ms();
+        let at = now_ms();
         crate::fault::set_link(
             &self.lab.underlay,
             &relay,
@@ -3608,7 +3609,7 @@ impl WgRun {
         let deadline = Instant::now() + limit;
         let resumed = loop {
             std::thread::sleep(Duration::from_millis(200));
-            let now = crate::measure::now_ms();
+            let now = now_ms();
             if let Some(t) = resumed_at(&self.probe_file, at, now)?
                 && t > at
             {
@@ -3750,7 +3751,7 @@ pub fn wg_rehandshake(
         timings.len() == repeat,
         format!("(switch -> initiation, initiation -> response) ms: {timings:?}"),
     );
-    let tcp = crate::measure::tcp_stats(&run_.tcp_file, 0, crate::measure::now_ms())?;
+    let tcp = crate::measure::tcp_stats(&run_.tcp_file, 0, now_ms())?;
     report.check(
         "long-connection-never-reset",
         tcp.ended.is_none(),
@@ -3774,7 +3775,7 @@ pub fn wg_rekey(
     let run_ = WgRun::start(topology, nett, out, false)?;
     let mut report = Report::new("20bd-wg-rekey");
     let relay = run_.current_relay()?;
-    let started = crate::measure::now_ms();
+    let started = now_ms();
     run_.drop_next_initiation(&relay)?;
     let mut sessions = Vec::new();
     let end = Instant::now() + duration;
@@ -3784,7 +3785,7 @@ pub fn wg_rekey(
         );
         sessions.push(run_.relay_sessions(&relay)?);
     }
-    let finished = crate::measure::now_ms();
+    let finished = now_ms();
     let inits: Vec<u64> = run_
         .handshakes_since(started)
         .iter()
@@ -3923,7 +3924,7 @@ fn cookie_once(
         .map(|x| format!("{x:02x}"))
         .collect();
     let flood_s = COOKIE_FLOOD.as_secs().to_string();
-    let flood_until = crate::measure::now_ms() + COOKIE_FLOOD.as_millis() as u64;
+    let flood_until = now_ms() + COOKIE_FLOOD.as_millis() as u64;
     let me = std::env::current_exe().context("locating nett-lab")?;
     let mut run_ = run_;
     let flooder = crate::cmd::spawn_in(
@@ -3949,7 +3950,7 @@ fn cookie_once(
         format!("b answered {cookies} flooded initiations with cookies in 3 s"),
     );
     let relay = run_.current_relay()?;
-    let changed_at = crate::measure::now_ms();
+    let changed_at = now_ms();
     match case {
         CookieCase::Failover => crate::fault::set_link(
             &run_.lab.underlay,
@@ -3967,9 +3968,7 @@ fn cookie_once(
     }
     // Watch the whole flood period: whether it switches back and forth after changing relay, and
     // whether the tunnel recovers
-    std::thread::sleep(Duration::from_millis(
-        flood_until.saturating_sub(crate::measure::now_ms()),
-    ));
+    std::thread::sleep(Duration::from_millis(flood_until.saturating_sub(now_ms())));
     match case {
         CookieCase::Failover => crate::fault::clear_link(&run_.lab.underlay, &relay)?,
         CookieCase::Planned => crate::fault::clear_eth0("a")?,
@@ -4046,7 +4045,7 @@ fn cookie_once(
             probe.max_gap_ms, tail.received
         ),
     );
-    let tcp = crate::measure::tcp_stats(&run_.tcp_file, changed_at, crate::measure::now_ms())?;
+    let tcp = crate::measure::tcp_stats(&run_.tcp_file, changed_at, now_ms())?;
     report.check(
         &format!("{label}:long-connection-never-reset"),
         tcp.ended.is_none(),
@@ -4331,7 +4330,7 @@ fn congestion_run(
     (rate_kbit, duration): (u32, Duration),
     mut sample: impl FnMut() -> Option<String>,
 ) -> anyhow::Result<(CongestionRun, u64, u64)> {
-    use crate::measure::{now_ms, probe_stats, tcp_stats};
+    use crate::measure::{probe_stats, tcp_stats};
     let ns_b = lab.underlay.node("b").context("node b")?.netns.clone();
     let (probe_file, tcp_file) = start_workload(lab, "b", "a", target, out)?;
     std::thread::sleep(WARMUP);

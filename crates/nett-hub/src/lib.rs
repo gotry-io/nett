@@ -57,11 +57,7 @@ pub const OPEN_FILES: u64 = (hub::MAX_CONNECTIONS + listen::MAX_HTTP_CONNECTIONS
     + 3 * db::MAX_CONNECTIONS as u64
     + nett_mesh::open_files::RESERVE;
 
-pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
+pub use nett_core::time::now_seconds as now;
 
 pub fn random<const N: usize>() -> Result<[u8; N], ring::error::Unspecified> {
     use ring::rand::{SecureRandom as _, SystemRandom};

@@ -31,7 +31,7 @@ impl EventSink for JsonLinesSink {
             if let Some(obj) = v.as_object_mut() {
                 obj.insert(
                     "at_ms".into(),
-                    serde_json::Value::from(crate::clock::system_now_ms()),
+                    serde_json::Value::from(nett_core::time::now_ms()),
                 );
             }
             serde_json::to_string(&v).map(|mut s| {

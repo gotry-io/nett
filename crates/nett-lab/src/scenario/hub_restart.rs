@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 use nett_mesh::status::PathKindDoc;
 
 use super::hub::HubLab;
@@ -18,7 +19,6 @@ use super::wireguard_block::candidates;
 use super::{
     Lab, LabNode, Report, count, events, nett_status, switches_since, wait_for, write_report,
 };
-use crate::measure::now_ms;
 use crate::net::Underlay;
 use crate::topology::Topology;
 

@@ -8,12 +8,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 
 use super::{
     Report, count, diagnose, start, start_workload, switches_since, wait_for, write_report,
 };
 use crate::material;
-use crate::measure::{PROBE_INTERVAL, now_ms, probe_stats, tcp_stats};
+use crate::measure::{PROBE_INTERVAL, probe_stats, tcp_stats};
 use crate::net::Underlay;
 use crate::topology::Topology;
 

@@ -9,10 +9,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
+use nett_core::time::unix_ms;
 use nett_core::transport::{CertFingerprint, TransportConfig};
 use nett_trust::admission::Member;
 use nett_trust::encoding::Timestamp;
@@ -1686,11 +1687,6 @@ fn handshake_since(last_handshake: Option<SystemTime>, rehandshaked_ms: Option<u
     matches!((done_ms, rehandshaked_ms), (Some(done), Some(at)) if done >= at)
 }
 
-fn unix_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 fn peer_spec<'a>(
     member: &Member,
     routes: &[IpPrefix],
@@ -1729,6 +1725,8 @@ fn device_peer(device: &Device) -> PeerSpec {
 
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
     use super::*;
     use crate::event::VecSink;
     use crate::store::MemoryBackend;

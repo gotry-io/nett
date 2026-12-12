@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 use serde_json::Value;
 
 use super::{
@@ -16,7 +17,7 @@ use super::{
 };
 use crate::cmd::run;
 use crate::material::{self, LISTEN_PORT};
-use crate::measure::{now_ms, probe_stats, tcp_stats};
+use crate::measure::{probe_stats, tcp_stats};
 use crate::net::Underlay;
 use crate::topology::Topology;
 

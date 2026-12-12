@@ -9,9 +9,10 @@ use std::fs::File;
 use std::io::{BufWriter, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 use serde::{Deserialize, Serialize};
 
 /// Send interval of the probe stream.
@@ -24,13 +25,6 @@ const TCP_CHUNK: usize = 16 * 1024;
 const TCP_PACE: Duration = Duration::from_millis(10);
 /// Interval at which the long-lived connection's receiver records progress.
 const TCP_SAMPLE: Duration = Duration::from_millis(100);
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
 
 /// Sends the probe stream until the process is killed.
 pub fn probe_send(to: SocketAddr) -> anyhow::Result<()> {

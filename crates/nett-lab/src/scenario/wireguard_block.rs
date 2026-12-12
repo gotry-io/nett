@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 use nett_mesh::status::{CandidateStateDoc, PathKindDoc, StatusDoc};
 
 use super::{
@@ -15,7 +16,7 @@ use super::{
     write_report,
 };
 use crate::material::{self, LISTEN_PORT, LabNode, RELAY_PORT};
-use crate::measure::{now_ms, probe_stats, tcp_stats};
+use crate::measure::{probe_stats, tcp_stats};
 use crate::net::Underlay;
 use crate::topology::Topology;
 

@@ -6,11 +6,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 use serde_json::Value;
 
 use super::{LabNode, Report, count, diagnose, events, start, wait_for};
 use crate::material;
-use crate::measure::{now_ms, probe_stats};
+use crate::measure::probe_stats;
 use crate::net::Underlay;
 use crate::topology::Topology;
 

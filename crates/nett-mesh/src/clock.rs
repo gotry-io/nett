@@ -3,7 +3,7 @@
 //! slice: that holds while the system's time service keeps the clock synchronized; otherwise
 //! random-interval retries are used instead.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// The kernel's limit on the maximum error it reports (Linux `NTP_PHASE_LIMIT`). The bound grows by
 /// 0.5 ms each second from the last synchronization, so below it the time service set the clock
@@ -23,14 +23,6 @@ pub trait Clock: Send {
     fn now_ms(&self) -> u64;
     /// Whether the system's time service keeps the clock synchronized ([`synchronized`]).
     fn trusted(&self) -> bool;
-}
-
-/// System clock Unix milliseconds.
-pub fn system_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

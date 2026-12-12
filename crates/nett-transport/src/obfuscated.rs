@@ -6,8 +6,8 @@
 //! only that port's datagrams: nothing here listens on a public address (hard rule 2).
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use nett_core::time::now_ms;
 use nett_core::transport::{ObfsTarget, RELAY_PROBE, RELAY_REPLY};
 use nett_mesh::probe::{DIRECT_PROBE, DIRECT_REPLY};
 use ring::rand::SystemRandom;
@@ -103,12 +103,6 @@ fn bind_to_interface(_socket: &std::net::UdpSocket, _index: u32, _v6: bool) -> s
         std::io::ErrorKind::Unsupported,
         "binding a socket to an interface is only done on macOS",
     ))
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

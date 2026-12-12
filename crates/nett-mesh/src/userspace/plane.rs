@@ -16,9 +16,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use nett_core::prefix::IpPrefix;
+use nett_core::time::now_ms;
 use nett_trust::keys::X25519PublicKey;
 
 use super::filter::Filter;
@@ -142,12 +143,6 @@ impl Codec {
             _ => Self::new(key, padding),
         }
     }
-}
-
-fn wall_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[derive(Debug)]
@@ -380,7 +375,7 @@ impl<S: Sessions> Plane<S> {
             let codec = self.peer_obfs.get_mut(&from).expect("present");
             if codec
                 .obfuscator
-                .unwrap(wall_ms(), &mut codec.salts, datagram, &mut opened)
+                .unwrap(now_ms(), &mut codec.salts, datagram, &mut opened)
                 .is_ok()
             {
                 self.receive(UdpPort::WireGuard, from, &opened, now, out);
@@ -406,7 +401,7 @@ impl<S: Sessions> Plane<S> {
         let mut opened = std::mem::take(&mut self.opened);
         if codec
             .obfuscator
-            .unwrap(wall_ms(), &mut codec.salts, datagram, &mut opened)
+            .unwrap(now_ms(), &mut codec.salts, datagram, &mut opened)
             .is_ok()
         {
             self.receive(UdpPort::Obfs, from, &opened, now, out);
@@ -621,7 +616,7 @@ impl<S: Sessions> Plane<S> {
                 let mut wrapped = Vec::with_capacity(datagram.len() + crate::obfs::MAX_OVERHEAD);
                 if codec
                     .obfuscator
-                    .wrap(&self.rng, wall_ms(), &datagram, &mut wrapped)
+                    .wrap(&self.rng, now_ms(), &datagram, &mut wrapped)
                     .is_err()
                 {
                     return;

@@ -6,13 +6,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 
 use super::{
     PathMonitor, Report, count, diagnose, settle_on_relay, start, start_workload, switches_since,
     wait_for, write_report,
 };
 use crate::material;
-use crate::measure::{now_ms, probe_stats, tcp_stats};
+use crate::measure::{probe_stats, tcp_stats};
 use crate::net::Underlay;
 use crate::topology::Topology;
 

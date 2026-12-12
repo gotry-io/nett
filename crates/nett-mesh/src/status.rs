@@ -441,10 +441,7 @@ pub enum ReloadOutcome {
 pub type ReloadReply = std::sync::mpsc::SyncSender<ReloadOutcome>;
 
 pub fn timestamp(t: SystemTime) -> Timestamp {
-    Timestamp::from_unix_seconds(
-        t.duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
-    )
+    Timestamp::from_unix_seconds(nett_core::time::unix_seconds(t))
 }
 
 /// Converts an instant on the monotonic clock to wall clock time: `now` and `wall` are the same moment.

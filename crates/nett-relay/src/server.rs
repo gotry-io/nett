@@ -9,12 +9,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::relay::{AssignedMember, ConnId, Outcome, PeerAddr, Relay, RelayState};
+use nett_core::time::now_ms;
 use nett_mesh::config::{ObfsPadding, ObfsSecret};
 use nett_mesh::obfs::{ObfsKey, Obfuscator, Padding, Salts};
 use nett_trust::keys::X25519PublicKey;
@@ -408,13 +409,6 @@ fn save_or_warn(path: &Path, snapshot: &RelayState) {
     if let Err(error) = save(path, snapshot) {
         tracing::warn!(%error, path = %path.display(), "saving relay state failed");
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 fn unmap(addr: SocketAddr) -> SocketAddr {

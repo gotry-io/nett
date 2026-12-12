@@ -259,7 +259,11 @@ fn enroll(
         );
     }
     outln!("Joining the site through the Hub at {}.", token.url);
-    let enrolled = runtime()?.block_on(nett_node::join::enroll(dir, token, unix_now()))?;
+    let enrolled = runtime()?.block_on(nett_node::join::enroll(
+        dir,
+        token,
+        nett_core::time::now_seconds(),
+    ))?;
     crate::site::check_desired_for(&enrolled.desired, mesh_public)
         .context("the Hub's desired state for this machine")?;
     enrolled.config.save(dir).map_err(anyhow::Error::msg)?;
@@ -274,12 +278,6 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
         .context("starting the async runtime")
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// First step of `nett leave`: tells the Hub when there is a Hub configuration. If the Hub is

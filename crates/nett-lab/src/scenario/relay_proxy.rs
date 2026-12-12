@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use nett_core::time::now_ms;
 use nett_core::transport::DomainName;
 use nett_mesh::status::PathKindDoc;
 use nett_site::state::DEFAULT_RELAY_PROXIED_PORT;
@@ -24,7 +25,7 @@ use super::{
 };
 use crate::cmd::{run, run_in, spawn_in_env};
 use crate::material::{self, LabNode};
-use crate::measure::{now_ms, probe_stats, tcp_stats};
+use crate::measure::{probe_stats, tcp_stats};
 use crate::net::Underlay;
 use crate::topology::Topology;
 

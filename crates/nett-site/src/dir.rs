@@ -337,9 +337,7 @@ fn id_parts() -> Result<(u64, [u8; 10]), SiteError> {
     SystemRandom::new()
         .fill(&mut r)
         .map_err(|_| SiteError::invalid("the system random number generator failed"))?;
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let ms = nett_core::time::now_ms();
     Ok((ms, r))
 }
 

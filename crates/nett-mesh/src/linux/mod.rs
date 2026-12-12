@@ -42,7 +42,7 @@ pub struct SystemClock;
 
 impl crate::clock::Clock for SystemClock {
     fn now_ms(&self) -> u64 {
-        crate::clock::system_now_ms()
+        nett_core::time::now_ms()
     }
 
     fn trusted(&self) -> bool {
