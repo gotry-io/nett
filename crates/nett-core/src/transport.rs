@@ -31,6 +31,10 @@ pub fn udp_destination(addr: SocketAddr, dual_stack: bool) -> SocketAddr {
     }
 }
 
+/// Maximum size of one message carried by a relay or transport, before wrapping.
+/// Outer WireGuard packets are about 1360 bytes (design/mesh.md section 4).
+pub const MAX_MESSAGE: usize = 2048;
+
 /// The largest padding a site may choose for the obfuscated transport's sealed messages
 /// (design/obfuscation.md section 4: a minimum up to 64 bytes and a maximum up to 256 above it).
 pub const MAX_OBFS_PADDING: u16 = 320;

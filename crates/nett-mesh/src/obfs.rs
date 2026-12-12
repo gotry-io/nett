@@ -11,6 +11,7 @@ use std::collections::{HashSet, VecDeque};
 use blake2::Blake2sMac;
 use blake2::digest::consts::U16;
 use blake2::digest::{KeyInit as _, Mac as _};
+use nett_core::transport::MAX_MESSAGE;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf;
 use ring::rand::SecureRandom;
@@ -30,11 +31,11 @@ const KEEPALIVE_LEN: usize = 32;
 const SEALED_HEADER: usize = 1 + 8 + 2;
 const TAG_LEN: usize = 16;
 pub use nett_core::transport::MAX_OBFS_PADDING as MAX_PADDING;
-/// The largest message the transport carries; outer WireGuard packets are about 1360 bytes.
-pub const MAX_MESSAGE: usize = 2048;
 /// What wrapping adds to a message at most: the salt, the sealed form's header and tag, and the
 /// largest padding.
 pub const MAX_OVERHEAD: usize = SALT_LEN + SEALED_HEADER + TAG_LEN + MAX_PADDING as usize;
+/// The receive buffer needed for any wrapped message, including maximum padding.
+pub const MAX_DATAGRAM: usize = MAX_MESSAGE + MAX_OVERHEAD;
 /// A sealed message whose time differs from the receiver's clock by more than this is dropped.
 const MAX_SKEW_MS: u64 = 30_000;
 /// How long a sealed message's salt is remembered, so a replay within the time window is dropped.
@@ -327,6 +328,27 @@ mod tests {
         o.unwrap(NOW, &mut Salts::default(), &wire, &mut back)
             .expect("unwrap");
         (wire, back)
+    }
+
+    #[test]
+    fn the_largest_transport_message_fits_with_full_padding() {
+        let o = Obfuscator::new(
+            &ObfsKey::from_bytes([1; 32]),
+            Padding::new(320, 320).expect("padding"),
+        );
+        let message = handshake(1, 2048);
+        let (wire, decoded) = round_trip(&o, &message);
+        assert_eq!(decoded, message);
+        assert_eq!(wire.len(), MAX_DATAGRAM);
+        assert_eq!(
+            o.wrap(
+                &SystemRandom::new(),
+                NOW,
+                &handshake(1, 2049),
+                &mut Vec::new()
+            ),
+            Err(ObfsError::TooLong(2049))
+        );
     }
 
     /// A data message keeps its length plus the salt, and only its header changes on the wire.

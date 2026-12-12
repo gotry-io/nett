@@ -22,7 +22,8 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::server::{AUTH_TIMEOUT, MAX_DATAGRAM, MAX_TLS_CONNECTIONS, MAX_UNAUTHENTICATED};
+use crate::server::{AUTH_TIMEOUT, MAX_TLS_CONNECTIONS, MAX_UNAUTHENTICATED};
+use nett_core::transport::MAX_MESSAGE;
 use nett_transport::queue;
 
 /// Time limit for the TLS and WebSocket handshakes.
@@ -126,8 +127,8 @@ async fn connection(
     counted: Counted,
 ) {
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_DATAGRAM))
-        .max_frame_size(Some(MAX_DATAGRAM));
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE));
     match acceptor {
         Some(acceptor) => {
             let handshake = async {
@@ -169,7 +170,7 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
         let socket = socket.clone();
         let relay = relay.clone();
         async move {
-            let mut buf = vec![0u8; MAX_DATAGRAM];
+            let mut buf = vec![0u8; MAX_MESSAGE];
             loop {
                 // Only the relay's own port is heard; an ICMP error surfaces as a failed receive
                 if let Ok((len, from)) = socket.recv_from(&mut buf).await
@@ -188,7 +189,7 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             incoming = source.next() => match incoming {
                 // An empty message would read as a close to the relay
-                Some(Ok(Message::Binary(data))) if !data.is_empty() && data.len() <= MAX_DATAGRAM => {
+                Some(Ok(Message::Binary(data))) if !data.is_empty() && data.len() <= MAX_MESSAGE => {
                     drop(socket.send_to(&data, relay()).await);
                 }
                 Some(Ok(Message::Binary(_))) => {}

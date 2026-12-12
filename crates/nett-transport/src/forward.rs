@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use nett_core::transport::{
-    ObfsTarget, RELAY_PROBE, RELAY_REPLY, TlsCheck, TlsTarget, TransportConfig,
+    MAX_MESSAGE, ObfsTarget, RELAY_PROBE, RELAY_REPLY, TlsCheck, TlsTarget, TransportConfig,
 };
 use nett_mesh::helper::HelperSource;
 use nett_mesh::loopback::LoopbackPorts;
@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::client::{self, MAX_MESSAGE};
+use crate::client;
 use crate::queue::{self, SEND_QUEUE};
 
 /// WebSocket keepalive interval (design/mesh.md section 5.3).

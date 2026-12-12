@@ -62,7 +62,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
 - [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.
 - [x] `core::transport` handles UDP socket addresses. Tests cover mapped sources, IPv4-only sends, native IPv6 and interface scope.
-- [ ] Share the message size across transports.
+- [x] `core::transport::MAX_MESSAGE` limits unwrapped relay messages. `mesh::obfs::MAX_DATAGRAM` accounts for wrapping. A 2048-byte round trip with maximum padding and a 2049-byte rejection guard the boundary.
 - [ ] Validate the transport's padding range once at construction. Keep the serialized field names and error text stable.
 - [ ] Check the ownership of bounded file reads used by five packages. Preserve caller-specific file opening and replacement constraints.
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.

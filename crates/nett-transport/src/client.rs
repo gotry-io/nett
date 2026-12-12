@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nett_core::transport::{CertFingerprint, TlsCheck};
+use nett_core::transport::{CertFingerprint, MAX_MESSAGE, TlsCheck};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -20,9 +20,6 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 /// Overall time limit for establishing the TCP, TLS and WebSocket connections.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper limit of one message: outer packets are at most about 1360 bytes (design/mesh.md section
-/// 4); leave some margin.
-pub const MAX_MESSAGE: usize = 2048;
 
 pub type RelayStream = WebSocketStream<TlsStream<TcpStream>>;
 

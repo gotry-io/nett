@@ -11,22 +11,18 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use nett_core::transport::{udp_destination, udp_source};
+use nett_core::transport::{MAX_MESSAGE, udp_destination, udp_source};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::relay::{AssignedMember, ConnId, Outcome, PeerAddr, Relay, RelayState};
 use nett_core::time::now_ms;
 use nett_mesh::config::{ObfsPadding, ObfsSecret};
-use nett_mesh::obfs::{ObfsKey, Obfuscator, Padding, Salts};
+use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, Obfuscator, Padding, Salts};
 use nett_trust::keys::X25519PublicKey;
 use ring::rand::SystemRandom;
 
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(1);
-/// Outer packets are at most about 1360 bytes (design/mesh.md section 4); leave some margin.
-pub(crate) const MAX_DATAGRAM: usize = 2048;
-/// A datagram on the obfuscated port: a message of up to [`MAX_DATAGRAM`], wrapped.
-const MAX_OBFS_DATAGRAM: usize = MAX_DATAGRAM + nett_mesh::obfs::MAX_OVERHEAD;
 /// Interval for saving state (design/mesh.md section 5.2).
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper limit on TLS connections, and on those among them that are waiting for authentication.
@@ -180,12 +176,12 @@ pub async fn serve(
         }
     }
     let mut conns = Handoffs::default();
-    let mut buf = vec![0u8; MAX_DATAGRAM];
-    let mut hbuf = vec![0u8; MAX_DATAGRAM];
+    let mut buf = vec![0u8; MAX_MESSAGE];
+    let mut hbuf = vec![0u8; MAX_MESSAGE];
     // The obfuscated port's datagram, what it unwraps to, and what is wrapped for a member bound there
-    let mut obuf = vec![0u8; MAX_OBFS_DATAGRAM];
-    let mut plain = Vec::with_capacity(MAX_DATAGRAM);
-    let mut wire = Vec::with_capacity(MAX_OBFS_DATAGRAM);
+    let mut obuf = vec![0u8; MAX_DATAGRAM];
+    let mut plain = Vec::with_capacity(MAX_MESSAGE);
+    let mut wire = Vec::with_capacity(MAX_DATAGRAM);
     let mut tick = tokio::time::interval(EXPIRE_INTERVAL);
     let mut last_save = Instant::now();
     // Writing to disk can stall for a few hundred milliseconds when the disk is busy (for example
@@ -476,7 +472,7 @@ mod tests {
         conn.connect(handoff_addr).expect("connect");
         conn.set_read_timeout(Some(Duration::from_millis(500)))
             .expect("timeout");
-        let mut buf = [0u8; MAX_DATAGRAM];
+        let mut buf = [0u8; MAX_MESSAGE];
         let mut receive = || conn.recv(&mut buf).ok().map(|len| buf[..len].to_vec());
 
         conn.send(&initiation(11, &a)).expect("send");
@@ -493,7 +489,7 @@ mod tests {
         let reply = receive().expect("a reply to the probe");
         assert!(OuterReply::verify(&reply, &probe_key).is_some());
 
-        let mut plain = [0u8; MAX_DATAGRAM];
+        let mut plain = [0u8; MAX_MESSAGE];
         conn.send(&initiation(11, &a)).expect("initiation");
         let (len, _) = plain_a
             .recv_from(&mut plain)
@@ -597,7 +593,7 @@ mod tests {
                 .expect("wrap");
             obfs_b.send(&wire).expect("send");
         };
-        let mut buf = [0u8; MAX_OBFS_DATAGRAM];
+        let mut buf = [0u8; MAX_DATAGRAM];
         let mut receive = |salts: &mut Salts| -> Option<Vec<u8>> {
             let len = obfs_b.recv(&mut buf).ok()?;
             let mut message = Vec::new();
@@ -621,7 +617,7 @@ mod tests {
         let reply = receive(&mut salts).expect("a wrapped reply to the probe");
         assert!(OuterReply::verify(&reply, &probe_key).is_some());
 
-        let mut plain = [0u8; MAX_DATAGRAM];
+        let mut plain = [0u8; MAX_MESSAGE];
         let init = initiation(11, &a);
         send(&init);
         let (len, _) = plain_a
@@ -733,7 +729,7 @@ mod tests {
             wire
         };
         let receive = |s: &std::net::UdpSocket, o: &Obfuscator, salts: &mut Salts| {
-            let mut buf = [0u8; MAX_OBFS_DATAGRAM];
+            let mut buf = [0u8; MAX_DATAGRAM];
             let len = s.recv(&mut buf).ok()?;
             let mut message = Vec::new();
             o.unwrap(now_ms(), salts, &buf[..len], &mut message).ok()?;
@@ -854,7 +850,7 @@ mod tests {
         client
             .send_to(&probe.encode(&key), relay_addr)
             .expect("send probe");
-        let mut buf = [0u8; MAX_DATAGRAM];
+        let mut buf = [0u8; MAX_MESSAGE];
         let replied = client
             .recv_from(&mut buf)
             .map(|(len, _)| OuterReply::verify(&buf[..len], &key).is_some());

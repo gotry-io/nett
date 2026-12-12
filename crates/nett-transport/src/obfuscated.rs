@@ -8,15 +8,12 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use nett_core::time::now_ms;
-use nett_core::transport::{ObfsTarget, RELAY_PROBE, RELAY_REPLY};
+use nett_core::transport::{MAX_MESSAGE, ObfsTarget, RELAY_PROBE, RELAY_REPLY};
 use nett_mesh::probe::{DIRECT_PROBE, DIRECT_REPLY};
 use ring::rand::SystemRandom;
 use tokio::net::UdpSocket;
 
-use nett_mesh::obfs::{MAX_MESSAGE, MAX_OVERHEAD, ObfsKey, Obfuscator, Padding, Salts};
-
-/// The largest datagram from an obfuscated port: the largest message, wrapped.
-const MAX_DATAGRAM: usize = MAX_MESSAGE + MAX_OVERHEAD;
+use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, Obfuscator, Padding, Salts};
 
 pub(crate) async fn forward(
     target: &ObfsTarget,
