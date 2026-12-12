@@ -38,24 +38,24 @@ use crate::cmd::{run, run_in, spawn_in};
 use crate::net::Underlay;
 use crate::topology::Topology;
 
-pub(super) const HUB_PORT: u16 = 8443;
+const HUB_PORT: u16 = 8443;
 /// Upper bound for members to reconnect after the Hub recovers: nett-node's backoff is at most 60
 /// seconds.
 const RECONNECT: Duration = Duration::from_secs(90);
 
 pub(super) struct HubLab<'a> {
-    pub(super) nett: &'a Path,
-    pub(super) hub_bin: PathBuf,
-    pub(super) site: PathBuf,
-    pub(super) hub_dir: PathBuf,
+    nett: &'a Path,
+    hub_bin: PathBuf,
+    site: PathBuf,
+    hub_dir: PathBuf,
     /// The namespace running the Hub and its address.
-    pub(super) hub_ns: String,
-    pub(super) hub_ip: std::net::Ipv4Addr,
+    hub_ns: String,
+    hub_ip: std::net::Ipv4Addr,
     /// The namespace running `nett site` (the user's computer).
-    pub(super) site_ns: String,
+    site_ns: String,
     /// The members in the site (not including machines added during the simulated attack).
-    pub(super) members: Vec<String>,
-    pub(super) hub: Option<Child>,
+    members: Vec<String>,
+    hub: Option<Child>,
 }
 
 impl<'a> HubLab<'a> {
@@ -82,32 +82,14 @@ impl<'a> HubLab<'a> {
             nett,
             hub_bin: nett.with_file_name("nett-hub"),
             site,
-            hub_dir: hub_dir.clone(),
+            hub_dir,
             hub_ns: hub_ns.to_owned(),
             hub_ip,
             site_ns: hub_ns.to_owned(),
             members: members.iter().map(|m| (*m).to_owned()).collect(),
             hub: None,
         };
-        let init = run_in(
-            hub_ns,
-            &h.hub_bin.display().to_string(),
-            [
-                "init",
-                "--data",
-                &hub_dir.to_string_lossy(),
-                "--url",
-                &format!("https://{hub_ip}:{HUB_PORT}"),
-                "--tls-cert",
-                &hub_dir.join("tls-cert.pem").to_string_lossy(),
-            ],
-        )?;
-        let code = init
-            .split_whitespace()
-            .find(|w| w.starts_with("nett_lnk_"))
-            .context("nett-hub init printed no link code")?
-            .to_owned();
-        h.start_hub()?;
+        let code = h.initialize()?;
         h.site_cmd(&["link", &code])?;
         Ok(h)
     }
@@ -160,7 +142,7 @@ impl<'a> HubLab<'a> {
             ["join", &token, "--dir", &dir.to_string_lossy()],
         )?;
         let doc = desired(&dir.join(nett_mesh::config::DESIRED_FILE))?;
-        let state = State::from_json(&std::fs::read(self.site.join("state.json"))?)?;
+        let state = State::from_json(&std::fs::read(self.site.join(nett_site::dir::STATE_FILE))?)?;
         let m = state.machine(&name.parse()?)?;
         let node = LabNode {
             name: name.to_owned(),
@@ -187,7 +169,29 @@ impl<'a> HubLab<'a> {
         run_in(&self.site_ns, &self.nett.display().to_string(), full)
     }
 
-    pub(super) fn start_hub(&mut self) -> anyhow::Result<()> {
+    fn initialize(&mut self) -> anyhow::Result<String> {
+        let init = run_in(
+            &self.hub_ns,
+            &self.hub_bin.display().to_string(),
+            [
+                "init",
+                "--data",
+                &self.hub_dir.to_string_lossy(),
+                "--url",
+                &format!("https://{}:{HUB_PORT}", self.hub_ip),
+                "--tls-cert",
+                &self.hub_dir.join("tls-cert.pem").to_string_lossy(),
+            ],
+        )?;
+        let code = init
+            .split_whitespace()
+            .find(|w| w.starts_with("nett_lnk_"))
+            .context("nett-hub init printed no link code")?;
+        self.start_hub()?;
+        Ok(code.to_owned())
+    }
+
+    fn start_hub(&mut self) -> anyhow::Result<()> {
         let listen = format!("{}:{HUB_PORT}", self.hub_ip);
         // The log continues after the previous start's: only what this start writes counts
         let log = self.hub_dir.join("hub.log");
@@ -230,14 +234,14 @@ impl<'a> HubLab<'a> {
         Ok(())
     }
 
-    pub(super) fn stop_hub(&mut self) {
+    fn stop_hub(&mut self) {
         if let Some(mut child) = self.hub.take() {
             run("kill", ["-TERM", &child.id().to_string()]).ok();
             child.wait().ok();
         }
     }
 
-    pub(super) fn status(&self) -> anyhow::Result<StatusResponse> {
+    fn status(&self) -> anyhow::Result<StatusResponse> {
         let out = self.site_cmd(&["status", "--json"])?;
         serde_json::from_str(&out).context("parsing nett site status --json")
     }
@@ -375,7 +379,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
             &site.to_string_lossy(),
         ],
     )?;
-    let state: State = State::from_json(&std::fs::read(site.join("state.json"))?)?;
+    let state: State = State::from_json(&std::fs::read(site.join(nett_site::dir::STATE_FILE))?)?;
     let mut lab_nodes = Vec::new();
     for (name, dir) in names.iter().zip(&nodes) {
         std::fs::copy(
@@ -398,13 +402,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         });
     }
 
-    underlay.up(&topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, &topo)?;
     for node in &lab_nodes {
         lab.spawn(node, nett)?;
     }
@@ -440,7 +438,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         nett,
         hub_bin: nett.with_file_name("nett-hub"),
         site: site.clone(),
-        hub_dir: hub_dir.clone(),
+        hub_dir,
         hub_ns: ns_a.clone(),
         hub_ip,
         site_ns: ns_b,
@@ -453,25 +451,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
             h.hub_bin.display()
         );
     }
-    let init = run_in(
-        &ns_a,
-        &h.hub_bin.display().to_string(),
-        [
-            "init",
-            "--data",
-            &hub_dir.to_string_lossy(),
-            "--url",
-            &format!("https://{hub_ip}:{HUB_PORT}"),
-            "--tls-cert",
-            &hub_dir.join("tls-cert.pem").to_string_lossy(),
-        ],
-    )?;
-    let code = init
-        .split_whitespace()
-        .find(|w| w.starts_with("nett_lnk_"))
-        .context("nett-hub init printed no link code")?
-        .to_owned();
-    h.start_hub()?;
+    let code = h.initialize()?;
     let linked = h.site_cmd(&["link", &code]);
     report.check(
         "site-linked",
@@ -699,7 +679,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
             &other.to_string_lossy(),
         ],
     )?;
-    let foreign = State::from_json(&std::fs::read(other.join("state.json"))?)?;
+    let foreign = State::from_json(&std::fs::read(other.join(nett_site::dir::STATE_FILE))?)?;
     let evil = foreign.machine(&"evil".parse()?)?.clone();
     let evil_mesh_key = evil.keys.context("keys")?.mesh.to_string();
     h.tamper(|s| {
@@ -899,7 +879,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
             .is_err_and(|e| format!("{e:#}").contains("already joined")),
         reused.map_or_else(|e| format!("{e:#}"), |o| format!("unexpected success: {o}")),
     );
-    let state_now = State::from_json(&std::fs::read(site.join("state.json"))?)?;
+    let state_now = State::from_json(&std::fs::read(site.join(nett_site::dir::STATE_FILE))?)?;
     let m = state_now.machine(&b.name.parse()?)?;
     let rejoined = LabNode {
         name: b.name.clone(),
@@ -936,7 +916,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
     );
     // The site fetches the result of the enrollment and the learned address
     h.site_cmd(&["status"])?;
-    let state_now = State::from_json(&std::fs::read(site.join("state.json"))?)?;
+    let state_now = State::from_json(&std::fs::read(site.join(nett_site::dir::STATE_FILE))?)?;
     let m = state_now.machine(&b.name.parse()?)?;
     report.check(
         "join:recorded-in-the-site",

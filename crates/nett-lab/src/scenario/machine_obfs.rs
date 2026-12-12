@@ -275,13 +275,7 @@ fn tailscale_restart(topo: &Topology, out: &Path) -> anyhow::Result<[u64; 2]> {
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, topo)?;
     let mut ts = TailscaleLab::up(out, &["a", "b", "c"])?;
     let ip_b = ts.ipv4("b")?;
     // tailscale ping stops at the first direct reply

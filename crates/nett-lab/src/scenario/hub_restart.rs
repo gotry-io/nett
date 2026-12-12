@@ -10,17 +10,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use nett_mesh::key::PrivateKey;
 use nett_mesh::status::PathKindDoc;
-use nett_site::state::State;
 
-use super::hub::{HUB_PORT, HubLab, desired};
+use super::hub::HubLab;
 use super::machine_obfs::{longest_gap, probe_streams, wait_tunnel};
 use super::wireguard_block::candidates;
 use super::{
     Lab, LabNode, Report, count, events, nett_status, switches_since, wait_for, write_report,
 };
-use crate::cmd::{run, run_in};
 use crate::measure::now_ms;
 use crate::net::Underlay;
 use crate::topology::Topology;
@@ -62,98 +59,19 @@ pub fn hub_restart(
     underlay.down()?;
     let mut report = Report::new("35-hub-restart");
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(&topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, &topo)?;
 
-    // The site and the Hub, both in h
-    let site = out.join("site");
-    std::fs::remove_dir_all(&site).ok();
-    let hub_dir = out.join("hub");
-    std::fs::remove_dir_all(&hub_dir).ok();
-    std::fs::create_dir_all(&hub_dir)?;
-    run(
-        &nett.display().to_string(),
-        ["site", "init", "--dir", &site.to_string_lossy()],
-    )?;
-    crate::material::self_signed(hub_ip, &hub_dir)?;
-    let mut h = HubLab {
-        nett,
-        hub_bin: nett.with_file_name("nett-hub"),
-        site: site.clone(),
-        hub_dir: hub_dir.clone(),
-        hub_ns: ns_h.clone(),
-        hub_ip,
-        site_ns: ns_h.clone(),
-        members: vec!["a".into(), "b".into(), "c".into()],
-        hub: None,
-    };
-    let init = run_in(
-        &ns_h,
-        &h.hub_bin.display().to_string(),
-        [
-            "init",
-            "--data",
-            &hub_dir.to_string_lossy(),
-            "--url",
-            &format!("https://{hub_ip}:{HUB_PORT}"),
-            "--tls-cert",
-            &hub_dir.join("tls-cert.pem").to_string_lossy(),
-        ],
-    )?;
-    let code = init
-        .split_whitespace()
-        .find(|w| w.starts_with("nett_lnk_"))
-        .context("nett-hub init printed no link code")?
-        .to_owned();
-    h.start_hub()?;
-    h.site_cmd(&["link", &code])?;
-
+    let h = HubLab::linked(nett, out, &ns_h, hub_ip, &["a", "b", "c"])?;
     let mut nodes = Vec::new();
     for (name, netns) in &names {
-        let mut args = vec!["add", name.as_str(), "--yes"];
-        if name == "b" {
-            args.push("--public");
-        }
-        let added = h.site_cmd(&args)?;
-        let token = added
-            .split_whitespace()
-            .find(|w| w.starts_with("nett_enr_"))
-            .context("nett site add printed no token")?
-            .to_owned();
-        let dir = out.join(name);
-        std::fs::remove_dir_all(&dir).ok();
-        run(
-            &nett.display().to_string(),
-            ["keys", "--dir", &dir.to_string_lossy()],
-        )?;
-        run_in(
+        nodes.push(h.join(
+            &mut lab,
+            out,
+            name,
             netns,
-            &nett.display().to_string(),
-            ["join", &token, "--dir", &dir.to_string_lossy()],
-        )?;
-        let doc = desired(&dir.join(nett_mesh::config::DESIRED_FILE))?;
-        let state = State::from_json(&std::fs::read(site.join("state.json"))?)?;
-        let m = state.machine(&name.parse()?)?;
-        let node = LabNode {
-            name: name.clone(),
-            node_id: doc.node_id.clone(),
-            mesh_public_key: PrivateKey::load(&dir.join(nett_mesh::key::MESH_KEY_FILE))?
-                .public_key(),
-            mesh_ipv4: m.mesh.ipv4,
-            mesh_ipv6: m.mesh.ipv6,
-            edge_ipv4: None,
-            dir: dir.clone(),
-            tls: false,
-            userspace: topo.node(name).is_some_and(|n| n.userspace),
-        };
-        // Joined: the daemon also connects to the Hub (ADR 0013)
-        lab.spawn(&node, nett)?;
-        nodes.push(node);
+            name == "b",
+            topo.node(name).is_some_and(|n| n.userspace),
+        )?);
     }
     let (b, a, c) = (&nodes[0], &nodes[1], &nodes[2]);
     h.site_cmd(&["allow", "a", "b", "--yes"])?;
@@ -300,13 +218,7 @@ fn tailscale_restart(topo: &Topology, out: &Path) -> anyhow::Result<[u64; 3]> {
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, topo)?;
     let mut ts = TailscaleLab::up(out, &["a", "b", "c"])?;
     let ip_b = ts.ipv4("b")?;
     for from in ["a", "c"] {

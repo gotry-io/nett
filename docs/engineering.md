@@ -62,7 +62,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
 - [ ] Consolidate mapped addresses, transport bounds and wall-clock conversions where their units and fallback agree.
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
-- [ ] Consolidate repeated scenario startup and Hub enrollment.
+- [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
 - [ ] Check internal dependency direction and link route metadata to runtime contracts.
 
 ### Decisions that need separate approval

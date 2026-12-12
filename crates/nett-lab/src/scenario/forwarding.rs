@@ -100,13 +100,7 @@ pub fn gateway_forwarding(
     underlay.down()?;
     let mut report = Report::new("gateway-forwarding");
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(&topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, &topo)?;
 
     add_netns(LAN_HOST_NETNS)?;
     attach(LAN_HOST_NETNS, &netns(&home), "v-lanhost", "lan")?;

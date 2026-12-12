@@ -25,12 +25,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use nett_mesh::config::Candidate;
-use nett_mesh::key::PrivateKey;
-use nett_site::state::State;
 
-use super::hub::{HUB_PORT, HubLab, desired};
+use super::hub::{HubLab, desired};
 use super::{Lab, LabNode, Report, memory, nett_status, ping};
-use crate::cmd::{run, run_in, spawn_in};
+use crate::cmd::{run_in, spawn_in};
 use crate::net::Underlay;
 use crate::topology::Topology;
 
@@ -63,58 +61,9 @@ pub fn hub_relay(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
     underlay.down()?;
     let mut report = Report::new("hub-relay");
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(&topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, &topo)?;
 
-    // The site and the Hub, both in h
-    let site = out.join("site");
-    std::fs::remove_dir_all(&site).ok();
-    let hub_dir = out.join("hub");
-    std::fs::remove_dir_all(&hub_dir).ok();
-    std::fs::create_dir_all(&hub_dir)?;
-    run(
-        &nett.display().to_string(),
-        ["site", "init", "--dir", &site.to_string_lossy()],
-    )?;
-    crate::material::self_signed(hub_ip, &hub_dir)?;
-    let mut h = HubLab {
-        nett,
-        hub_bin: nett.with_file_name("nett-hub"),
-        site: site.clone(),
-        hub_dir: hub_dir.clone(),
-        hub_ns: ns_h.clone(),
-        hub_ip,
-        site_ns: ns_h.clone(),
-        members: vec!["r1".into(), "r2".into(), "a".into(), "b".into(), "c".into()],
-        hub: None,
-    };
-    let init = run_in(
-        &ns_h,
-        &h.hub_bin.display().to_string(),
-        [
-            "init",
-            "--data",
-            &hub_dir.to_string_lossy(),
-            "--url",
-            &format!("https://{hub_ip}:{HUB_PORT}"),
-            "--tls-cert",
-            &hub_dir.join("tls-cert.pem").to_string_lossy(),
-        ],
-    )?;
-    let code = init
-        .split_whitespace()
-        .find(|w| w.starts_with("nett_lnk_"))
-        .context("nett-hub init printed no link code")?
-        .to_owned();
-    h.start_hub()?;
-    h.site_cmd(&["link", &code])?;
-
-    // r, a and b join through the Hub: one command on the computer, one on the machine
+    let h = HubLab::linked(nett, out, &ns_h, hub_ip, &["r1", "r2", "a", "b", "c"])?;
     let mut nodes = Vec::new();
     for (name, public) in [
         ("r1", true),
@@ -123,46 +72,14 @@ pub fn hub_relay(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
         ("b", false),
         ("c", false),
     ] {
-        let mut args = vec!["add", name, "--yes"];
-        if public {
-            args.push("--public");
-        }
-        let added = h.site_cmd(&args)?;
-        let token = added
-            .split_whitespace()
-            .find(|w| w.starts_with("nett_enr_"))
-            .context("nett site add printed no token")?
-            .to_owned();
-        let dir = out.join(name);
-        std::fs::remove_dir_all(&dir).ok();
-        run(
-            &nett.display().to_string(),
-            ["keys", "--dir", &dir.to_string_lossy()],
-        )?;
-        run_in(
+        nodes.push(h.join(
+            &mut lab,
+            out,
+            name,
             &ns(name)?,
-            &nett.display().to_string(),
-            ["join", &token, "--dir", &dir.to_string_lossy()],
-        )?;
-        let doc = desired(&dir.join(nett_mesh::config::DESIRED_FILE))?;
-        let state = State::from_json(&std::fs::read(site.join("state.json"))?)?;
-        let m = state.machine(&name.parse()?)?;
-        let node = LabNode {
-            name: name.to_owned(),
-            node_id: doc.node_id.clone(),
-            mesh_public_key: PrivateKey::load(&dir.join(nett_mesh::key::MESH_KEY_FILE))?
-                .public_key(),
-            mesh_ipv4: m.mesh.ipv4,
-            mesh_ipv6: m.mesh.ipv6,
-            edge_ipv4: None,
-            dir: dir.clone(),
-            tls: false,
-            // `--userspace <node>` puts that node on the userspace data plane, as on macOS
-            userspace: topo.node(name).is_some_and(|n| n.userspace),
-        };
-        // Joined: the daemon also connects to the Hub (ADR 0013)
-        lab.spawn(&node, nett)?;
-        nodes.push(node);
+            public,
+            topo.node(name).is_some_and(|n| n.userspace),
+        )?);
     }
     let (a, b, c) = (&nodes[2], &nodes[3], &nodes[4]);
     let relay_node = |name: &str| -> anyhow::Result<&LabNode> {

@@ -62,13 +62,7 @@ pub fn devices(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
     underlay.down()?;
     let mut report = Report::new("devices");
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(&topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, &topo)?;
 
     // g forwards, and drops forwarded traffic by default, as a Docker host does
     run_in(&ns_g, "sysctl", ["-w", "net.ipv4.ip_forward=1"])?;

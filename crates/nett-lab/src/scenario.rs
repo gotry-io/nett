@@ -132,6 +132,16 @@ impl Drop for Lab {
 }
 
 impl Lab {
+    fn bring_up(underlay: Underlay, topo: &Topology) -> anyhow::Result<Self> {
+        underlay.up(topo)?;
+        Ok(Self {
+            underlay,
+            processes: Vec::new(),
+            relays: Vec::new(),
+            helpers: Vec::new(),
+        })
+    }
+
     fn pid(&self, name: &str) -> Option<u32> {
         self.processes
             .iter()
@@ -346,13 +356,7 @@ fn start_with(
     extra: impl Fn(&str) -> Vec<String>,
     env: &[(&str, &std::ffi::OsStr)],
 ) -> anyhow::Result<Lab> {
-    underlay.up(topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, topo)?;
     for node in &generated.nodes {
         // Keys and the trust anchor are regenerated for every lab run: the trust store left by the
         // previous run would cause the new desired state to be rejected (design/mesh.md section
@@ -910,13 +914,7 @@ pub fn tailscale(topology: &Path, out: &Path) -> anyhow::Result<Report> {
     let underlay = Underlay::plan(&topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(&topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, &topo)?;
     let names: Vec<&str> = topo.nodes.iter().map(|n| n.name.as_str()).collect();
     // Declared after lab: dropped before lab, so the networks are torn down after the processes end
     let ts = TailscaleLab::up(out, &names)?;
@@ -1479,13 +1477,7 @@ fn tailscale_failover_once(topo: &Topology, out: &Path, cut: Cut) -> anyhow::Res
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, topo)?;
     let ts = TailscaleLab::up(out, &["a", "b"])?;
     let ip_b = ts.ipv4("b")?;
     // Wait until direct: tailscale ping stops after getting a direct reply
@@ -1786,13 +1778,7 @@ fn tailscale_relay_fault_once(
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, topo)?;
     // No direct connection between the two ends: only via DERP
     let a_egress = lab.underlay.egress_ipv4("a").context("a egress")?;
     crate::fault::block_udp_with("b", &[a_egress.into()])?;
@@ -2216,13 +2202,7 @@ pub fn wave(
         let underlay = Underlay::plan(&topo)?;
         underlay.down()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        underlay.up(&topo)?;
-        let mut lab = Lab {
-            underlay,
-            processes: Vec::new(),
-            relays: Vec::new(),
-            helpers: Vec::new(),
-        };
+        let mut lab = Lab::bring_up(underlay, &topo)?;
         let a_egress = lab.underlay.egress_ipv4("a").context("a egress")?;
         crate::fault::block_udp_with("b", &[a_egress.into()])?;
         let ts = TailscaleLab::up_with(&dir, &["a", "b"], 2)?;
@@ -2887,13 +2867,7 @@ fn tailscale_pair_once(topo: &Topology, out: &Path) -> anyhow::Result<PairRun> {
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, topo)?;
     let (a_egress, b_egress) = (
         lab.underlay.egress_ipv4("a").context("a egress")?,
         lab.underlay.egress_ipv4("b").context("b egress")?,
@@ -3179,13 +3153,7 @@ fn tailscale_punch_once(topo: &Topology, out: &Path) -> anyhow::Result<PunchRun>
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, topo)?;
     let ts = TailscaleLab::up_with(out, &["a", "b"], 2)?;
     let ip_b = ts.ipv4("b")?;
     let links = (1..=2)
@@ -4492,13 +4460,7 @@ fn tailscale_congestion_once(
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    underlay.up(topo)?;
-    let mut lab = Lab {
-        underlay,
-        processes: Vec::new(),
-        relays: Vec::new(),
-        helpers: Vec::new(),
-    };
+    let mut lab = Lab::bring_up(underlay, topo)?;
     if !direct {
         let (a_egress, b_egress) = (
             lab.underlay.egress_ipv4("a").context("a egress")?,
