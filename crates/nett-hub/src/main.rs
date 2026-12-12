@@ -13,6 +13,8 @@ use anyhow::{Context as _, bail};
 use lexopt::ValueExt as _;
 use nett_hub::{db, hub, now, random, sha256, tls};
 use nett_mesh::key::PrivateKey;
+use nett_node::fetch::FetchBackoff;
+use nett_node::upgrade_state::SETTLED;
 use nett_proto::token::{Bytes32, LinkCode};
 
 /// Validity period of the link code (auth.md section 4.1).
@@ -26,16 +28,10 @@ const DB_FILE: &str = "hub.db";
 const DB_BEFORE_UPGRADE: &str = "hub.db.previous";
 /// The Hub's own program in its data directory (ADR 0026).
 const PROGRAM: &str = "nett-hub";
-/// A new version has settled once a node's session started, or after this long.
-const SETTLED: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// Where the Hub learns about new releases (design/release.md section 7).
 const DEFAULT_RELEASES: &str = "https://nett.gotry.io/release.json";
 const RELEASES_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 const RELEASES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// A program of the release the Hub could not fetch is fetched again after this long, then after
-/// twice as long each time up to `RETRY_MAX` (design/release.md section 7).
-const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(60);
-const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
 
 const USAGE: &str = "usage: nett-hub <command> [--data <dir>]
 
@@ -366,7 +362,7 @@ fn follow_releases(hub: std::sync::Arc<hub::Hub>, source: String) {
         return;
     }
     tokio::spawn(async move {
-        let mut retry = RETRY_FIRST;
+        let mut retry = FetchBackoff::default();
         loop {
             let fetched = if source.starts_with("https://") {
                 nett_node::http::get(
@@ -391,12 +387,11 @@ fn follow_releases(hub: std::sync::Arc<hub::Hub>, source: String) {
             let wait = match taken {
                 Ok(missing) if missing.is_empty() => {
                     tracing::debug!(%source, "release manifest checked");
-                    retry = RETRY_FIRST;
+                    retry = FetchBackoff::default();
                     RELEASES_EVERY
                 }
                 Ok(missing) => {
-                    let wait = retry;
-                    retry = (retry * 2).min(RETRY_MAX);
+                    let wait = retry.next_delay();
                     tracing::info!(%source, missing = missing.len(), wait_secs = wait.as_secs(), "programs of the release not held yet; fetching them again later");
                     wait
                 }

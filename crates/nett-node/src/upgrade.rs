@@ -14,19 +14,13 @@ use nett_trust::release::{
     Manifest, Program, ReleaseError, ReleaseKeys, Version, verify_program_digests,
 };
 
-use crate::fetch::{FetchError, HubLink, ProgramFile};
+use crate::fetch::{FetchBackoff, FetchError, HubLink, ProgramFile};
 use crate::upgrade_state::{
     MAX_STARTS, Marker, clear_marker, failure, mark_pending, read_marker, record_failure,
 };
 
 /// How long a new program's mesh has to answer once it has started.
 pub const MESH_START: Duration = Duration::from_secs(60);
-/// After running this long, a new version counts as working even while the Hub is away.
-pub const SETTLED: Duration = Duration::from_secs(5 * 60);
-/// After the program of a release could not be fetched, it is fetched again after this long, then
-/// after twice as long each time up to [`RETRY_MAX`] (design/release.md section 7).
-const RETRY_FIRST: Duration = Duration::from_secs(60);
-const RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 /// What the upgrade checks and restarts besides the program: the mesh in this process, and the
 /// relay on Linux (design/release.md section 7); the service manager on a real machine, a double in
@@ -169,11 +163,12 @@ impl Upgrader {
         link: Option<&HubLink>,
         progress: &tokio::sync::watch::Sender<Progress>,
     ) -> Result<(), String> {
-        let mut wait = RETRY_FIRST;
+        let mut retry = FetchBackoff::default();
         loop {
             match self.fetch(version, program, link).await {
                 Fetched::Verified => break,
                 Fetched::Unavailable(reason) => {
+                    let wait = retry.next_delay();
                     let reason = format!(
                         "not fetched yet ({reason}); trying again in {} min",
                         wait.as_secs() / 60
@@ -181,7 +176,6 @@ impl Upgrader {
                     tracing::warn!(%version, %reason, "fetching the new version");
                     progress.send_replace(Progress::Waiting(reason));
                     tokio::time::sleep(wait).await;
-                    wait = (wait * 2).min(RETRY_MAX);
                 }
                 Fetched::Rejected(reason) => return Err(self.failed(version, reason)),
             }
@@ -693,10 +687,8 @@ mod tests {
         assert!(read_marker(&up.dir).is_some());
     }
 
-    /// A program that cannot be fetched, or that fails verification while another source is
-    /// unreachable, is fetched again later: after 1 minute, then 2, then 4, and the version is not
-    /// marked failed (on a NAS whose path to the website delivered 1–5 KB/s, a download limit
-    /// marked the release failed for good)
+    /// An unavailable program is retried after one minute, then twice as long up to an hour.
+    /// A partial transfer or a bad copy with another source unreachable remains retryable.
     #[tokio::test(start_paused = true)]
     async fn a_program_not_fetched_yet_is_fetched_again_later() {
         let (_dir_tmp, dir) = temp("retry");
@@ -710,10 +702,13 @@ mod tests {
         let upgrade = up.upgrade(version, &program, Some(&link), &progress);
         tokio::pin!(upgrade);
         let mut seen = Vec::new();
-        for answer in [Some(b"tampered".as_slice()), None, None] {
+        let expected = [
+            "1 min", "2 min", "4 min", "8 min", "16 min", "32 min", "60 min", "60 min",
+        ];
+        for attempt in 0..expected.len() {
             let hub = async {
-                if let Some(bytes) = answer {
-                    serve(&link, bytes).await;
+                if attempt == 0 {
+                    serve(&link, b"tampered").await;
                 }
                 waiting.changed().await.expect("waiting");
                 seen.push(reason(&waiting.borrow_and_update()));
@@ -728,7 +723,7 @@ mod tests {
             .iter()
             .map(|s| s.rsplit("trying again in ").next().unwrap_or_default())
             .collect();
-        assert_eq!(waits, ["1 min", "2 min", "4 min"]);
+        assert_eq!(waits, expected);
         assert!(
             crate::upgrade_state::last_failure(&up.dir).is_none(),
             "nothing marked failed"

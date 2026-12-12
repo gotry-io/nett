@@ -123,7 +123,7 @@ pub async fn run(node: Node, shutdown: impl Future<Output = ()>) -> Exit {
     if let Some(upgrader) = node.upgrader.clone() {
         // A new version that keeps running counts as working even while the Hub is away
         tokio::spawn(async move {
-            tokio::time::sleep(crate::upgrade::SETTLED).await;
+            tokio::time::sleep(crate::upgrade_state::SETTLED).await;
             upgrader.settled();
         });
     }

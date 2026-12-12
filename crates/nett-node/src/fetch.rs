@@ -20,6 +20,20 @@ pub const NO_PROGRESS: Duration = Duration::from_secs(60);
 /// as it comes.
 const PART_QUEUE: usize = 8;
 
+/// Delay between retries for an unavailable release program (design/release.md section 7).
+/// Both the Hub mirror and an upgrading node start a new sequence after a successful fetch.
+#[derive(Default)]
+pub struct FetchBackoff {
+    last: Duration,
+}
+
+impl FetchBackoff {
+    pub fn next_delay(&mut self) -> Duration {
+        self.last = (self.last * 2).clamp(Duration::from_secs(60), Duration::from_secs(60 * 60));
+        self.last
+    }
+}
+
 /// Why a source did not deliver a program.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FetchError {

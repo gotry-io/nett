@@ -7,8 +7,9 @@ use std::path::Path;
 use nett_trust::release::Version;
 use serde::{Deserialize, Serialize};
 
-/// A new version that starts this many times without connecting to the Hub (and without running
-/// for `SETTLED`) is rolled back.
+/// After this long without a session, both the Hub and a node count a new program as working.
+pub const SETTLED: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// A new version that starts this many times without settling is rolled back.
 pub(crate) const MAX_STARTS: u32 = 3;
 /// Failed versions remembered so that they are not tried again.
 const MAX_FAILED: usize = 16;
