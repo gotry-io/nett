@@ -52,7 +52,8 @@ Checked items describe the current guards. Git records the individual changes. F
 open item, compare the behavior of every caller before sharing an implementation.
 
 - [x] `python3 scripts/check-architecture.py` checks the dependency table, workspace versions and lint inheritance in CI.
-- [ ] Remove reverse references between the path model and its driver, platform backends and the data plane, and forwarding and serving.
+- [x] `path` owns pair roles and probe timing. `both_ends_agree_on_who_decides_and_whether_to_coordinate` covers both directions of each pair. The probe driver is private.
+- [ ] Remove reverse references between platform backends and the data plane, and forwarding and serving.
 - [ ] Give the transport supervisor sole ownership of target restart and loopback binding.
 - [ ] Separate persistent upgrade state from the two installation strategies.
 - [ ] Share machine file names, separate logging from daemon construction, and direct install commands into platform implementations.

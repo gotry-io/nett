@@ -9,6 +9,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use nett_core::id::NodeId;
+
+use crate::config::Reachability;
 use crate::probe::KeyId;
 
 /// Interval of in-tunnel probes when there is traffic.
@@ -129,10 +132,21 @@ pub const LATE_HORIZON: Duration = Duration::from_secs(10);
 const MAX_LATE: usize = 32;
 /// Sliding window of the loss rate (number of probes).
 const LOSS_WINDOW: usize = 10;
+/// Upper limit on how long a sent probe waits for a reply; after that it is removed from the lookup table
+/// (each state machine decides loss itself). In-tunnel probes are kept for [`LATE_HORIZON`]: late
+/// replies that queued for a few seconds must also be handed to the path selection state machine
+/// (design/mesh.md section 7).
+pub(crate) const OUTSTANDING_TTL: Duration = Duration::from_secs(2);
+/// Interval at which the follower measures relays: only to provide the decider with the "relay -> this
+/// machine" leg.
+pub(crate) const RELAY_MONITOR_INTERVAL: Duration = Duration::from_secs(5);
+/// Bytes a second, both directions together (2 Mbit/s), above which a pair is busy: it stays on, or
+/// returns to, its direct path rather than a faster relay with a narrower uplink (design/mesh.md
+/// section 8.2).
+pub(crate) const BUSY_RATE: u64 = 250_000;
 /// How long after a break beyond a relay the peer's report of its leg to that relay covers the time
 /// since: the peer probes the relay again within this and waits for the reply.
-const REPORT_LAG: Duration =
-    crate::prober::RELAY_MONITOR_INTERVAL.saturating_add(crate::prober::OUTSTANDING_TTL);
+const REPORT_LAG: Duration = RELAY_MONITOR_INTERVAL.saturating_add(OUTSTANDING_TTL);
 /// Weight of the exponential moving average of the round-trip time.
 const RTT_ALPHA: f64 = 0.25;
 /// Loss penalty in the score: every 1% of loss is equivalent to 5 ms.
@@ -570,6 +584,38 @@ pub enum Role {
     FollowTogether,
 }
 
+/// The role of this side in this pair (design/mesh.md sections 8.3 and 8.4); `None` means the side that
+/// follows through roaming.
+pub(crate) fn role(
+    own: &NodeId,
+    own_reach: Reachability,
+    peer: &NodeId,
+    peer_reach: Reachability,
+) -> Option<Role> {
+    let decider = is_decider(own, own_reach, peer, peer_reach);
+    match (own_reach, peer_reach, decider) {
+        (Reachability::DialOnly, Reachability::DialOnly, true) => Some(Role::DecideTogether),
+        (Reachability::DialOnly, Reachability::DialOnly, false) => Some(Role::FollowTogether),
+        (_, _, true) => Some(Role::Decide),
+        (_, _, false) => None,
+    }
+}
+
+/// Who decides the path of this pair (design/mesh.md section 8.3): when `dial-only` meets `public`, the
+/// `dial-only` side decides; otherwise the side with the smaller member ID decides.
+pub fn is_decider(
+    own: &NodeId,
+    own_reach: Reachability,
+    peer: &NodeId,
+    peer_reach: Reachability,
+) -> bool {
+    match (own_reach, peer_reach) {
+        (Reachability::DialOnly, Reachability::Public) => true,
+        (Reachability::Public, Reachability::DialOnly) => false,
+        _ => own < peer,
+    }
+}
+
 impl Role {
     pub fn together(self) -> bool {
         self != Role::Decide
@@ -666,7 +712,7 @@ pub struct PeerPaths {
     /// The current relay was chosen for being much faster than direct: it returns to direct by its own
     /// rule, not as soon as direct answers.
     on_faster_relay: bool,
-    /// The pair carries more than [`crate::prober::BUSY_RATE`]: it stays on, or returns to, direct.
+    /// The pair carries more than [`BUSY_RATE`]: it stays on, or returns to, direct.
     busy: bool,
     /// During a two-ended switchover (waiting for confirmation, rotating): only detects outages, does not
     /// choose a better path separately.
@@ -1224,7 +1270,7 @@ impl PeerPaths {
         self.phase = Phase::Normal;
     }
 
-    /// Whether the pair carries more than [`crate::prober::BUSY_RATE`] at the moment (section 8.2).
+    /// Whether the pair carries more than [`BUSY_RATE`] at the moment (section 8.2).
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
     }
@@ -2155,6 +2201,34 @@ fn backoff(failures: &VecDeque<Instant>, now: Instant) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_ends_agree_on_who_decides_and_whether_to_coordinate() {
+        use crate::testutil::node_id;
+        use Reachability::{DialOnly, Public};
+        use Role::{Decide, DecideTogether, FollowTogether};
+
+        let (a, b) = (node_id(1), node_id(2));
+        for (left, right, a_role, b_role) in [
+            (Public, Public, Some(Decide), None),
+            (DialOnly, Public, Some(Decide), None),
+            (Public, DialOnly, None, Some(Decide)),
+            (
+                DialOnly,
+                DialOnly,
+                Some(DecideTogether),
+                Some(FollowTogether),
+            ),
+        ] {
+            assert_eq!(role(&a, left, &b, right), a_role);
+            assert_eq!(role(&b, right, &a, left), b_role);
+            assert_eq!(
+                is_decider(&a, left, &b, right),
+                a_role == Some(Decide) || a_role == Some(DecideTogether)
+            );
+            assert_eq!(is_decider(&b, right, &a, left), b_role == Some(Decide));
+        }
+    }
 
     const MS: Duration = Duration::from_millis(1);
     const TICK: Duration = Duration::from_millis(100);

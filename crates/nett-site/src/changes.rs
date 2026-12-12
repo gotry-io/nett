@@ -512,7 +512,7 @@ pub fn path_kind(state: &State, a: &NodeId, b: &NodeId) -> String {
     // The end that decides reaches the other's obfuscated port
     let obfs = [(ma, mb), (mb, ma)].into_iter().any(|(me, peer)| {
         peer.obfs_port.is_some()
-            && nett_mesh::prober::is_decider(
+            && nett_mesh::path::is_decider(
                 &me.node_id,
                 me.reachability,
                 &peer.node_id,

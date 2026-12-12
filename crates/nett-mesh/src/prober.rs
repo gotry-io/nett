@@ -16,7 +16,8 @@ use crate::config::{Candidate, PeerPathConfig, ProbeToken, Reachability};
 use crate::event::Event;
 use crate::key::PrivateKey;
 use crate::path::{
-    Action, CandidateView, LATE_HORIZON, PathKind, PathStats, PeerPaths, Role, Route, SwitchReason,
+    Action, BUSY_RATE, CandidateView, LATE_HORIZON, OUTSTANDING_TTL, PathKind, PathStats,
+    PeerPaths, RELAY_MONITOR_INTERVAL, Role, Route, SwitchReason, role,
 };
 use crate::probe::{
     self, DIRECT_PROBE, DIRECT_REPLY, KeyId, OuterProbe, OuterReply, PUNCH_ACK, PUNCH_PROPOSAL,
@@ -25,20 +26,12 @@ use crate::probe::{
 };
 use crate::punch::{Observations, Punch, PunchEvent};
 
-/// Upper limit on how long a sent probe waits for a reply; after that it is removed from the lookup table
-/// (each state machine decides loss itself). In-tunnel probes are kept for [`LATE_HORIZON`]: late
-/// replies that queued for a few seconds must also be handed to the path selection state machine
-/// (design/mesh.md section 7).
-pub(crate) const OUTSTANDING_TTL: Duration = Duration::from_secs(2);
 /// Endpoints recorded as blocked at most; a machine has a few relays and public peers.
 pub const MAX_BLOCKED: usize = 64;
 
 /// Upper limit of the lookup table: fewer than 20 in-tunnel probes within 10 seconds for each peer with
 /// traffic, plus probes of candidates and relays.
 const MAX_OUTSTANDING: usize = 4096;
-/// Interval at which the follower measures relays: only to provide the decider with the "relay -> this
-/// machine" leg.
-pub(crate) const RELAY_MONITOR_INTERVAL: Duration = Duration::from_secs(5);
 /// A path through a relay is measured by through probes while one came back through that relay
 /// within this long; after that, from its segments again (ADR 0029).
 pub(crate) const THROUGH_LAPSE: Duration = Duration::from_secs(30);
@@ -46,10 +39,6 @@ pub(crate) const THROUGH_LAPSE: Duration = Duration::from_secs(30);
 pub const ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 /// Probing a peer's paths on request happens at most this often (design/status.md section 4.3).
 pub const PROBE_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
-/// Bytes a second, both directions together (2 Mbit/s), above which a pair is busy: it stays on, or
-/// returns to, its direct path rather than a faster relay with a narrower uplink (design/mesh.md
-/// section 8.2).
-pub const BUSY_RATE: u64 = 250_000;
 /// The traffic rate is measured over this window, from byte counts sampled at most once a
 /// [`BYTE_SAMPLE_INTERVAL`].
 const BUSY_WINDOW: Duration = Duration::from_secs(10);
@@ -319,38 +308,6 @@ fn relay_probe(via: Via, to: SocketAddr, data: Vec<u8>) -> Outgoing {
         Outgoing::Transport { to, data }
     } else {
         Outgoing::WgPort { to, data }
-    }
-}
-
-/// The role of this side in this pair (design/mesh.md sections 8.3 and 8.4); `None` means the side that
-/// follows through roaming.
-pub fn role(
-    own: &NodeId,
-    own_reach: Reachability,
-    peer: &NodeId,
-    peer_reach: Reachability,
-) -> Option<Role> {
-    let decider = is_decider(own, own_reach, peer, peer_reach);
-    match (own_reach, peer_reach, decider) {
-        (Reachability::DialOnly, Reachability::DialOnly, true) => Some(Role::DecideTogether),
-        (Reachability::DialOnly, Reachability::DialOnly, false) => Some(Role::FollowTogether),
-        (_, _, true) => Some(Role::Decide),
-        (_, _, false) => None,
-    }
-}
-
-/// Who decides the path of this pair (design/mesh.md section 8.3): when `dial-only` meets `public`, the
-/// `dial-only` side decides; otherwise the side with the smaller member ID decides.
-pub fn is_decider(
-    own: &NodeId,
-    own_reach: Reachability,
-    peer: &NodeId,
-    peer_reach: Reachability,
-) -> bool {
-    match (own_reach, peer_reach) {
-        (Reachability::DialOnly, Reachability::Public) => true,
-        (Reachability::Public, Reachability::DialOnly) => false,
-        _ => own < peer,
     }
 }
 
@@ -2451,35 +2408,6 @@ mod tests {
             Some(net.relay),
             "starts on the relay"
         );
-    }
-
-    #[test]
-    fn dial_only_member_decides() {
-        let (a, b) = (node_id(1), node_id(2));
-        assert!(is_decider(
-            &a,
-            Reachability::DialOnly,
-            &b,
-            Reachability::Public
-        ));
-        assert!(!is_decider(
-            &b,
-            Reachability::Public,
-            &a,
-            Reachability::DialOnly
-        ));
-        assert!(is_decider(
-            &a,
-            Reachability::Public,
-            &b,
-            Reachability::Public
-        ));
-        assert!(!is_decider(
-            &b,
-            Reachability::Public,
-            &a,
-            Reachability::Public
-        ));
     }
 
     #[test]

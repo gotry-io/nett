@@ -26,7 +26,7 @@ pub mod obfs;
 pub mod open_files;
 pub mod path;
 pub mod probe;
-pub mod prober;
+mod prober;
 pub mod punch;
 pub mod routes;
 pub mod run;

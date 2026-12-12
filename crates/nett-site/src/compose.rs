@@ -12,7 +12,7 @@ use nett_mesh::config::{
     Candidate, DesiredMesh, DesiredMeshDoc, DeviceDoc, ObfsPortDoc, ObfsSecret, PathDoc,
     ProbeToken, Reachability, RelayDoc, RelayMemberDoc,
 };
-use nett_mesh::prober::is_decider;
+use nett_mesh::path::is_decider;
 use nett_trust::revocation::Revocation;
 
 use crate::SiteError;
