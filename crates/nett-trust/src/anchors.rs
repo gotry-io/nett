@@ -67,6 +67,15 @@ pub struct TrustAnchors {
     fingerprint: [u8; 16],
 }
 
+impl TrustAnchorsDoc {
+    /// Validate the anchor list and encode its canonical fingerprint for a join token
+    /// (design/auth.md section 10.5).
+    pub fn token_fingerprint(&self) -> Result<String, AnchorsError> {
+        let anchors = TrustAnchors::from_doc(self)?;
+        Ok(crate::encoding::encode_b64(&anchors.fingerprint()))
+    }
+}
+
 impl TrustAnchors {
     pub fn from_value(value: &Value) -> Result<Self, AnchorsError> {
         let canonical = to_canonical(value)?;
@@ -193,6 +202,15 @@ mod tests {
         assert_eq!(
             anchors.fingerprint()[..],
             Sha256Digest::of(&canonical).0[..16]
+        );
+    }
+
+    #[test]
+    fn token_fingerprint_is_unpadded_base64url_of_the_canonical_digest() {
+        let anchors: TrustAnchorsDoc = serde_json::from_value(doc()).expect("document");
+        assert_eq!(
+            anchors.token_fingerprint().expect("anchors"),
+            "zg29ErBdrc78omB-D6Ccwg"
         );
     }
 

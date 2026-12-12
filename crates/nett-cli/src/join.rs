@@ -12,15 +12,13 @@
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use nett_core::file::read_bounded;
 use nett_core::id::NodeId;
 use nett_mesh::config::{DesiredMeshDoc, MAX_DESIRED_BYTES};
 use nett_mesh::store::{Saved, TRUST_FILE};
 use nett_node::config::HubConfig;
 use nett_proto::token::JoinToken;
-use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
+use nett_trust::anchors::TrustAnchorsDoc;
 
 /// Result of writing the Hub configuration.
 #[derive(Debug, PartialEq, Eq)]
@@ -73,10 +71,10 @@ pub fn join(dir: &Path, state_dir: &Path, token: &str) -> anyhow::Result<Joined>
             token.node_id
         );
     }
-    let fingerprint = TrustAnchors::from_doc(&anchors)
-        .map_err(|e| anyhow::anyhow!("this machine's trust anchors: {e}"))?
-        .fingerprint();
-    if URL_SAFE_NO_PAD.encode(fingerprint) != token.anchors {
+    let fingerprint = anchors
+        .token_fingerprint()
+        .map_err(|e| anyhow::anyhow!("this machine's trust anchors: {e}"))?;
+    if fingerprint != token.anchors {
         bail!(
             "the token belongs to another site: its trust anchors differ from the ones this machine \
              holds. To move this machine to that site, `nett leave` first"
@@ -104,11 +102,14 @@ pub fn join(dir: &Path, state_dir: &Path, token: &str) -> anyhow::Result<Joined>
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use nett_proto::token::Bytes32;
     use nett_site::dir::{SiteDir, new_node_id};
     use nett_site::ops::MachineOptions;
     use nett_site::sign::sign;
     use nett_site::state::NodeKeys;
+    use nett_trust::anchors::TrustAnchors;
     use nett_trust::encoding::Timestamp;
     use nett_trust::keys::X25519PublicKey;
 

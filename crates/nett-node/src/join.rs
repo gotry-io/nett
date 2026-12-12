@@ -6,14 +6,11 @@
 
 use std::path::Path;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use nett_core::id::NodeId;
 use nett_mesh::config::DesiredMeshDoc;
 use nett_mesh::key::PrivateKey;
 use nett_proto::token::JoinToken;
 use nett_trust::admission::{AdmissionProofDoc, AdmissionProofKind, PROOF_V1};
-use nett_trust::anchors::TrustAnchors;
 use nett_trust::signing::EnrollmentKeyPair;
 use x25519_dalek::StaticSecret;
 
@@ -98,10 +95,11 @@ fn check(desired: &[u8], node_id: &NodeId, anchors: &str) -> Result<(), EnrollEr
             doc.node_id
         )));
     }
-    let fingerprint = TrustAnchors::from_doc(&doc.trust_anchors)
-        .map_err(|e| EnrollError::Mismatch(format!("carries invalid trust anchors: {e}")))?
-        .fingerprint();
-    if URL_SAFE_NO_PAD.encode(fingerprint) != anchors {
+    let fingerprint = doc
+        .trust_anchors
+        .token_fingerprint()
+        .map_err(|e| EnrollError::Mismatch(format!("carries invalid trust anchors: {e}")))?;
+    if fingerprint != anchors {
         return Err(EnrollError::Mismatch(
             "carries other trust anchors than the token".into(),
         ));

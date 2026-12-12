@@ -1848,7 +1848,6 @@ dependencies = [
 name = "nett-node"
 version = "0.14.0"
 dependencies = [
- "base64 0.23.1",
  "bytes",
  "futures-util",
  "http-body-util",

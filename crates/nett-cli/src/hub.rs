@@ -26,7 +26,6 @@ use nett_site::compose::connections;
 use nett_site::dir::SiteDir;
 use nett_site::state::State;
 use nett_site::updates::Updates;
-use nett_trust::anchors::TrustAnchors;
 use nett_trust::encoding::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +36,8 @@ pub const SITE_HUB_FILE: &str = "hub.json";
 /// only, does not read the token.
 pub const INSTALL_SCRIPT: &str = "curl -fsSL https://nett.gotry.io/install.sh | sh";
 /// Validity period of an enrollment token (design/auth.md section 8.1).
-pub const ENROLL_VALIDITY_SECS: i64 = 30 * 60;
+const ENROLL_MINUTES: i64 = 30;
+pub const ENROLL_VALIDITY_SECS: i64 = ENROLL_MINUTES * 60;
 /// Upper bound for waiting for the machines to confirm after a push (design/hub.md section 3.2).
 const WAIT_APPLIED: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(300);
@@ -386,18 +386,7 @@ pub fn join_token(hub: &SiteHub, state: &State, name: &NodeName) -> anyhow::Resu
     if m.keys.is_none() {
         bail!("{name} has no keys in the site; joining new machines through the Hub comes later");
     }
-    let anchors = TrustAnchors::from_doc(&state.trust_anchors)
-        .map_err(|e| anyhow::anyhow!("the site's trust anchors: {e}"))?;
-    use base64::Engine as _;
-    Ok(JoinToken {
-        url: hub.url.clone(),
-        hub_key: hub.hub_key,
-        node_id: m.node_id.to_string(),
-        anchors: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(anchors.fingerprint()),
-        tls_fingerprint: hub.tls_fingerprint,
-        enroll: None,
-    }
-    .encode())
+    machine_token(hub, state, &m.node_id, None)
 }
 
 /// Enrollment token for a new machine (design/hub.md section 6): adds the enrollment private key
@@ -413,19 +402,30 @@ pub fn enrollment_token(
         .enrollment
         .as_ref()
         .with_context(|| format!("{name} is not waiting to join"))?;
-    let anchors = TrustAnchors::from_doc(&state.trust_anchors)
+    let enroll = Enroll {
+        key: Secret32::new(*seed),
+        expires_at: pending.expires_at,
+    };
+    machine_token(hub, state, &m.node_id, Some(enroll))
+}
+
+fn machine_token(
+    hub: &SiteHub,
+    state: &State,
+    node_id: &NodeId,
+    enroll: Option<Enroll>,
+) -> anyhow::Result<String> {
+    let anchors = state
+        .trust_anchors
+        .token_fingerprint()
         .map_err(|e| anyhow::anyhow!("the site's trust anchors: {e}"))?;
-    use base64::Engine as _;
     Ok(JoinToken {
         url: hub.url.clone(),
         hub_key: hub.hub_key,
-        node_id: m.node_id.to_string(),
-        anchors: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(anchors.fingerprint()),
+        node_id: node_id.to_string(),
+        anchors,
         tls_fingerprint: hub.tls_fingerprint,
-        enroll: Some(Enroll {
-            key: Secret32::new(*seed),
-            expires_at: pending.expires_at,
-        }),
+        enroll,
     }
     .encode())
 }
@@ -433,7 +433,7 @@ pub fn enrollment_token(
 /// The one line to run on the new machine (design/hub.md section 3.3): the same on all platforms.
 pub fn print_enrollment(name: &NodeName, token: &str) {
     outln!(
-        "On {name}, run within 30 minutes (once):\n  {INSTALL_SCRIPT} && sudo nett install {token}"
+        "On {name}, run within {ENROLL_MINUTES} minutes (once):\n  {INSTALL_SCRIPT} && sudo nett install {token}"
     );
 }
 

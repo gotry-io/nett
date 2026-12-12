@@ -64,6 +64,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] Service polls and the signing identity check read complete streams under `pipefail`. Run `actionlint` when editing the workflows.
 - [x] The lab redacts protocol tokens at the command error and report boundaries. A test checks join tokens, link codes and owner tokens in arguments, standard error and report details.
 - [x] Link codes and both sides of the link API hide credentials in `Debug`. The protocol tests check diagnostic output and serialized round trips separately.
+- [x] `TrustAnchorsDoc::token_fingerprint` validates and encodes the anchor list for issuance, local membership and enrollment. An independent digest fixture pins its text. Both token issuers use the same machine fields and keep their eligibility checks separate.
 - [ ] Keep join token configuration with the join command and token prefixes with the protocol.
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
