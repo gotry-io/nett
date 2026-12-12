@@ -354,8 +354,8 @@ pub fn forget_upgrades(dir: &str) -> anyhow::Result<()> {
     remove_files(
         dir,
         &[
-            nett_node::upgrade::STATE_FILE,
-            nett_node::upgrade::MARKER_FILE,
+            nett_node::upgrade_state::STATE_FILE,
+            nett_node::upgrade_state::MARKER_FILE,
         ],
     )
 }
@@ -414,7 +414,7 @@ mod tests {
             "desired.json",
             nett_node::config::HUB_FILE,
             nett_node::session::BACKUP_FILE,
-            nett_node::upgrade::STATE_FILE,
+            nett_node::upgrade_state::STATE_FILE,
             "nett",
         ] {
             fs::write(dir.join(name), b"x").expect("write");

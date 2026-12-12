@@ -595,7 +595,7 @@ fn check_install(dir: &Path) -> Vec<Finding> {
             ));
         }
     }
-    if let Some((version, reason)) = nett_node::upgrade::last_failure(dir) {
+    if let Some((version, reason)) = nett_node::upgrade_state::last_failure(dir) {
         out.push(Finding::warn(
             "upgrade",
             format!("version {version} was not installed: {reason}"),

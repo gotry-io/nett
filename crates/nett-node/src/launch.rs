@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use nett_trust::release::{MAX_PROGRAM_BYTES, ProgramDigest, ReleaseKeys, Version, verify_signed};
 
-use crate::upgrade::{MAX_STARTS, Marker, clear_marker, read_marker, record_failure, write_marker};
+use crate::upgrade_state::{MAX_STARTS, clear_marker, mark_pending, read_marker, record_failure};
 
 /// Largest signature file read.
 const MAX_SIGNATURE_BYTES: u64 = 4096;
@@ -72,14 +72,7 @@ impl Staged {
         }
         rename(&signature(&incoming), &signature(&program))?;
         rename(&incoming, &program)?;
-        write_marker(
-            &self.dir,
-            &Marker {
-                version: version.to_string(),
-                previous: self.current.to_string(),
-                starts: 0,
-            },
-        )?;
+        mark_pending(&self.dir, version, self.current)?;
         tracing::info!(%version, path = %program.display(), "placed the new version");
         Ok(())
     }
@@ -141,22 +134,17 @@ impl Staged {
             if start
                 && let Some(mut marker) = read_marker(&self.dir)
                 && marker.version == version.to_string()
+                && !marker.count_start(&self.dir)
             {
-                if marker.starts >= MAX_STARTS {
-                    let reason = format!(
-                        "{} {version} started {MAX_STARTS} times without settling; back to {}",
-                        self.name, marker.previous
-                    );
-                    tracing::warn!(%version, %reason, "rolling back the new version");
-                    record_failure(&self.dir, version, &reason);
-                    self.restore();
-                    rollback();
-                    continue;
-                }
-                marker.starts += 1;
-                if let Err(e) = write_marker(&self.dir, &marker) {
-                    tracing::warn!(error = %e, "counting the start of the new version");
-                }
+                let reason = format!(
+                    "{} {version} started {MAX_STARTS} times without settling; back to {}",
+                    self.name, marker.previous
+                );
+                tracing::warn!(%version, %reason, "rolling back the new version");
+                record_failure(&self.dir, version, &reason);
+                self.restore();
+                rollback();
+                continue;
             }
             return Check::Newer { version, file };
         }
@@ -485,9 +473,9 @@ mod tests {
             None,
             "the version before has settled already"
         );
-        let failed = crate::upgrade::failed(&d.staged.dir);
+        let failed = crate::upgrade_state::failure(&d.staged.dir, "0.5.2").expect("failed version");
         assert!(
-            failed["0.5.2"].contains("started 3 times without settling"),
+            failed.contains("started 3 times without settling"),
             "{failed:?}"
         );
         assert_eq!(check(), v("0.5.1"), "and keeps running it");

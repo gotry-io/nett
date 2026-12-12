@@ -311,7 +311,7 @@ impl Hub {
                 .mirror
                 .as_ref()
                 .is_some_and(|m| m.refused(&version, &staged.target))
-            && !nett_node::upgrade::failed(&staged.dir).contains_key(&version)
+            && nett_node::upgrade_state::failure(&staged.dir, &version).is_none()
     }
 
     /// The approved upgrade of the Hub, once its program waits in the data directory.
@@ -416,7 +416,7 @@ impl Hub {
     /// program of a higher release could not be placed yet.
     pub fn upgrade_problem(&self) -> Option<String> {
         let staged = self.upgrade.as_ref()?;
-        let failed = nett_node::upgrade::last_failure(&staged.dir)
+        let failed = nett_node::upgrade_state::last_failure(&staged.dir)
             .filter(|(version, _)| *version > staged.current)
             .map(|(version, reason)| format!("{version}: {reason}"));
         failed.or_else(|| {

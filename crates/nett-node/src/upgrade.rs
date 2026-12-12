@@ -5,7 +5,6 @@
 //! back when it does not come up. The replaced program is kept as `nett.previous`, the only version a
 //! machine rolls back to. Nothing here trusts the Hub: the signature decides.
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,15 +13,14 @@ use std::time::Duration;
 use nett_trust::release::{
     Manifest, Program, ReleaseError, ReleaseKeys, Version, verify_program_digests,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::fetch::{FetchError, HubLink, ProgramFile};
+use crate::upgrade_state::{
+    MAX_STARTS, Marker, clear_marker, failure, mark_pending, read_marker, record_failure,
+};
 
 /// How long a new program's mesh has to answer once it has started.
 pub const MESH_START: Duration = Duration::from_secs(60);
-/// A new version that starts this many times without connecting to the Hub (and without running
-/// for `SETTLED`) is rolled back.
-pub(crate) const MAX_STARTS: u32 = 3;
 /// After running this long, a new version counts as working even while the Hub is away.
 pub const SETTLED: Duration = Duration::from_secs(5 * 60);
 /// After the program of a release could not be fetched, it is fetched again after this long, then
@@ -30,12 +28,6 @@ pub const SETTLED: Duration = Duration::from_secs(5 * 60);
 const RETRY_FIRST: Duration = Duration::from_secs(60);
 const RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Failed versions remembered so that they are not tried again.
-const MAX_FAILED: usize = 16;
-
-pub const STATE_FILE: &str = "upgrade.json";
-pub const MARKER_FILE: &str = "upgrade-pending.json";
-
 /// What the upgrade checks and restarts besides the program: the mesh in this process, and the
 /// relay on Linux (design/release.md section 7); the service manager on a real machine, a double in
 /// tests.
@@ -117,73 +109,6 @@ pub enum Start {
     RolledBack(String),
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct State {
-    /// Version → why it was not installed or was rolled back.
-    #[serde(default)]
-    failed: BTreeMap<String, String>,
-}
-
-/// The upgrade marker: a new version that has not settled yet, and how often it started.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Marker {
-    pub(crate) version: String,
-    pub(crate) previous: String,
-    pub(crate) starts: u32,
-}
-
-/// The versions in `dir`'s `upgrade.json` that were not installed or were rolled back, with why.
-pub fn failed(dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read(dir.join(STATE_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<State>(&b).ok())
-        .unwrap_or_default()
-        .failed
-}
-
-/// The highest version that was not installed or was rolled back, with why.
-pub fn last_failure(dir: &Path) -> Option<(Version, String)> {
-    failed(dir)
-        .into_iter()
-        .filter_map(|(v, reason)| Some((v.parse().ok()?, reason)))
-        .max_by_key(|(v, _)| *v)
-}
-
-pub(crate) fn record_failure(dir: &Path, version: Version, reason: &str) {
-    let mut state = State {
-        failed: failed(dir),
-    };
-    state.failed.insert(version.to_string(), reason.to_owned());
-    while state.failed.len() > MAX_FAILED {
-        let Some(oldest) = state.failed.keys().next().cloned() else {
-            break;
-        };
-        state.failed.remove(&oldest);
-    }
-    if let Ok(json) = serde_json::to_vec_pretty(&state)
-        && let Err(e) = crate::config::write_private(&dir.join(STATE_FILE), &json)
-    {
-        tracing::warn!(error = %e, "recording the failed upgrade");
-    }
-}
-
-pub(crate) fn read_marker(dir: &Path) -> Option<Marker> {
-    std::fs::read(dir.join(MARKER_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-}
-
-pub(crate) fn write_marker(dir: &Path, marker: &Marker) -> Result<(), String> {
-    let json = serde_json::to_vec(marker).map_err(|e| e.to_string())?;
-    crate::config::write_private(&dir.join(MARKER_FILE), &json)
-}
-
-pub(crate) fn clear_marker(dir: &Path) {
-    std::fs::remove_file(dir.join(MARKER_FILE)).ok();
-}
-
 pub struct Upgrader {
     pub keys: ReleaseKeys,
     pub target: String,
@@ -220,8 +145,8 @@ impl Upgrader {
         if version <= self.current {
             return Ok(Plan::Current);
         }
-        if let Some(reason) = failed(&self.dir).get(&manifest.version) {
-            return Ok(Plan::Failed(reason.clone()));
+        if let Some(reason) = failure(&self.dir, &manifest.version) {
+            return Ok(Plan::Failed(reason));
         }
         Ok(match manifest.programs.get(&self.target) {
             Some(program) => Plan::Upgrade {
@@ -284,7 +209,7 @@ impl Upgrader {
 
     fn failed(&self, version: Version, reason: String) -> String {
         tracing::warn!(%version, %reason, "upgrade not installed");
-        self.record_failure(version, &reason);
+        record_failure(&self.dir, version, &reason);
         reason
     }
 
@@ -389,16 +314,14 @@ impl Upgrader {
             return Start::Continue;
         };
         let paths = self.clone_paths();
-        let Some(mut marker) = paths.marker() else {
+        let Some(mut marker) = read_marker(&paths.dir) else {
             return Start::Continue;
         };
         if marker.version != self.current.to_string() {
-            paths.clear_marker();
+            clear_marker(&self.dir);
             return Start::Continue;
         }
-        marker.starts += 1;
-        if marker.starts <= MAX_STARTS {
-            paths.write_marker(&marker).ok();
+        if marker.count_start(&self.dir) {
             return Start::Continue;
         }
         let reason = format!(
@@ -415,9 +338,7 @@ impl Upgrader {
             return Start::Continue;
         };
         let paths = self.clone_paths();
-        let Some(marker) = paths
-            .marker()
-            .filter(|m| m.version == self.current.to_string())
+        let Some(marker) = read_marker(&self.dir).filter(|m| m.version == self.current.to_string())
         else {
             return Start::Continue;
         };
@@ -439,9 +360,9 @@ impl Upgrader {
             return Start::Continue;
         }
         if let Ok(version) = marker.version.parse() {
-            self.record_failure(version, &reason);
+            record_failure(&self.dir, version, &reason);
         }
-        paths.clear_marker();
+        clear_marker(&self.dir);
         Start::RolledBack(reason)
     }
 
@@ -453,10 +374,8 @@ impl Upgrader {
         let Install::Replace { services, .. } = &self.install else {
             return;
         };
-        let settling = self
-            .clone_paths()
-            .marker()
-            .is_some_and(|m| m.version == self.current.to_string());
+        let settling =
+            read_marker(&self.dir).is_some_and(|m| m.version == self.current.to_string());
         if !settling {
             services.restart_helpers();
         }
@@ -466,13 +385,9 @@ impl Upgrader {
     pub fn settled(&self) {
         match &self.install {
             Install::Replace { services, .. } => {
-                let paths = self.clone_paths();
-                if paths
-                    .marker()
-                    .is_some_and(|m| m.version == self.current.to_string())
-                {
+                if read_marker(&self.dir).is_some_and(|m| m.version == self.current.to_string()) {
                     tracing::info!(version = %self.current, "upgrade complete");
-                    paths.clear_marker();
+                    clear_marker(&self.dir);
                     services.restart_helpers();
                 }
             }
@@ -482,10 +397,6 @@ impl Upgrader {
                 }
             }
         }
-    }
-
-    fn record_failure(&self, version: Version, reason: &str) {
-        record_failure(&self.dir, version, reason);
     }
 }
 
@@ -538,11 +449,7 @@ impl Paths {
         {
             tracing::warn!(error = %e, "updating the command copy");
         }
-        self.write_marker(&Marker {
-            version: version.to_string(),
-            previous: current.to_string(),
-            starts: 0,
-        })?;
+        mark_pending(&self.dir, version, current)?;
         tracing::info!(%version, "installed; the service restarts on it");
         Ok(())
     }
@@ -550,18 +457,6 @@ impl Paths {
     fn restore(&self) -> Result<(), String> {
         std::fs::rename(self.previous(), &self.program)
             .map_err(|e| format!("restoring {}: {e}", self.previous().display()))
-    }
-
-    fn marker(&self) -> Option<Marker> {
-        read_marker(&self.dir)
-    }
-
-    fn write_marker(&self, marker: &Marker) -> Result<(), String> {
-        write_marker(&self.dir, marker)
-    }
-
-    fn clear_marker(&self) {
-        clear_marker(&self.dir);
     }
 }
 
@@ -683,7 +578,7 @@ mod tests {
         let (_, other) = release("0.2.0", "aarch64-apple-darwin", b"new");
         assert_eq!(up.plan(&other), Ok(Plan::NoProgram));
         assert!(up.plan(b"{not json").is_err());
-        up.record_failure("0.2.0".parse().expect("v"), "it broke");
+        record_failure(&up.dir, "0.2.0".parse().expect("v"), "it broke");
         assert_eq!(up.plan(&manifest), Ok(Plan::Failed("it broke".into())));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -704,7 +599,13 @@ mod tests {
             std::fs::read(dir.join("nett.previous")).expect("previous"),
             b"old program"
         );
-        assert_eq!(up.clone_paths().marker().map(|m| m.starts), Some(0));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(up.dir.join("upgrade-pending.json")).expect("marker")
+            )
+            .expect("json")["starts"],
+            0
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -727,7 +628,7 @@ mod tests {
         };
         assert!(reason.contains("restored 0.1.5"), "{reason}");
         assert_eq!(std::fs::read(&up.program).expect("program"), b"old program");
-        assert!(paths.marker().is_none());
+        assert!(read_marker(&paths.dir).is_none());
         up.current = "0.1.5".parse().expect("v");
         let (_, manifest) = release("0.2.0", "x86_64-unknown-linux-musl", b"x");
         assert!(matches!(up.plan(&manifest), Ok(Plan::Failed(_))));
@@ -740,9 +641,9 @@ mod tests {
         services.healthy.store(true, Ordering::SeqCst);
         assert_eq!(up.on_start(), Start::Continue);
         assert_eq!(up.check_started(), Start::Continue);
-        assert!(paths.marker().is_some());
+        assert!(read_marker(&paths.dir).is_some());
         up.settled();
-        assert!(paths.marker().is_none());
+        assert!(read_marker(&paths.dir).is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -789,7 +690,7 @@ mod tests {
         );
         installed.expect("installed");
         assert_eq!(std::fs::read(&up.program).expect("program"), b"new program");
-        assert!(up.clone_paths().marker().is_some());
+        assert!(read_marker(&up.dir).is_some());
     }
 
     /// A program that cannot be fetched, or that fails verification while another source is
@@ -828,7 +729,10 @@ mod tests {
             .map(|s| s.rsplit("trying again in ").next().unwrap_or_default())
             .collect();
         assert_eq!(waits, ["1 min", "2 min", "4 min"]);
-        assert!(failed(&up.dir).is_empty(), "nothing marked failed");
+        assert!(
+            crate::upgrade_state::last_failure(&up.dir).is_none(),
+            "nothing marked failed"
+        );
     }
 
     /// A transfer from the Hub that breaks off is taken up from the Hub again later, not from the
@@ -893,37 +797,13 @@ mod tests {
         );
         let reason = result.expect_err("refused");
         assert!(reason.contains("does not trust"), "{reason}");
-        assert!(failed(&up.dir).contains_key("0.2.0"));
+        assert!(failure(&up.dir, "0.2.0").is_some());
         assert_eq!(std::fs::read(&up.program).expect("program"), b"old program");
         assert!(!dir.join("nett.new").exists());
     }
 
     /// A new version that keeps exiting before it settles, its mesh included, goes back to the
     /// previous program
-    #[test]
-    fn the_installer_reads_existing_pending_and_failed_upgrades() {
-        let dir = tempfile::tempdir().expect("temp");
-        let path = dir.path();
-        std::fs::write(
-            path.join("upgrade-pending.json"),
-            br#"{"version":"0.10.0","previous":"0.9.0","starts":2}"#,
-        )
-        .expect("pending");
-        let marker = read_marker(path).expect("upgrade");
-        assert_eq!(marker.version, "0.10.0");
-        assert_eq!(marker.previous, "0.9.0");
-        assert_eq!(marker.starts, 2);
-        std::fs::write(
-            path.join("upgrade.json"),
-            br#"{"failed":{"0.9.0":"earlier","0.10.0":"later"}}"#,
-        )
-        .expect("failed");
-        assert_eq!(
-            last_failure(path),
-            Some(("0.10.0".parse().expect("version"), "later".to_owned()))
-        );
-    }
-
     #[test]
     fn a_new_version_that_keeps_exiting_is_rolled_back() {
         let (_dir_tmp, dir) = temp("starts");
@@ -933,13 +813,7 @@ mod tests {
         std::fs::write(dir.join("nett.previous"), b"old program").expect("previous");
         std::fs::write(&up.program, b"new program").expect("program");
         up.current = "0.2.0".parse().expect("v");
-        up.clone_paths()
-            .write_marker(&Marker {
-                version: "0.2.0".into(),
-                previous: "0.1.5".into(),
-                starts: 0,
-            })
-            .expect("marker");
+        mark_pending(&up.dir, up.current, "0.1.5".parse().expect("previous")).expect("marker");
         for _ in 0..MAX_STARTS {
             assert_eq!(up.on_start(), Start::Continue);
         }
@@ -954,15 +828,10 @@ mod tests {
         assert!(matches!(up.plan(&manifest), Ok(Plan::Failed(_))));
 
         // a version that settles clears its marker
-        up.clone_paths()
-            .write_marker(&Marker {
-                version: "0.1.5".into(),
-                previous: "0.1.4".into(),
-                starts: 1,
-            })
-            .expect("marker");
+        mark_pending(&up.dir, up.current, "0.1.4".parse().expect("previous")).expect("marker");
+        assert!(read_marker(&up.dir).expect("pending").count_start(&up.dir));
         up.settled();
-        assert!(up.clone_paths().marker().is_none());
+        assert!(read_marker(&up.dir).is_none());
         // the helpers move to the settled program, once
         assert_eq!(services.helper_restarts.load(Ordering::SeqCst), 1);
         up.settled();
@@ -981,13 +850,8 @@ mod tests {
         let (mut up, services) = upgrader(&dir, keys, true);
         // as an upgrade installed it: the new version runs with its marker
         up.current = "0.2.0".parse().expect("v");
-        up.clone_paths()
-            .write_marker(&Marker {
-                version: "0.2.0".into(),
-                previous: "0.1.5".into(),
-                starts: 1,
-            })
-            .expect("marker");
+        mark_pending(&up.dir, up.current, "0.1.5".parse().expect("previous")).expect("marker");
+        assert!(read_marker(&up.dir).expect("pending").count_start(&up.dir));
         assert_eq!(up.on_start(), Start::Continue);
         // nett-node found the relay's unit changed with the program and rewrote it
         up.helper_units_changed();

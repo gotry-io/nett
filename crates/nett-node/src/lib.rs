@@ -18,4 +18,5 @@ pub mod services;
 pub mod session;
 pub mod tls;
 pub mod upgrade;
+pub mod upgrade_state;
 pub mod url;
