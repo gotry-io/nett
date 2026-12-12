@@ -18,6 +18,17 @@ policy in the workspace. Within a package, place a shared contract with the code
 its invariants. Callers depend on that contract. Keep platform and process setup at the
 edges. Test interoperability where separately built programs meet.
 
+The architecture integration test in `nett-lab` visits the Rust syntax trees rooted at
+each package's `lib.rs` and `main.rs`. Group submodules with their top-level owner and
+combine platform variants, including explicit path overrides. Follow `crate::` and
+`super::` references and imports outside `#[cfg(test)]` modules. Reject cycles and direct
+imports of platform implementations in mesh policy. Run this on both CI targets. The
+parser is a test dependency of a development tool.
+
+This graph covers explicit source references. Resolving glob imports, re-exports through
+the crate root, generated code and macro expansion remains outside its scope. Rust
+visibility and the platform builds still matter.
+
 ## Rationale
 
 A dependency review then has two concrete questions. Which operation needs the edge?

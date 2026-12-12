@@ -64,7 +64,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
 - [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
 - [x] `proto::api` paths drive clients, routing and OpenAPI. `published_owner_operations_require_authentication` checks methods and permissions against the running router.
-- [ ] Check internal dependency direction across platforms.
+- [x] `cargo test --locked -p nett-lab --test architecture` rejects top-level import cycles and direct dependencies from mesh policy on platform implementations. The original `net → topology → material → net` lab cycle fails this test.
 
 ### Decisions that need separate approval
 

@@ -11,6 +11,10 @@ publish.workspace = true
 # Test directories removed when a test ends; the tests are in the modules built only on Linux
 tempfile.workspace = true
 
+[dev-dependencies]
+# Parse the workspace module graph in the architecture test on either platform.
+syn.workspace = true
+
 [lints]
 workspace = true
 
