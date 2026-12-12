@@ -9,6 +9,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   peer with the address it had learned, so a `dial-only` machine went on sending it a keepalive
   every 25 seconds and handshaking every 2 minutes until one of them restarted, and `nett status`
   showed the pair connected.
+- When several upgrades fail, `nett doctor` reports the highest failed version. For example,
+  it selects 0.10.0 ahead of 0.9.0.
+- If a forwarding service exits on an invalid configuration, it releases its loopback ports
+  so the next start can use them.
 
 ## [0.14.0] - 2026-12-11
 
