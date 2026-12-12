@@ -8,6 +8,28 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
+use nett_proto::token::{JOIN_PREFIX, LINK_PREFIX, OWNER_PREFIX};
+
+/// Hide join tokens, link codes and owner tokens in diagnostics.
+/// Successful command output still carries the original token to the next command.
+pub fn redact_tokens(mut text: String) -> String {
+    for prefix in [JOIN_PREFIX, LINK_PREFIX, OWNER_PREFIX] {
+        if !text.contains(prefix) {
+            continue;
+        }
+        let mut visible = String::new();
+        let mut rest = text.as_str();
+        while let Some((before, body)) = rest.split_once(prefix) {
+            visible.push_str(before);
+            visible.push_str("[redacted]");
+            rest = body
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        }
+        visible.push_str(rest);
+        text = visible;
+    }
+    text
+}
 
 /// Default timeout of a single command.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -45,13 +67,13 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    let shown = format!(
+    let shown = redact_tokens(format!(
         "{program} {}",
         args.iter()
             .map(|a| a.to_string_lossy())
             .collect::<Vec<_>>()
             .join(" ")
-    );
+    ));
     let mut child = Command::new(program)
         .args(&args)
         .stdin(if input.is_some() {
@@ -79,7 +101,10 @@ where
     let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
     match status {
         Some(status) if status.success() => Ok(stdout),
-        Some(status) => bail!("`{shown}` failed ({status}): {}", stderr.trim()),
+        Some(status) => bail!(
+            "`{shown}` failed ({status}): {}",
+            redact_tokens(stderr).trim()
+        ),
         None => bail!("`{shown}` did not finish within {timeout:?}"),
     }
 }

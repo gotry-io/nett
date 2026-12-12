@@ -62,6 +62,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `linux::nft` encodes appended inet rules, metadata and verdicts. The host firewall prepends rules with its own interface encoding. Netlink tests check byte order. Linux lab scenarios cover access, gateway forwarding and devices.
 - [x] Both platform jobs build public Rust documentation with warnings as errors. Public contracts refer to public types and describe private behavior in words.
 - [x] Service polls and the signing identity check read complete streams under `pipefail`. Run `actionlint` when editing the workflows.
+- [x] The lab redacts protocol tokens at the command error and report boundaries. A test checks join tokens, link codes and owner tokens in arguments, standard error and report details.
 - [ ] Keep join token configuration with the join command and token prefixes with the protocol.
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.

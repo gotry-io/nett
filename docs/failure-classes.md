@@ -414,12 +414,14 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Where it holds**
 
+- Lab command errors and report details redact join tokens, Hub link codes and owner tokens. Commands pass their original output to the next step.
 - Each key type prints as redacted: the mesh's private key, probe tokens, obfuscation keys, the relay key and the backup key;
 - The transport configuration, which the lab's event file writes whole, serializes its obfuscation keys as redacted; it goes to the transport in memory only.
 
 **Guards**
 
 - `nett-core:a_serialized_configuration_carries_no_key`
+- `nett-lab:reports_and_command_errors_hide_tokens`
 
 **Not yet guarded**: the redacted `Debug` of each key type; each is one implementation next to its type.
 

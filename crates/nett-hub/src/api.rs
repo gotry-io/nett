@@ -19,6 +19,7 @@ use nett_proto::api::{
     LinkResponse, MachineStatus, Problem, PushResponse, SITE_PATH, STATUS_PATH, StatusResponse,
     UPDATES_PATH,
 };
+use nett_proto::token::OWNER_PREFIX;
 use nett_site::state::State;
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
 
@@ -173,7 +174,7 @@ pub(crate) async fn link(AxumState(hub): AxumState<Arc<Hub>>, request: Request) 
         _ => return internal("the system random number generator failed"),
     };
     let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    let token = format!("nett_tok_{id}_{}", URL_SAFE_NO_PAD.encode(secret));
+    let token = format!("{OWNER_PREFIX}{id}_{}", URL_SAFE_NO_PAD.encode(secret));
     let anchors_json = match serde_json::to_string(&anchors) {
         Ok(j) => j,
         Err(e) => return internal(e),

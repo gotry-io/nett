@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 
 pub const LINK_PREFIX: &str = "nett_lnk_";
 pub const JOIN_PREFIX: &str = "nett_enr_";
+/// The Hub issues an opaque owner token when the site links (auth.md section 6).
+pub const OWNER_PREFIX: &str = "nett_tok_";
+
 /// Upper limit on token text: far larger than these fields, which prevents parsing something else
 /// as a token.
 const MAX_TOKEN: usize = 4096;

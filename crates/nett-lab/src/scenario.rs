@@ -81,11 +81,7 @@ impl Report {
 
     /// Data that is only recorded, not judged.
     fn record(&mut self, name: &str, detail: impl Into<String>) {
-        self.checks.push(Check {
-            name: name.to_owned(),
-            passed: true,
-            detail: detail.into(),
-        });
+        self.check(name, true, detail);
     }
 
     fn check(&mut self, name: &str, passed: bool, detail: impl Into<String>) {
@@ -93,7 +89,7 @@ impl Report {
         self.checks.push(Check {
             name: name.to_owned(),
             passed,
-            detail: detail.into(),
+            detail: crate::cmd::redact_tokens(detail.into()),
         });
     }
 }
@@ -4827,4 +4823,37 @@ pub fn access(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Report
         );
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_and_command_errors_hide_tokens() {
+        let join = "nett_enr_sample-Key_123";
+        let link = "nett_lnk_sampleLink";
+        let owner = "nett_tok_00_sampleOwner";
+        let output = run("echo", [join, link, owner]).expect("echo");
+        assert_eq!(output.trim(), format!("{join} {link} {owner}"));
+        let error = run(
+            "cat",
+            [
+                format!("/nonexistent/{join}"),
+                format!("/nonexistent/{link}"),
+                format!("/nonexistent/{owner}"),
+            ],
+        )
+        .expect_err("missing files")
+        .to_string();
+        let mut report = Report::new("tokens");
+        report.record("invite", &output);
+        report.check("join", false, format!("install {join}\nlink {link}"));
+        let json = serde_json::to_string(&report).expect("report");
+        for text in [&error, &json] {
+            assert!(!text.contains("sample"));
+            assert!(text.contains("[redacted]"));
+        }
+        assert!(error.contains("cat") && json.contains("install"));
+    }
 }
