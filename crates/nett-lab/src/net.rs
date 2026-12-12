@@ -12,6 +12,8 @@ use anyhow::Context as _;
 use crate::cmd::{COMMAND_TIMEOUT, run, run_in, run_with_input};
 use crate::topology::{Nat, Topology};
 
+/// Namespace of Headscale and DERP, attached to the "public network" bridge.
+pub const CONTROL_NETNS: &str = "nl-ctl";
 pub const INET_NETNS: &str = "nl-inet";
 /// The "stranger" that sends unauthenticated probes in scenario 18: attached to the "public
 /// network" and not a member.
@@ -56,6 +58,11 @@ fn lan_ipv6(router: u8, host: u16) -> Ipv6Addr {
 /// The router's IPv6 address on the "public network" side.
 fn wan_ipv6(router: u8) -> Ipv6Addr {
     Ipv6Addr::new(0x2001, 0xdb8, 0x100, 0, 0, 0, 0, 200 + u16::from(router))
+}
+
+/// Namespace of the `i`-th standalone DERP.
+pub fn derp_netns(i: usize) -> String {
+    netns(&format!("derp{i}"))
 }
 
 pub fn netns(name: &str) -> String {
@@ -182,9 +189,9 @@ impl Underlay {
     fn all_netns(&self) -> Vec<String> {
         let mut all = vec![
             INET_NETNS.to_owned(),
-            crate::tailscale::CONTROL_NETNS.to_owned(),
-            crate::tailscale::derp_netns(1),
-            crate::tailscale::derp_netns(2),
+            CONTROL_NETNS.to_owned(),
+            derp_netns(1),
+            derp_netns(2),
             OUTSIDER_NETNS.to_owned(),
         ];
         all.extend(DEVICE_NETNS.map(str::to_owned));

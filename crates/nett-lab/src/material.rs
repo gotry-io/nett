@@ -37,7 +37,7 @@ use serde::Serialize;
 
 use crate::cmd;
 use crate::net::Underlay;
-use crate::topology::Topology;
+use crate::topology::{Over, Topology, relay_of};
 
 /// Addresses used when generating the configuration: lab A takes them from this machine's network
 /// plan ([`Underlay`]), lab B from the real addresses written in the topology ([`Topology`],
@@ -85,38 +85,6 @@ pub const RELAY_OBFS_PORT: u16 = 41910;
 pub const MACHINE_OBFS_PORT: u16 = 41920;
 /// The lab site's padding range for obfuscated UDP (design/obfuscation.md section 4).
 const OBFS_PADDING: ObfsPadding = ObfsPadding { min: 16, max: 200 };
-
-/// How a candidate through a relay reaches it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Over {
-    Udp,
-    Obfs,
-    /// TLS to nett-relay, checked by its certificate's fingerprint.
-    Tls,
-    /// TLS to the reverse proxy on the relay's machine, checked by the relay's domain
-    /// ([`relay_domain`]) and the CA certificates the member trusts (design/mesh.md section 5.3).
-    Proxy,
-}
-
-impl Over {
-    /// Reaches the relay over the TLS transport.
-    pub fn tls(self) -> bool {
-        matches!(self, Over::Tls | Over::Proxy)
-    }
-}
-
-/// Candidates `relay:<relay>`, `relay-obfs:<relay>`, `relay-tls:<relay>` and `relay-proxy:<relay>`:
-/// the relay's name, and how the candidate reaches it.
-pub fn relay_of(candidate: &str) -> Option<(&str, Over)> {
-    [
-        ("relay:", Over::Udp),
-        ("relay-obfs:", Over::Obfs),
-        ("relay-tls:", Over::Tls),
-        ("relay-proxy:", Over::Proxy),
-    ]
-    .into_iter()
-    .find_map(|(prefix, over)| candidate.strip_prefix(prefix).map(|r| (r, over)))
-}
 
 /// Node information recorded in the lab material, for scenario checks.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]

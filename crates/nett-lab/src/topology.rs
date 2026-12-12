@@ -163,6 +163,38 @@ pub fn with_userspace(
     Ok(copy)
 }
 
+/// How a candidate through a relay reaches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    Udp,
+    Obfs,
+    /// TLS to nett-relay, checked by its certificate's fingerprint.
+    Tls,
+    /// TLS to the reverse proxy on the relay's machine, checked by the relay's domain
+    /// (`material::relay_domain`) and the CA certificates the member trusts (design/mesh.md section 5.3).
+    Proxy,
+}
+
+impl Over {
+    /// Reaches the relay over the TLS transport.
+    pub fn tls(self) -> bool {
+        matches!(self, Over::Tls | Over::Proxy)
+    }
+}
+
+/// Candidates `relay:<relay>`, `relay-obfs:<relay>`, `relay-tls:<relay>` and `relay-proxy:<relay>`:
+/// the relay's name, and how the candidate reaches it.
+pub fn relay_of(candidate: &str) -> Option<(&str, Over)> {
+    [
+        ("relay:", Over::Udp),
+        ("relay-obfs:", Over::Obfs),
+        ("relay-tls:", Over::Tls),
+        ("relay-proxy:", Over::Proxy),
+    ]
+    .into_iter()
+    .find_map(|(prefix, over)| candidate.strip_prefix(prefix).map(|r| (r, over)))
+}
+
 impl Topology {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let text =
@@ -274,7 +306,7 @@ impl Topology {
                 );
             }
             for candidate in &link.candidates {
-                match crate::material::relay_of(candidate) {
+                match relay_of(candidate) {
                     None if candidate == "direct" || candidate == "direct6" => {}
                     None if candidate == "direct-obfs" => ensure!(
                         link.peers
@@ -313,5 +345,28 @@ impl Topology {
             .iter()
             .position(|n| n.name == name)
             .and_then(|i| u8::try_from(i + 1).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_lab_topology_loads_with_its_access_rules() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("topologies");
+        let mut rules = 0;
+        for entry in std::fs::read_dir(root).expect("topologies") {
+            let path = entry.expect("file").path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let topology =
+                    Topology::load(&path).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+                rules += topology.allows.iter().map(|a| a.ports.len()).sum::<usize>();
+            }
+        }
+        assert!(
+            rules > 0,
+            "exercise port parsing as well as topology validation"
+        );
     }
 }

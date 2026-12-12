@@ -15,10 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 
 use crate::cmd::{run, run_in, spawn_in};
-use crate::net::{INET_NETNS, add_netns, attach, netns};
+use crate::net::{CONTROL_NETNS, INET_NETNS, add_netns, attach, derp_netns, netns};
 
-/// Namespace of Headscale and DERP, attached to the "public network" bridge.
-pub const CONTROL_NETNS: &str = "nl-ctl";
 const CONTROL_NAME: &str = "ctl";
 pub const CONTROL_IPV4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 250);
 /// Address pool of Tailscale; does not overlap nett's mesh prefixes (100.88.0.0/16) (ADR 0007).
@@ -318,11 +316,6 @@ impl TailscaleLab {
             .parse()
             .context("parsing the tailscale address")
     }
-}
-
-/// Namespace and address of the `i`-th standalone DERP.
-pub fn derp_netns(i: usize) -> String {
-    format!("nl-derp{i}")
 }
 
 pub fn derp_ipv4(i: usize) -> Ipv4Addr {

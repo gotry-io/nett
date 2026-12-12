@@ -61,7 +61,8 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
 - [ ] Consolidate mapped addresses, transport bounds and wall-clock conversions where their units and fallback agree.
-- [ ] Separate topology validation and namespace ownership from material generation and comparison scenarios. Review repeated scenario startup.
+- [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
+- [ ] Consolidate repeated scenario startup and Hub enrollment.
 - [ ] Check internal dependency direction and link route metadata to runtime contracts.
 
 ### Decisions that need separate approval

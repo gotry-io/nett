@@ -1474,7 +1474,8 @@ fn nett_failover_once(
 }
 
 fn tailscale_failover_once(topo: &Topology, out: &Path, cut: Cut) -> anyhow::Result<FailoverRun> {
-    use crate::tailscale::{CONTROL_NETNS, TailscaleLab};
+    use crate::net::CONTROL_NETNS;
+    use crate::tailscale::TailscaleLab;
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
@@ -1780,7 +1781,8 @@ fn tailscale_relay_fault_once(
     out: &Path,
     kind: RelayFault,
 ) -> anyhow::Result<RelayRun> {
-    use crate::tailscale::{TailscaleLab, derp_netns};
+    use crate::net::derp_netns;
+    use crate::tailscale::TailscaleLab;
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
@@ -2113,7 +2115,7 @@ fn wave_run(
 }
 
 fn derp_impair(i: usize, netem: Option<&crate::fault::Netem>) -> anyhow::Result<()> {
-    let ns = crate::tailscale::derp_netns(i + 1);
+    let ns = crate::net::derp_netns(i + 1);
     let port = format!("v-derp{}", i + 1);
     for (n, dev) in [
         (ns.as_str(), "eth0"),
@@ -2148,7 +2150,8 @@ pub fn wave(
     wave: Wave,
     duration: Duration,
 ) -> anyhow::Result<Report> {
-    use crate::tailscale::{TailscaleLab, derp_netns};
+    use crate::net::derp_netns;
+    use crate::tailscale::TailscaleLab;
     let topo = Topology::load(topology)?;
     let name = match wave {
         Wave::Loss(p) => format!("4-loss-{p}"),
@@ -2879,7 +2882,8 @@ fn nett_pair_once(
 /// traffic goes via DERP; Headscale and the current DERP are stopped at the same time.
 fn tailscale_pair_once(topo: &Topology, out: &Path) -> anyhow::Result<PairRun> {
     use crate::measure::{now_ms, tcp_stats};
-    use crate::tailscale::{TailscaleLab, derp_netns};
+    use crate::net::derp_netns;
+    use crate::tailscale::TailscaleLab;
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
@@ -3170,7 +3174,8 @@ fn nett_punch_once(topo: &Topology, nett: &Path, out: &Path) -> anyhow::Result<P
 }
 
 fn tailscale_punch_once(topo: &Topology, out: &Path) -> anyhow::Result<PunchRun> {
-    use crate::tailscale::{TailscaleLab, derp_netns};
+    use crate::net::derp_netns;
+    use crate::tailscale::TailscaleLab;
     let underlay = Underlay::plan(topo)?;
     underlay.down()?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
