@@ -121,7 +121,7 @@ impl FromRequestParts<Arc<Hub>> for Owner {
 /// The Hub reads this request before it knows who sent it, so it reads few at a time, takes no
 /// more than a link request holds and waits for it only so long (design/hub.md section 4).
 #[utoipa::path(
-    post, path = "/api/v1/link", tag = "site",
+    post, path = LINK_PATH, tag = "site",
     request_body = LinkRequest,
     responses(
         (status = 200, description = "Linked", body = LinkResponse),
@@ -206,7 +206,7 @@ pub(crate) async fn link(AxumState(hub): AxumState<Arc<Hub>>, request: Request) 
 /// against the pinned trust anchors; older versions, changed content under the same version and a
 /// revoked machine coming back are refused (design/hub.md section 4). Returns the generation.
 #[utoipa::path(
-    put, path = "/api/v1/site", tag = "site",
+    put, path = SITE_PATH, tag = "site",
     request_body(content = Object, description = "The site state, as `state.json` in the site directory"),
     responses(
         (status = 200, description = "Accepted", body = PushResponse),
@@ -245,7 +245,7 @@ pub(crate) async fn push(_: Owner, AxumState(hub): AxumState<Arc<Hub>>, body: By
 /// What happened on the Hub that the site has not taken in yet: admission material of machines
 /// that joined, machines that left, and learned public addresses (design/hub.md section 4).
 #[utoipa::path(
-    get, path = "/api/v1/site/updates", tag = "site",
+    get, path = UPDATES_PATH, tag = "site",
     responses(
         (status = 200, description = "The updates (nett_site::updates::Updates)", body = Object),
         (status = 401, description = "No or a wrong owner token", body = Problem),
@@ -264,7 +264,7 @@ pub(crate) async fn updates(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Re
 /// they arrive, as server-sent events. While it is open every connected machine samples; closing it
 /// is what stops them.
 #[utoipa::path(
-    get, path = "/api/v1/streams/links", tag = "machines",
+    get, path = LINKS_STREAM_PATH, tag = "machines",
     responses(
         (status = 200, description = "Server-sent events: `status` (a `LiveStatus`), `sample` \
             (a `LiveSample`), and `resync` when messages were dropped and the status is to be \
@@ -300,7 +300,7 @@ pub(crate) async fn links_stream(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) 
 /// A machine's recent events (design/hub.md section 8), newest first: `?node=<ID>&limit=<n>`.
 /// Node IDs need no URL decoding.
 #[utoipa::path(
-    get, path = "/api/v1/site/events", tag = "machines",
+    get, path = EVENTS_PATH, tag = "machines",
     params(
         ("node" = String, Query, description = "The machine's node ID"),
         ("limit" = Option<i64>, Query, description = "How many, 1 to 100 (default 20)"),
@@ -354,7 +354,7 @@ pub(crate) async fn events(
 /// Every machine's connection, version, last acknowledgement, upgrade answer and local status
 /// (design/hub.md section 3.4).
 #[utoipa::path(
-    get, path = "/api/v1/site/status", tag = "machines",
+    get, path = STATUS_PATH, tag = "machines",
     responses(
         (status = 200, description = "The status of every machine", body = StatusResponse),
         (status = 401, description = "No or a wrong owner token", body = Problem),

@@ -63,7 +63,8 @@ open item, compare the behavior of every caller before sharing an implementation
 - [ ] Consolidate mapped addresses, transport bounds and wall-clock conversions where their units and fallback agree.
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
 - [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
-- [ ] Check internal dependency direction and link route metadata to runtime contracts.
+- [x] `proto::api` paths drive clients, routing and OpenAPI. `published_owner_operations_require_authentication` checks methods and permissions against the running router.
+- [ ] Check internal dependency direction across platforms.
 
 ### Decisions that need separate approval
 

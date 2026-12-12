@@ -14,6 +14,7 @@ use axum::extract::{ConnectInfo, State as AxumState};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse as _, Response};
 use nett_core::id::NodeId;
+use nett_proto::api::CONNECT_PATH;
 use nett_proto::frame::{self, Reassembler};
 use nett_proto::noise::{MAX_MESSAGE, Responder, Transport};
 use nett_proto::v1::envelope::Body;
@@ -81,7 +82,7 @@ pub struct Peer(pub SocketAddr);
 /// The node gateway (design/protocol.md): a WebSocket carrying Noise IK and Protobuf messages.
 /// Nodes authenticate with their identity key inside the Noise handshake, not with a token.
 #[utoipa::path(
-    get, path = "/node/v1/connect", tag = "nodes",
+    get, path = CONNECT_PATH, tag = "nodes",
     responses(
         (status = 101, description = "Switching to the WebSocket protocol"),
         (status = 503, description = "Too many node connections"),

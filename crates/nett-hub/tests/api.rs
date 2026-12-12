@@ -235,6 +235,47 @@ async fn a_site_request_without_the_token_is_refused_before_its_body_is_read() {
     assert!(read.load(Ordering::Relaxed), "the owner's push is read");
 }
 
+/// Every published operation except linking and the node handshake needs the site token.
+/// Check the router too, including the HTTP method and the streaming response headers.
+#[tokio::test]
+async fn published_owner_operations_require_authentication() {
+    use axum::http::Request;
+    use nett_proto::api::{CONNECT_PATH, LINK_PATH};
+    use tower::ServiceExt as _;
+
+    let (_hub, app, _token, _site, _state, _dir) = linked("openapi", URL).await;
+    let api = serde_json::to_value(<nett_hub::openapi::ApiDoc as utoipa::OpenApi>::openapi())
+        .expect("OpenAPI");
+    for (path, operations) in api["paths"].as_object().expect("paths") {
+        for (method, op) in operations.as_object().expect("operations") {
+            assert!(op["x-nett-risk"].is_string(), "{method} {path}");
+            if matches!(
+                (method.as_str(), path.as_str()),
+                ("post", LINK_PATH) | ("get", CONNECT_PATH)
+            ) {
+                continue;
+            }
+            assert_eq!(op["x-nett-scope"], "owner", "{method} {path}");
+            assert_eq!(
+                op["security"],
+                serde_json::json!([{"owner_token": []}]),
+                "{method} {path}"
+            );
+            let request = Request::builder()
+                .method(method.to_ascii_uppercase().as_str())
+                .uri(path)
+                .body(Body::empty())
+                .expect("request");
+            let response = app.clone().oneshot(request).await.expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn site_routes_need_the_owner_token() {
     let (_hub, app, token, _site, state, _linked_tmp) = linked("token", URL).await;
