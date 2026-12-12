@@ -17,11 +17,11 @@ use rustix::net::netlink::NETFILTER;
 
 use super::netlink::{Message, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NlError, Socket, attrs};
 use super::nft::{
-    NF_ACCEPT, NF_DROP, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFT_CMP_EQ, NFT_MSG_NEWRULE,
-    NFT_REG_1, NFT_REG_VERDICT, NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME, NFTA_CHAIN_POLICY,
-    NFTA_CHAIN_TABLE, NFTA_DATA_VERDICT, NFTA_HOOK_HOOKNUM, NFTA_IMMEDIATE_DATA,
-    NFTA_IMMEDIATE_DREG, NFTA_META_DREG, NFTA_META_KEY, NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS,
-    NFTA_RULE_TABLE, NFTA_VERDICT_CODE, batch, cmp, expr, nfgen, nft_type,
+    NF_ACCEPT, NF_DROP, NF_INET_FORWARD, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_IPV4,
+    NFPROTO_IPV6, NFT_CMP_EQ, NFT_META_IIFNAME, NFT_META_OIFNAME, NFT_MSG_DELRULE, NFT_MSG_NEWRULE,
+    NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME, NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE, NFTA_HOOK_HOOKNUM,
+    NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS, NFTA_RULE_TABLE, batch, cmp, expr, meta, nfgen,
+    nft_type, verdict,
 };
 use crate::dataplane::INTERFACE_NAME;
 
@@ -69,19 +69,13 @@ impl Rule {
     }
 }
 
-const NFT_MSG_GETCHAIN: u16 = 4;
-const NFT_MSG_GETRULE: u16 = 7;
-const NFT_MSG_DELRULE: u16 = 8;
+const NFT_MSG_GETCHAIN: u16 = libc::NFT_MSG_GETCHAIN as u16;
+const NFT_MSG_GETRULE: u16 = libc::NFT_MSG_GETRULE as u16;
 const NFTA_RULE_HANDLE: u16 = 3;
 const NFTA_RULE_USERDATA: u16 = 7;
 /// The comment's type in nftables' rule userdata (`NFTNL_UDATA_RULE_COMMENT`).
 const UDATA_RULE_COMMENT: u8 = 0;
-const NFPROTO_UNSPEC: u8 = 0;
-const NFPROTO_IPV4: u8 = 2;
-const NFPROTO_IPV6: u8 = 10;
-const NF_INET_FORWARD: u32 = 2;
-const NFT_META_IIFNAME: u32 = 6;
-const NFT_META_OIFNAME: u32 = 7;
+const NFPROTO_UNSPEC: u8 = libc::NFPROTO_UNSPEC as u8;
 const ENOENT: i32 = 2;
 const NFTA_MATCH_NAME: u16 = 1;
 const NFTA_MATCH_REV: u16 = 2;
@@ -269,14 +263,7 @@ fn rule_message(family: u8, kind: Rule) -> Message {
             });
         }
     }
-    expr(&mut rule, "immediate", |m| {
-        m.attr(NFTA_IMMEDIATE_DREG, &NFT_REG_VERDICT.to_be_bytes());
-        let data = m.begin_nested(NFTA_IMMEDIATE_DATA);
-        let v = m.begin_nested(NFTA_DATA_VERDICT);
-        m.attr(NFTA_VERDICT_CODE, &NF_ACCEPT.to_be_bytes());
-        m.end_nested(v);
-        m.end_nested(data);
-    });
+    verdict(&mut rule, NF_ACCEPT);
     rule.end_nested(exprs);
     rule.attr(NFTA_RULE_USERDATA, &userdata(kind));
     rule
@@ -311,10 +298,7 @@ fn delete(family: u8, handle: u64) -> Result<(), NlError> {
 /// `meta iifname` (or `oifname`) equal to the mesh interface, compared with the name and its NUL as
 /// iptables-nft compares an exact interface name.
 fn interface(m: &mut Message, key: u32) {
-    expr(m, "meta", |m| {
-        m.attr(NFTA_META_KEY, &key.to_be_bytes());
-        m.attr(NFTA_META_DREG, &NFT_REG_1.to_be_bytes());
-    });
+    meta(m, key);
     let mut name = INTERFACE_NAME.as_bytes().to_vec();
     name.push(0);
     cmp(m, NFT_CMP_EQ, &name);

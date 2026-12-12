@@ -25,15 +25,14 @@ use rustix::net::netlink::NETFILTER;
 
 use super::netlink::{Message, NLM_F_ACK, NLM_F_CREATE, NlError, Socket};
 use super::nft::{
-    NF_ACCEPT, NF_DROP, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NFT_CMP_EQ,
-    NFT_CMP_GTE, NFT_CMP_LTE, NFT_META_L4PROTO, NFT_MSG_DELTABLE, NFT_MSG_NEWCHAIN,
-    NFT_MSG_NEWRULE, NFT_MSG_NEWTABLE, NFT_REG_1, NFT_REG_VERDICT, NFTA_CHAIN_HOOK,
-    NFTA_CHAIN_NAME, NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE, NFTA_CHAIN_TYPE, NFTA_DATA_VALUE,
-    NFTA_DATA_VERDICT, NFTA_HOOK_HOOKNUM, NFTA_HOOK_PRIORITY, NFTA_IMMEDIATE_DATA,
-    NFTA_IMMEDIATE_DREG, NFTA_META_DREG, NFTA_META_KEY, NFTA_PAYLOAD_BASE, NFTA_PAYLOAD_DREG,
-    NFTA_PAYLOAD_LEN, NFTA_PAYLOAD_OFFSET, NFTA_RULE_CHAIN, NFTA_RULE_EXPRESSIONS, NFTA_RULE_TABLE,
-    NFTA_TABLE_NAME, NFTA_VERDICT_CODE, NLM_F_APPEND, batch, cmp, expr, load_transport, nfgen,
-    nft_type,
+    NF_ACCEPT, NF_DROP, NF_INET_FORWARD, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET,
+    NFPROTO_IPV4, NFPROTO_IPV6, NFT_CMP_EQ, NFT_CMP_GTE, NFT_CMP_LTE, NFT_META_IIFNAME,
+    NFT_META_L4PROTO, NFT_META_OIFNAME, NFT_MSG_DELTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWTABLE,
+    NFT_REG_1, NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME, NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE,
+    NFTA_CHAIN_TYPE, NFTA_DATA_VALUE, NFTA_HOOK_HOOKNUM, NFTA_HOOK_PRIORITY, NFTA_IMMEDIATE_DATA,
+    NFTA_IMMEDIATE_DREG, NFTA_PAYLOAD_BASE, NFTA_PAYLOAD_DREG, NFTA_PAYLOAD_LEN,
+    NFTA_PAYLOAD_OFFSET, NFTA_TABLE_NAME, batch, cmp, expr, load_transport, meta, nfgen, nft_type,
+    rule, verdict,
 };
 use crate::access::{EdgeSpec, FilterSpec, IngressSpec, Match};
 use crate::dataplane::INTERFACE_NAME;
@@ -44,10 +43,9 @@ pub(super) const INGRESS_TABLE: &str = "nett_ingress";
 /// Standard priority of source NAT (`srcnat`).
 const SRCNAT_PRIORITY: i32 = 100;
 
-const NF_INET_PRE_ROUTING: u32 = 0;
-const NF_INET_FORWARD: u32 = 2;
-const NF_INET_LOCAL_OUT: u32 = 3;
-const NF_INET_POST_ROUTING: u32 = 4;
+const NF_INET_PRE_ROUTING: u32 = libc::NF_INET_PRE_ROUTING as u32;
+const NF_INET_LOCAL_OUT: u32 = libc::NF_INET_LOCAL_OUT as u32;
+const NF_INET_POST_ROUTING: u32 = libc::NF_INET_POST_ROUTING as u32;
 /// After connection tracking (-200) and before Docker's destination NAT (-100).
 const ACCESS_PRIORITY: i32 = -150;
 /// Before Docker's source masquerading (`srcnat`, 100): first replace with the Edge address, so Docker's
@@ -55,11 +53,7 @@ const ACCESS_PRIORITY: i32 = -150;
 const EDGE_SNAT_PRIORITY: i32 = 90;
 
 const NFT_CMP_NEQ: u32 = 1;
-const NFT_META_IIFNAME: u32 = 6;
-const NFT_META_OIFNAME: u32 = 7;
-const NFT_META_NFPROTO: u32 = 15;
-const NFPROTO_IPV4: u8 = 2;
-const NFPROTO_IPV6: u8 = 10;
+const NFT_META_NFPROTO: u32 = libc::NFT_META_NFPROTO as u32;
 const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
 const NFTA_CT_DREG: u16 = 1;
 const NFTA_CT_KEY: u16 = 2;
@@ -293,27 +287,6 @@ fn base_chain(table: &str, name: &str, hook: u32, priority: i32, ty: &str) -> Me
     chain
 }
 
-fn rule(table: &str, chain: &str, build: impl FnOnce(&mut Message)) -> Message {
-    let mut rule = Message::new(
-        nft_type(NFT_MSG_NEWRULE),
-        NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND,
-    );
-    rule.fixed(&nfgen(NFPROTO_INET, 0));
-    rule.attr_str(NFTA_RULE_TABLE, table);
-    rule.attr_str(NFTA_RULE_CHAIN, chain);
-    let exprs = rule.begin_nested(NFTA_RULE_EXPRESSIONS);
-    build(&mut rule);
-    rule.end_nested(exprs);
-    rule
-}
-
-fn meta(m: &mut Message, key: u32) {
-    expr(m, "meta", |m| {
-        m.attr(NFTA_META_KEY, &key.to_be_bytes());
-        m.attr(NFTA_META_DREG, &NFT_REG_1.to_be_bytes());
-    });
-}
-
 /// Whether the incoming (`iifname`) or outgoing (`oifname`) interface is the mesh interface. The
 /// interface name is compared as 16 bytes, padded with 0.
 fn ifname(m: &mut Message, key: u32, op: u32) {
@@ -404,17 +377,6 @@ fn port(m: &mut Message, range: PortRange) {
         cmp(m, NFT_CMP_GTE, &range.first.to_be_bytes());
         cmp(m, NFT_CMP_LTE, &range.last.to_be_bytes());
     }
-}
-
-fn verdict(m: &mut Message, code: u32) {
-    expr(m, "immediate", |m| {
-        m.attr(NFTA_IMMEDIATE_DREG, &NFT_REG_VERDICT.to_be_bytes());
-        let data = m.begin_nested(NFTA_IMMEDIATE_DATA);
-        let v = m.begin_nested(NFTA_DATA_VERDICT);
-        m.attr(NFTA_VERDICT_CODE, &code.to_be_bytes());
-        m.end_nested(v);
-        m.end_nested(data);
-    });
 }
 
 /// Replaces the source with `to`: the address is first loaded into a register, then handed to the `nat`

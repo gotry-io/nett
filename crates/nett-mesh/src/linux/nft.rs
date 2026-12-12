@@ -23,14 +23,17 @@ const NFNL_SUBSYS_ULOG: u16 = 4;
 const NFNL_SUBSYS_NFTABLES: u16 = 10;
 pub(super) const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 pub(super) const NFNL_MSG_BATCH_END: u16 = 0x11;
-pub(super) const NFT_MSG_NEWTABLE: u16 = 0;
-pub(super) const NFT_MSG_DELTABLE: u16 = 2;
-pub(super) const NFT_MSG_NEWCHAIN: u16 = 3;
-pub(super) const NFT_MSG_NEWRULE: u16 = 6;
-const NFT_MSG_DELRULE: u16 = 8;
-pub(super) const NLM_F_APPEND: u16 = 0x800;
+pub(super) const NFT_MSG_NEWTABLE: u16 = libc::NFT_MSG_NEWTABLE as u16;
+pub(super) const NFT_MSG_DELTABLE: u16 = libc::NFT_MSG_DELTABLE as u16;
+pub(super) const NFT_MSG_NEWCHAIN: u16 = libc::NFT_MSG_NEWCHAIN as u16;
+pub(super) const NFT_MSG_NEWRULE: u16 = libc::NFT_MSG_NEWRULE as u16;
+pub(super) const NFT_MSG_DELRULE: u16 = libc::NFT_MSG_DELRULE as u16;
+const NLM_F_APPEND: u16 = 0x800;
 
-pub(super) const NFPROTO_INET: u8 = 1;
+pub(super) const NFPROTO_IPV4: u8 = libc::NFPROTO_IPV4 as u8;
+pub(super) const NFPROTO_IPV6: u8 = libc::NFPROTO_IPV6 as u8;
+pub(super) const NF_INET_FORWARD: u32 = libc::NF_INET_FORWARD as u32;
+pub(super) const NFPROTO_INET: u8 = libc::NFPROTO_INET as u8;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 
@@ -42,7 +45,7 @@ pub(super) const NFTA_CHAIN_POLICY: u16 = 5;
 pub(super) const NFTA_CHAIN_TYPE: u16 = 7;
 pub(super) const NFTA_HOOK_HOOKNUM: u16 = 1;
 pub(super) const NFTA_HOOK_PRIORITY: u16 = 2;
-const NF_INET_LOCAL_IN: u32 = 1;
+const NF_INET_LOCAL_IN: u32 = libc::NF_INET_LOCAL_IN as u32;
 pub(super) const NF_ACCEPT: u32 = 1;
 pub(super) const NFTA_RULE_TABLE: u16 = 1;
 pub(super) const NFTA_RULE_CHAIN: u16 = 2;
@@ -50,15 +53,17 @@ pub(super) const NFTA_RULE_EXPRESSIONS: u16 = 4;
 const NFTA_LIST_ELEM: u16 = 1;
 const NFTA_EXPR_NAME: u16 = 1;
 const NFTA_EXPR_DATA: u16 = 2;
-pub(super) const NFTA_META_DREG: u16 = 1;
-pub(super) const NFTA_META_KEY: u16 = 2;
-pub(super) const NFT_META_L4PROTO: u32 = 16;
-const NFT_META_IIF: u32 = 4;
+const NFTA_META_DREG: u16 = 1;
+const NFTA_META_KEY: u16 = 2;
+pub(super) const NFT_META_IIFNAME: u32 = libc::NFT_META_IIFNAME as u32;
+pub(super) const NFT_META_OIFNAME: u32 = libc::NFT_META_OIFNAME as u32;
+pub(super) const NFT_META_L4PROTO: u32 = libc::NFT_META_L4PROTO as u32;
+const NFT_META_IIF: u32 = libc::NFT_META_IIF as u32;
 pub(super) const NFTA_IMMEDIATE_DREG: u16 = 1;
 pub(super) const NFTA_IMMEDIATE_DATA: u16 = 2;
-pub(super) const NFTA_DATA_VERDICT: u16 = 2;
-pub(super) const NFTA_VERDICT_CODE: u16 = 1;
-pub(super) const NFT_REG_VERDICT: u32 = 0;
+const NFTA_DATA_VERDICT: u16 = 2;
+const NFTA_VERDICT_CODE: u16 = 1;
+const NFT_REG_VERDICT: u32 = 0;
 pub(super) const NF_DROP: u32 = 0;
 /// The loopback interface in a network namespace always has number 1.
 const LOOPBACK_IFINDEX: u32 = 1;
@@ -108,6 +113,40 @@ pub(super) fn batch(ty: u16) -> Message {
     let mut m = Message::new(ty, 0);
     m.fixed(&nfgen(0, NFNL_SUBSYS_NFTABLES));
     m
+}
+
+/// Appends a rule to an inet chain. Host firewall rules prepend to an existing
+/// chain of a specific family, using the same expression encoding below.
+pub(super) fn rule(table: &str, chain: &str, build: impl FnOnce(&mut Message)) -> Message {
+    let mut rule = Message::new(
+        nft_type(NFT_MSG_NEWRULE),
+        NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND,
+    );
+    rule.fixed(&nfgen(NFPROTO_INET, 0));
+    rule.attr_str(NFTA_RULE_TABLE, table);
+    rule.attr_str(NFTA_RULE_CHAIN, chain);
+    let exprs = rule.begin_nested(NFTA_RULE_EXPRESSIONS);
+    build(&mut rule);
+    rule.end_nested(exprs);
+    rule
+}
+
+pub(super) fn meta(m: &mut Message, key: u32) {
+    expr(m, "meta", |m| {
+        m.attr(NFTA_META_KEY, &key.to_be_bytes());
+        m.attr(NFTA_META_DREG, &NFT_REG_1.to_be_bytes());
+    });
+}
+
+pub(super) fn verdict(m: &mut Message, code: u32) {
+    expr(m, "immediate", |m| {
+        m.attr(NFTA_IMMEDIATE_DREG, &NFT_REG_VERDICT.to_be_bytes());
+        let data = m.begin_nested(NFTA_IMMEDIATE_DATA);
+        let v = m.begin_nested(NFTA_DATA_VERDICT);
+        m.attr(NFTA_VERDICT_CODE, &code.to_be_bytes());
+        m.end_nested(v);
+        m.end_nested(data);
+    });
 }
 
 /// An expression: a name plus data (nested attributes).
@@ -234,28 +273,17 @@ pub(crate) fn install_probe_copy(port: u16, group: u16) -> Result<(), NlError> {
 /// A copy of UDP packets sent to the WireGuard port that also satisfy `matches` is handed to log group
 /// `group`.
 fn copy_rule(port: u16, group: u16, matches: impl FnOnce(&mut Message)) -> Message {
-    let mut rule = Message::new(
-        nft_type(NFT_MSG_NEWRULE),
-        NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND,
-    );
-    rule.fixed(&nfgen(NFPROTO_INET, 0));
-    rule.attr_str(NFTA_RULE_TABLE, TABLE);
-    rule.attr_str(NFTA_RULE_CHAIN, CHAIN);
-    let exprs = rule.begin_nested(NFTA_RULE_EXPRESSIONS);
-    expr(&mut rule, "meta", |m| {
-        m.attr(NFTA_META_KEY, &NFT_META_L4PROTO.to_be_bytes());
-        m.attr(NFTA_META_DREG, &NFT_REG_1.to_be_bytes());
-    });
-    cmp(&mut rule, NFT_CMP_EQ, &[IPPROTO_UDP]);
-    load_transport(&mut rule, 2, 2);
-    cmp(&mut rule, NFT_CMP_EQ, &port.to_be_bytes());
-    matches(&mut rule);
-    expr(&mut rule, "log", |m| {
-        m.attr(NFTA_LOG_GROUP, &group.to_be_bytes());
-        m.attr(NFTA_LOG_SNAPLEN, &SNAPLEN.to_be_bytes());
-    });
-    rule.end_nested(exprs);
-    rule
+    rule(TABLE, CHAIN, |m| {
+        meta(m, NFT_META_L4PROTO);
+        cmp(m, NFT_CMP_EQ, &[IPPROTO_UDP]);
+        load_transport(m, 2, 2);
+        cmp(m, NFT_CMP_EQ, &port.to_be_bytes());
+        matches(m);
+        expr(m, "log", |m| {
+            m.attr(NFTA_LOG_GROUP, &group.to_be_bytes());
+            m.attr(NFTA_LOG_SNAPLEN, &SNAPLEN.to_be_bytes());
+        });
+    })
 }
 
 /// Rebuilds the TLS protection chain (design/mesh.md section 5.3): for each idle loopback port, drops
@@ -287,39 +315,18 @@ pub(crate) fn set_tls_guard(wg_port: u16, idle: &[u16]) -> Result<(), NlError> {
 
     let mut messages = vec![batch(NFNL_MSG_BATCH_BEGIN), table, chain, flush];
     for port in idle {
-        let mut rule = Message::new(
-            nft_type(NFT_MSG_NEWRULE),
-            NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND,
-        );
-        rule.fixed(&nfgen(NFPROTO_INET, 0));
-        rule.attr_str(NFTA_RULE_TABLE, TABLE);
-        rule.attr_str(NFTA_RULE_CHAIN, GUARD_CHAIN);
-        let exprs = rule.begin_nested(NFTA_RULE_EXPRESSIONS);
-        expr(&mut rule, "meta", |m| {
-            m.attr(NFTA_META_KEY, &NFT_META_IIF.to_be_bytes());
-            m.attr(NFTA_META_DREG, &NFT_REG_1.to_be_bytes());
-        });
-        // The interface number is compared in host byte order
-        cmp(&mut rule, NFT_CMP_EQ, &LOOPBACK_IFINDEX.to_ne_bytes());
-        expr(&mut rule, "meta", |m| {
-            m.attr(NFTA_META_KEY, &NFT_META_L4PROTO.to_be_bytes());
-            m.attr(NFTA_META_DREG, &NFT_REG_1.to_be_bytes());
-        });
-        cmp(&mut rule, NFT_CMP_EQ, &[IPPROTO_UDP]);
-        load_transport(&mut rule, 0, 2);
-        cmp(&mut rule, NFT_CMP_EQ, &port.to_be_bytes());
-        load_transport(&mut rule, 2, 2);
-        cmp(&mut rule, NFT_CMP_EQ, &wg_port.to_be_bytes());
-        expr(&mut rule, "immediate", |m| {
-            m.attr(NFTA_IMMEDIATE_DREG, &NFT_REG_VERDICT.to_be_bytes());
-            let data = m.begin_nested(NFTA_IMMEDIATE_DATA);
-            let verdict = m.begin_nested(NFTA_DATA_VERDICT);
-            m.attr(NFTA_VERDICT_CODE, &NF_DROP.to_be_bytes());
-            m.end_nested(verdict);
-            m.end_nested(data);
-        });
-        rule.end_nested(exprs);
-        messages.push(rule);
+        messages.push(rule(TABLE, GUARD_CHAIN, |m| {
+            meta(m, NFT_META_IIF);
+            // The interface number is compared in host byte order
+            cmp(m, NFT_CMP_EQ, &LOOPBACK_IFINDEX.to_ne_bytes());
+            meta(m, NFT_META_L4PROTO);
+            cmp(m, NFT_CMP_EQ, &[IPPROTO_UDP]);
+            load_transport(m, 0, 2);
+            cmp(m, NFT_CMP_EQ, &port.to_be_bytes());
+            load_transport(m, 2, 2);
+            cmp(m, NFT_CMP_EQ, &wg_port.to_be_bytes());
+            verdict(m, NF_DROP);
+        }));
     }
     messages.push(batch(NFNL_MSG_BATCH_END));
     sock.request_batch(messages)

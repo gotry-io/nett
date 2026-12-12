@@ -59,7 +59,9 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `node::upgrade_state` owns pending and failure files plus the start budget. Both installers test startup, settlement and rollback.
 - [x] `mesh::config` and `mesh::key` own machine file names. CLI services share `logging::init`. Leave tests check literal on-disk names independently.
 - [x] `InstallArgs::configure` selects the source for both services. `cli::desired` reads local files and checks machine ownership. Temporary site and Hub pin tests exercise explicit imports, discovery, unchanged state, and refusal to overwrite a linked machine.
-- [ ] Share Linux nftables metadata and verdict encoders. Check their bytes before and after migration and run gateway and access scenarios.
+- [x] `linux::nft` encodes appended inet rules, metadata and verdicts. The host firewall prepends rules with its own interface encoding. Netlink tests check byte order. Linux lab scenarios cover access, gateway forwarding and devices.
+- [ ] Check public Rust documentation for references to private implementations.
+- [ ] Keep join token configuration with the join command and token prefixes with the protocol.
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
 - [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.

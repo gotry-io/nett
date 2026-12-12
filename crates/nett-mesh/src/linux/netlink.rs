@@ -410,6 +410,47 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_rule_keeps_its_netlink_layout_and_byte_order() {
+        use super::super::nft::{meta, rule, verdict};
+
+        fn values(bytes: &[u8]) -> Vec<(u16, &[u8])> {
+            attrs(bytes).collect::<Result<_, _>>().expect("attributes")
+        }
+
+        // Read the layout independently of the builder constants. The netlink headers
+        // use native byte order while the register, metadata key and verdict use big endian.
+        let bytes = rule("table", "chain", |m| {
+            meta(m, libc::NFT_META_IIFNAME as u32);
+            verdict(m, libc::NF_ACCEPT as u32);
+        })
+        .finish(17);
+        let (header, payload, rest) = split_message(&bytes).expect("rule");
+        assert!(rest.is_empty());
+        assert_eq!(header.ty, 0x0a06);
+        assert_eq!(
+            header.flags,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | 0x800
+        );
+        assert_eq!(&payload[..4], &[1, 0, 0, 0]);
+        let rule = values(&payload[4..]);
+        assert_eq!(rule[0], (1, b"table\0".as_slice()));
+        assert_eq!(rule[1], (2, b"chain\0".as_slice()));
+        assert_eq!(rule[2].0, 4);
+        let exprs = values(rule[2].1);
+        let meta = values(exprs[0].1);
+        assert_eq!(meta[0], (1, b"meta\0".as_slice()));
+        let load = values(meta[1].1);
+        assert_eq!(load[0], (2, 6u32.to_be_bytes().as_slice()));
+        assert_eq!(load[1], (1, 1u32.to_be_bytes().as_slice()));
+        let immediate = values(exprs[1].1);
+        assert_eq!(immediate[0], (1, b"immediate\0".as_slice()));
+        let attrs = values(immediate[1].1);
+        assert_eq!(attrs[0], (1, 0u32.to_be_bytes().as_slice()));
+        let verdict = values(attrs[1].1);
+        assert_eq!(values(verdict[0].1)[0], (1, 1u32.to_be_bytes().as_slice()));
+    }
+
+    #[test]
     fn rejects_malformed_attributes() {
         let bad = [8u8, 0, 1, 0, 0, 0];
         assert!(matches!(
