@@ -56,4 +56,4 @@ nett-trust = { workspace = true, features = ["signing"] }
 # The paused clock: a test of a time limit does not wait for it
 tokio = { workspace = true, features = ["rt", "macros", "time", "net", "test-util"] }
 # axum already depends on tower's util: use it to hand requests directly to the router
-tower = { version = "0.5.3", default-features = false, features = ["util"] }
+tower.workspace = true

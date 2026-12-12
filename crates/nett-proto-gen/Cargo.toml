@@ -15,8 +15,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-prost-build = { version = "0.14.4", default-features = false }
+prost-build.workspace = true
 # A Protobuf compiler in Rust, with the well-known types built in: parses proto/ into the
 # descriptors prost-build generates from, so generating needs no protoc installed. Only this tool
 # uses it; nett and nett-hub do not
-protox = { version = "0.10.0", default-features = false }
+protox.workspace = true

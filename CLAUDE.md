@@ -132,6 +132,7 @@ The user does not review code. So:
 The same checks as CI (`.github/workflows/ci.yml`):
 
 ```bash
+python3 scripts/check-architecture.py  # Python 3.11+
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked

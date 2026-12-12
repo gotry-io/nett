@@ -13,6 +13,7 @@ Thanks for your interest. nett is mesh networking infrastructure: a mistake can 
 The toolchain is pinned in `rust-toolchain.toml`. The checks CI runs:
 
 ```bash
+python3 scripts/check-architecture.py  # Python 3.11+
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked

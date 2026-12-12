@@ -51,7 +51,7 @@ for the stack, packaging and resource limits.
 Checked items describe the current guards. Git records the individual changes. For each
 open item, compare the behavior of every caller before sharing an implementation.
 
-- [ ] Check the dependency table and workspace policy in CI, including generator and test dependencies.
+- [x] `python3 scripts/check-architecture.py` checks the dependency table, workspace versions and lint inheritance in CI.
 - [ ] Remove reverse references between the path model and its driver, platform backends and the data plane, and forwarding and serving.
 - [ ] Give the transport supervisor sole ownership of target restart and loopback binding.
 - [ ] Separate persistent upgrade state from the two installation strategies.

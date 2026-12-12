@@ -1,0 +1,62 @@
+"""Check the workspace graph in docs/engineering.md, including inactive targets."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def graph():
+    rows = {}
+    for line in (ROOT / "docs/engineering.md").read_text().splitlines():
+        if line.startswith("| `nett-"):
+            _, package, direct, test, _ = line.split("|", 4)
+            name = package.strip(" `")
+            if name in rows:
+                sys.exit(f"docs/engineering.md: duplicate row for {name}")
+            rows[name] = tuple(
+                {"nett-" + dep for dep in column.split() if dep != "—"}
+                for column in (direct, test)
+            )
+    return rows
+
+
+def check():
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=ROOT
+    ))
+    packages = {p["name"]: p for p in metadata["packages"]}
+    expected = graph()
+    for name in sorted(packages.keys() ^ expected.keys()):
+        yield f"{name}: workspace and docs/engineering.md disagree on membership"
+
+    for name, package in packages.items():
+        direct, tests = set(), set()
+        for dep in package["dependencies"]:
+            if dep["name"] in packages:
+                (tests if dep["kind"] == "dev" else direct).add(dep["name"])
+        for kind, actual, allowed in zip(
+            ("direct", "test only"), (direct, tests - direct), expected.get(name, ())
+        ):
+            if actual != allowed:
+                yield (f"{name} ({kind}): extra {sorted(actual - allowed)}, "
+                       f"missing {sorted(allowed - actual)} against docs/engineering.md")
+
+        # Cargo metadata expands inheritance. Check the declaration itself as well.
+        manifest = tomllib.loads(Path(package["manifest_path"]).read_text())
+        if manifest.get("lints") != {"workspace": True}:
+            yield f"{name}: inherit workspace lints"
+        for section in (manifest, *manifest.get("target", {}).values()):
+            for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for dep, spec in section.get(key, {}).items():
+                    if not isinstance(spec, dict) or spec.get("workspace") is not True:
+                        yield f"{name}: declare {dep} in [workspace.dependencies] and inherit it"
+
+
+if __name__ == "__main__":
+    errors = list(check())
+    if errors:
+        sys.exit("\n".join(errors))
