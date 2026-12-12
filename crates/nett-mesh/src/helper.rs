@@ -207,7 +207,7 @@ fn answer(
 #[cfg(target_os = "linux")]
 fn caller_unit(stream: &UnixStream) -> Option<String> {
     use std::os::fd::AsFd as _;
-    let (pid, uid) = crate::linux::peer_cred(stream.as_fd()).ok()?;
+    let (pid, uid) = crate::sys::peer_cred(stream.as_fd()).ok()?;
     if pid == 0 {
         return None;
     }

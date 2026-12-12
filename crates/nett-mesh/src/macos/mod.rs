@@ -4,7 +4,7 @@
 //! do not enter the proxy app's TUN, and rebind when the physical interface changes.
 
 mod route;
-mod sys;
+use crate::sys;
 
 use std::collections::BTreeSet;
 use std::io::{self, IoSlice};
@@ -33,11 +33,6 @@ const MONITOR_TIMEOUT: Duration = Duration::from_secs(1);
 /// relays).
 const MAX_UNDERLAY: usize = 8;
 
-/// Effective user ID of the peer process of a Unix socket (design/status.md section 3).
-pub(crate) fn peer_uid(fd: BorrowedFd<'_>) -> io::Result<u32> {
-    sys::peer_uid(fd)
-}
-
 /// Binds a socket to an interface (`IP_BOUND_IF`, or `IPV6_BOUND_IF` for an IPv6 socket); index 0
 /// removes the binding (design/userspace.md section 6.2).
 pub fn bind_to_interface(fd: BorrowedFd<'_>, index: u32, v6: bool) -> io::Result<()> {
@@ -51,12 +46,6 @@ pub fn bind_to_interface(fd: BorrowedFd<'_>, index: u32, v6: bool) -> io::Result
 /// Only whole free pages go, so what is in use stays where it is (design/userspace.md section 6).
 pub fn release_free_memory() {
     sys::release_free_pages();
-}
-
-/// The most files the kernel lets one process have open, the highest soft limit it accepts on
-/// releases that refuse more (architecture.md section 13.2).
-pub(crate) fn max_files_per_proc() -> io::Result<u64> {
-    sys::max_files_per_proc()
 }
 
 /// System clock, synchronized while the kernel reports it so (`ntp_gettime`) and its maximum error

@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use nett_trust::keys::X25519PublicKey;
+use serde::{Deserialize, Serialize};
 
 use crate::access::{EdgeSpec, FilterSpec, IngressSpec};
+use crate::forward::Redirects;
 use crate::key::PrivateKey;
-use crate::userspace::forward::Redirects;
 use nett_core::prefix::IpPrefix;
 
 /// The MTU of `nett0` is fixed at 1280 (design/mesh.md section 4).
@@ -18,6 +19,16 @@ pub const MESH_MTU: u32 = 1280;
 
 /// Name of the mesh interface.
 pub const INTERFACE_NAME: &str = "nett0";
+
+/// WireGuard backend reported over the local status socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataPlaneKind {
+    Kernel,
+    Userspace,
+    #[serde(other)]
+    Other,
+}
 
 /// When a system-assigned port is one nett uses itself ([`crate::config::is_reserved_port`],
 /// [`crate::config::is_loopback_port`]), the maximum number of reassignments.
@@ -175,7 +186,7 @@ pub struct InterfaceState {
 
 pub trait DataPlane: Send {
     /// Kernel or userspace WireGuard (shown in local status, design/status.md section 6).
-    fn kind(&self) -> crate::status::DataPlaneKind;
+    fn kind(&self) -> DataPlaneKind;
 
     /// Creates or reuses the mesh interface, sets the private key, listen port, MTU and address, and enables
     /// it. Existing peers are kept unchanged: when the mesh restarts, connections in progress are

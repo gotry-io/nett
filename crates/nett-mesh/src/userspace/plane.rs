@@ -10,7 +10,7 @@
 //!
 //! A smart gateway without the kernel's netfilter forwards connections to its advertised prefixes
 //! instead (design/mesh.md section 10.2): after the filter, a TCP connection is redirected to the
-//! forwarding port and its replies translated back ([`super::forward::Redirects`]), and a UDP
+//! forwarding port and its replies translated back ([`crate::forward::Redirects`]), and a UDP
 //! datagram goes out through its flow's socket ([`Action::Forward`]).
 
 use std::collections::{BTreeSet, HashMap};
@@ -22,13 +22,13 @@ use nett_core::prefix::IpPrefix;
 use nett_trust::keys::X25519PublicKey;
 
 use super::filter::Filter;
-use super::forward::{Flags, Redirects};
 use super::packet::{self, Transport};
 use super::session::{Output, Sessions};
 use crate::access::FilterSpec;
 use crate::config::{ObfsPadding, ObfsSecret};
 use crate::dataplane::{ObfsSpec, PeerSpec, PeerStat, UdpPort};
 use crate::dns::NameTable;
+use crate::forward::{Flags, Redirects};
 use crate::obfs::{ObfsKey, Obfuscator, Padding, Salts};
 use crate::probe::{OUTER_LEN, WG_COOKIE_LEN, WG_COOKIE_REPLY, WG_PORT_MESSAGES};
 

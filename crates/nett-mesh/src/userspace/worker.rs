@@ -16,9 +16,9 @@ use nett_trust::keys::X25519PublicKey;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::Tun;
-use super::forward::Flows;
 use super::plane::{Action, Plane, UnknownPeer};
 use super::session::{Sessions, TIMER_TICK};
+use crate::forward::Flows;
 use nett_core::prefix::IpPrefix;
 
 use crate::access::FilterSpec;

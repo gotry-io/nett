@@ -1,7 +1,7 @@
 //! Messages of the routing socket (`<net/route.h>`): routes on the mesh interface are added and deleted
 //! through it, and the physical interface carrying the default route is selected from the routing table
 //! (design/userspace.md sections 6.1 and 6.4). This module only encodes and parses bytes; the system
-//! calls are in [`super::sys`].
+//! calls are in [`crate::sys`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

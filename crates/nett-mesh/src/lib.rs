@@ -10,6 +10,7 @@ pub mod devices;
 pub mod dns;
 pub mod engine;
 pub mod event;
+pub mod forward;
 pub mod helper;
 pub mod key;
 #[cfg(feature = "lab")]
@@ -36,6 +37,13 @@ pub mod sockbuf;
 pub mod source;
 pub mod status;
 pub mod store;
+// The local interface and the data planes both use the OS primitives.
+#[cfg(target_os = "linux")]
+#[path = "linux/sys.rs"]
+mod sys;
+#[cfg(target_os = "macos")]
+#[path = "macos/sys.rs"]
+mod sys;
 #[cfg(test)]
 mod testutil;
 pub mod userspace;

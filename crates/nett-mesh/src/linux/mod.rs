@@ -7,7 +7,7 @@ mod hostfw;
 mod netlink;
 mod nft;
 mod rtnl;
-mod sys;
+use crate::sys;
 pub mod tun;
 mod wg;
 mod wgport;
@@ -48,16 +48,6 @@ impl crate::clock::Clock for SystemClock {
     fn trusted(&self) -> bool {
         sys::max_clock_error().is_ok_and(|e| crate::clock::synchronized(e, false))
     }
-}
-
-/// Effective user ID of the peer process of a Unix socket (design/status.md section 3).
-pub(crate) fn peer_uid(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<u32> {
-    sys::peer_cred(fd).map(|(_, uid)| uid)
-}
-
-/// Process ID (0 outside this PID namespace) and effective user ID of a Unix socket's peer.
-pub(crate) fn peer_cred(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<(u32, u32)> {
-    sys::peer_cred(fd)
 }
 
 /// Tears down what the mesh leaves in the system (`nett leave`, design/auth.md section 8.3): the
@@ -283,8 +273,8 @@ fn sync_routes(
 }
 
 impl DataPlane for KernelWireGuard {
-    fn kind(&self) -> crate::status::DataPlaneKind {
-        crate::status::DataPlaneKind::Kernel
+    fn kind(&self) -> crate::dataplane::DataPlaneKind {
+        crate::dataplane::DataPlaneKind::Kernel
     }
 
     fn ensure_interface(

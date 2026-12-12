@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use nett_core::prefix::IpPrefix;
 
-/// Forwarded TCP connections recorded at once: the bound of served connections, whose forwarder
-/// these connections share (architecture.md section 13.2).
-pub const MAX_CONNECTIONS: usize = crate::serve::MAX_CONNECTIONS;
+/// Forwarded connections at once on this machine, over all served ports and the forwarding port. A
+/// new connection beyond it waits until one closes: the browsers and proxies on the other end take a
+/// closed connection as a failed request (architecture.md section 13.2).
+pub const MAX_CONNECTIONS: usize = 1024;
 /// A connection whose handshake has not completed is forgotten after this long without a packet,
 /// as NetBird's tracker does (v0.85.0 `client/firewall/uspfilter/conntrack/tcp.go`,
 /// `TCPHandshakeTimeout`) and Linux's for a half-open connection (v7.3
@@ -157,7 +158,7 @@ impl Redirects {
 
     /// A packet this machine's TCP sends from the forwarding port to `member`'s `port`: the
     /// connection's target and the member's own port, or `None` to drop it.
-    pub(super) fn outbound(
+    pub(crate) fn outbound(
         &self,
         member: IpAddr,
         port: u16,
@@ -182,7 +183,7 @@ impl Redirects {
     }
 
     /// Forgets connections idle past their bound and closed ones past their linger.
-    pub(super) fn expire(&self, now: Instant) {
+    pub(crate) fn expire(&self, now: Instant) {
         self.table().retain(|c| match c.state {
             State::Opening => now.saturating_duration_since(c.seen) < OPENING_IDLE,
             State::Open { .. } => now.saturating_duration_since(c.seen) < OPEN_IDLE,
@@ -191,7 +192,7 @@ impl Redirects {
     }
 
     /// Forgets connections whose target is outside `prefixes`: narrowing takes effect at once.
-    pub(super) fn retain(&self, prefixes: &[IpPrefix]) {
+    pub(crate) fn retain(&self, prefixes: &[IpPrefix]) {
         self.table()
             .retain(|c| prefixes.iter().any(|p| p.contains(c.target.ip())));
     }
@@ -279,14 +280,14 @@ impl Table {
 /// from this machine's own address, so only the target's datagrams come back on it. Owned by the
 /// data plane thread, which waits on the sockets with its others.
 #[derive(Debug, Default)]
-pub(super) struct Flows {
+pub(crate) struct Flows {
     flows: HashMap<(SocketAddr, SocketAddr), (UdpSocket, Instant)>,
 }
 
 impl Flows {
     /// Sends `payload` from `member` on to `target`, opening the flow when it is new. A datagram that
     /// cannot be sent is dropped, as a network drops it.
-    pub(super) fn send(
+    pub(crate) fn send(
         &mut self,
         member: SocketAddr,
         target: SocketAddr,
@@ -318,34 +319,34 @@ impl Flows {
     }
 
     /// The flows and their sockets, for the data plane thread to wait on.
-    pub(super) fn sockets(&self) -> impl Iterator<Item = ((SocketAddr, SocketAddr), &UdpSocket)> {
+    pub(crate) fn sockets(&self) -> impl Iterator<Item = ((SocketAddr, SocketAddr), &UdpSocket)> {
         self.flows.iter().map(|(key, (socket, _))| (*key, socket))
     }
 
-    pub(super) fn socket(&self, key: &(SocketAddr, SocketAddr)) -> Option<&UdpSocket> {
+    pub(crate) fn socket(&self, key: &(SocketAddr, SocketAddr)) -> Option<&UdpSocket> {
         self.flows.get(key).map(|(socket, _)| socket)
     }
 
     /// A datagram came back on the flow.
-    pub(super) fn touch(&mut self, key: &(SocketAddr, SocketAddr), now: Instant) {
+    pub(crate) fn touch(&mut self, key: &(SocketAddr, SocketAddr), now: Instant) {
         if let Some((_, seen)) = self.flows.get_mut(key) {
             *seen = now;
         }
     }
 
-    pub(super) fn expire(&mut self, now: Instant) {
+    pub(crate) fn expire(&mut self, now: Instant) {
         self.flows
             .retain(|_, (_, seen)| now.saturating_duration_since(*seen) < FLOW_IDLE);
     }
 
     /// Closes the flows whose target is outside `prefixes`.
-    pub(super) fn retain(&mut self, prefixes: &[IpPrefix]) {
+    pub(crate) fn retain(&mut self, prefixes: &[IpPrefix]) {
         self.flows
             .retain(|(_, target), _| prefixes.iter().any(|p| p.contains(target.ip())));
     }
 
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.flows.len()
     }
 }

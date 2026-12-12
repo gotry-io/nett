@@ -15,9 +15,9 @@ pub const RESERVE: u64 = 128;
 /// descriptors (from the mesh and on to its destination), a served port and a smart gateway's
 /// forwarding port listen on IPv4 and IPv6, a UDP flow through the gateway holds its socket, and a
 /// transport target holds its loopback port and its connection.
-pub const DAEMON: u64 = 2 * crate::serve::MAX_CONNECTIONS as u64
+pub const DAEMON: u64 = 2 * crate::forward::MAX_CONNECTIONS as u64
     + 2 * (nett_trust::payload::MAX_SERVED_PORTS as u64 + 1)
-    + crate::userspace::forward::MAX_FLOWS as u64
+    + crate::forward::MAX_FLOWS as u64
     + 2 * crate::loopback::MAX_PORTS as u64
     + RESERVE;
 
@@ -48,7 +48,7 @@ pub fn raise_for(need: u64) -> Option<Shortfall> {
     let before = getrlimit(Resource::Nofile);
     let target = before.maximum;
     #[cfg(target_os = "macos")]
-    let target = match crate::macos::max_files_per_proc() {
+    let target = match crate::sys::max_files_per_proc() {
         Ok(most) => Some(target.map_or(most, |t| t.min(most))),
         Err(_) => target,
     };
@@ -107,7 +107,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
-    use crate::serve::{MAX_CONNECTIONS, Served};
+    use crate::forward::MAX_CONNECTIONS;
+    use crate::serve::Served;
 
     /// The soft limit launchd starts a service with.
     const LAUNCHD_SOFT_LIMIT: u64 = 256;

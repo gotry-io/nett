@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use anyhow::{Context as _, bail};
 use lexopt::ValueExt as _;
 use nett_mesh::config::Reachability;
+use nett_mesh::dataplane::DataPlaneKind;
 use nett_mesh::status::{
-    self, CandidateStateDoc, DataPlaneKind, EventRecord, NatKind, NodeRef, PathKindDoc, PathStatus,
-    PeerRole, PeerState, PeerStatus, Problem, ProblemKind, QueryError, ReloadOutcome, StatusDoc,
+    self, CandidateStateDoc, EventRecord, NatKind, NodeRef, PathKindDoc, PathStatus, PeerRole,
+    PeerState, PeerStatus, Problem, ProblemKind, QueryError, ReloadOutcome, StatusDoc,
 };
 use nett_trust::encoding::Timestamp;
 

@@ -11,7 +11,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use nett_mesh::status::{DataPlaneKind, PathKindDoc};
+use nett_mesh::dataplane::DataPlaneKind;
+use nett_mesh::status::PathKindDoc;
 use serde_json::Value;
 
 use super::wireguard_block::{candidates, wait_path};

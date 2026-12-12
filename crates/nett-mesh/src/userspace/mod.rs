@@ -4,7 +4,6 @@
 //! macOS, DSM and Linux with old kernels.
 
 pub mod filter;
-pub mod forward;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod mmsg;
@@ -27,7 +26,6 @@ mod dataplane {
     use nett_core::prefix::IpPrefix;
     use nett_trust::keys::X25519PublicKey;
 
-    use super::forward::Redirects;
     use super::plane::Plane;
     use super::session::Gotatun;
     use super::worker::{Command, ProbeQueue, ProbeSender, Worker};
@@ -38,6 +36,7 @@ mod dataplane {
         DataPlane, DataPlaneError, InterfaceSpec, InterfaceState, ObfsSpec, PeerSpec, PeerStat,
         WgPortProbes, automatic_port,
     };
+    use crate::forward::Redirects;
     use crate::key::PrivateKey;
 
     /// The mesh interface's TUN: each send or receive carries one IP packet.
@@ -200,8 +199,8 @@ mod dataplane {
     }
 
     impl<P: Platform> DataPlane for UserspaceDataPlane<P> {
-        fn kind(&self) -> crate::status::DataPlaneKind {
-            crate::status::DataPlaneKind::Userspace
+        fn kind(&self) -> crate::dataplane::DataPlaneKind {
+            crate::dataplane::DataPlaneKind::Userspace
         }
 
         fn ensure_interface(

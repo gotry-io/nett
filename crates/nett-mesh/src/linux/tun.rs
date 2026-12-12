@@ -13,9 +13,10 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use nett_core::prefix::IpPrefix;
 
 use super::netlink::Socket;
-use super::{kernel, rtnl, sync_addresses, sync_routes, sys};
+use super::{kernel, rtnl, sync_addresses, sync_routes};
 use crate::access::{EdgeSpec, FilterSpec, IngressSpec};
 use crate::dataplane::{DataPlaneError, InterfaceSpec};
+use crate::sys;
 use crate::userspace::{Platform, Tun, dual_stack_udp};
 
 pub struct LinuxTun {

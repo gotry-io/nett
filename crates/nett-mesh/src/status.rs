@@ -27,6 +27,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Reachability;
+use crate::dataplane::DataPlaneKind;
 use crate::event::{Event, EventSink};
 
 /// Major version of the interface (design/status.md section 4).
@@ -195,15 +196,6 @@ pub struct NodeStatus {
     /// The system's time service keeps the clock synchronized (design/mesh.md section 8.4).
     pub clock_trusted: bool,
     pub started_at: Timestamp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DataPlaneKind {
-    Kernel,
-    Userspace,
-    #[serde(other)]
-    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -947,13 +939,13 @@ fn changes_something(query: &str) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
     use std::os::fd::AsFd as _;
-    crate::linux::peer_uid(stream.as_fd())
+    crate::sys::peer_cred(stream.as_fd()).map(|(_, uid)| uid)
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
     use std::os::fd::AsFd as _;
-    crate::macos::peer_uid(stream.as_fd())
+    crate::sys::peer_uid(stream.as_fd())
 }
 
 /// Handles one connection. After the reply, closes the write direction, then discards the peer's unread
@@ -1249,6 +1241,24 @@ mod tests {
 
     fn node(n: u8) -> NodeId {
         crate::testutil::node_id(n)
+    }
+
+    #[test]
+    fn data_plane_names_are_stable_and_unknown_backends_are_readable() {
+        for (kind, name) in [
+            (DataPlaneKind::Kernel, "kernel"),
+            (DataPlaneKind::Userspace, "userspace"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).expect("serialize"), name);
+            assert_eq!(
+                serde_json::from_value::<DataPlaneKind>(name.into()).expect("read"),
+                kind
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<DataPlaneKind>("future".into()).expect("read"),
+            DataPlaneKind::Other
+        );
     }
 
     fn sample() -> StatusDoc {

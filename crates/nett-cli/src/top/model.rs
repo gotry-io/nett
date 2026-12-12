@@ -573,7 +573,7 @@ impl Site {
                             || "-".into(),
                             |d| {
                                 let plane = match d.node.dataplane {
-                                    nett_mesh::status::DataPlaneKind::Kernel => "kernel",
+                                    nett_mesh::dataplane::DataPlaneKind::Kernel => "kernel",
                                     _ => "userspace",
                                 };
                                 format!("{}, {plane}", status::reachability(d.node.reachability))

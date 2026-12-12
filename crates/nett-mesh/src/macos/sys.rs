@@ -263,7 +263,7 @@ pub(crate) fn bind_to_interface(fd: BorrowedFd<'_>, index: u32, v6: bool) -> io:
 }
 
 /// All IPv4 routes with a gateway in the routing table (a sequence of `rt_msghdr` messages, parsed by
-/// [`super::route::defaults`]).
+/// `macos::route::defaults`).
 pub(crate) fn dump_gateway_routes() -> io::Result<Vec<u8>> {
     let mut mib = [
         libc::CTL_NET,

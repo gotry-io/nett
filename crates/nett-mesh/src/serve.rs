@@ -21,12 +21,8 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::userspace::forward::Redirects;
+use crate::forward::{MAX_CONNECTIONS, Redirects};
 
-/// Forwarded connections at once on this machine, over all served ports and the forwarding port. A
-/// new connection beyond it waits until one closes: the browsers and proxies on the other end take a
-/// closed connection as a failed request (architecture.md section 13.2).
-pub const MAX_CONNECTIONS: usize = 1024;
 /// The listen queue of each port, as long as the bound, so the system holds every handshake the
 /// bound lets through. Beyond a shorter queue the system answers a burst with SYN cookies and drops
 /// a final ACK that finds the queue full: the client counts itself connected while this machine
@@ -35,8 +31,8 @@ pub const MAX_CONNECTIONS: usize = 1024;
 /// the system's limit (go1.25.0 `src/net/sock_linux.go`), where Rust's standard library passes 128.
 /// The system caps it at `net.core.somaxconn`: 4096 by default on Linux (v5.4
 /// `include/linux/socket.h`), 65535 on DSM 7.2, 128 on macOS (architecture.md section 13.2).
-const BACKLOG: i32 = 1024;
-const _: () = assert!(BACKLOG as usize == MAX_CONNECTIONS);
+const BACKLOG: i32 = MAX_CONNECTIONS as i32;
+const _: () = assert!(MAX_CONNECTIONS <= i32::MAX as usize);
 /// Buffer in each direction of a forwarded connection.
 const BUFFER: usize = 8 * 1024;
 /// How long connecting to the service or the destination may take, as in Tailscale's `tailscale
@@ -446,7 +442,7 @@ mod tests {
     /// the destination it recorded (design/mesh.md section 10.2).
     #[tokio::test]
     async fn the_forwarding_port_connects_only_recorded_connections_to_their_destination() {
-        use crate::userspace::forward::Flags;
+        use crate::forward::Flags;
         let (port, _service) = service().await;
         let (listener, front) = front();
         let redirects = Arc::new(Redirects::default());

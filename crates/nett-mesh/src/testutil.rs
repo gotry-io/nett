@@ -387,8 +387,8 @@ impl FakeDataPlane {
 }
 
 impl DataPlane for FakeDataPlane {
-    fn kind(&self) -> crate::status::DataPlaneKind {
-        crate::status::DataPlaneKind::Kernel
+    fn kind(&self) -> crate::dataplane::DataPlaneKind {
+        crate::dataplane::DataPlaneKind::Kernel
     }
 
     fn ensure_interface(
