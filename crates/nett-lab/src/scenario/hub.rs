@@ -159,13 +159,14 @@ impl<'a> HubLab<'a> {
             &self.nett.display().to_string(),
             ["join", &token, "--dir", &dir.to_string_lossy()],
         )?;
-        let doc = desired(&dir.join("desired.json"))?;
+        let doc = desired(&dir.join(nett_mesh::config::DESIRED_FILE))?;
         let state = State::from_json(&std::fs::read(self.site.join("state.json"))?)?;
         let m = state.machine(&name.parse()?)?;
         let node = LabNode {
             name: name.to_owned(),
             node_id: doc.node_id.clone(),
-            mesh_public_key: PrivateKey::load(&dir.join("mesh.key"))?.public_key(),
+            mesh_public_key: PrivateKey::load(&dir.join(nett_mesh::key::MESH_KEY_FILE))?
+                .public_key(),
             mesh_ipv4: m.mesh.ipv4,
             mesh_ipv6: m.mesh.ipv6,
             edge_ipv4: None,
@@ -378,8 +379,10 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
     let mut lab_nodes = Vec::new();
     for (name, dir) in names.iter().zip(&nodes) {
         std::fs::copy(
-            site.join("nodes").join(name).join("desired.json"),
-            dir.join("desired.json"),
+            site.join("nodes")
+                .join(name)
+                .join(nett_mesh::config::DESIRED_FILE),
+            dir.join(nett_mesh::config::DESIRED_FILE),
         )?;
         let m = state.machine(&name.parse()?)?;
         lab_nodes.push(LabNode {
@@ -526,8 +529,13 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
             .map_or_else(|e| format!("{e:#}"), Clone::clone),
     );
     for node in &lab_nodes {
-        let same = desired(&node.dir.join("desired.json"))?
-            == desired(&site.join("nodes").join(&node.name).join("desired.json"))?;
+        let same = desired(&node.dir.join(nett_mesh::config::DESIRED_FILE))?
+            == desired(
+                &site
+                    .join("nodes")
+                    .join(&node.name)
+                    .join(nett_mesh::config::DESIRED_FILE),
+            )?;
         report.check(
             &format!("push:{}:same-as-site", node.name),
             same,
@@ -598,8 +606,13 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         ),
     );
     for node in &lab_nodes {
-        let same = desired(&node.dir.join("desired.json"))?
-            == desired(&site.join("nodes").join(&node.name).join("desired.json"))?;
+        let same = desired(&node.dir.join(nett_mesh::config::DESIRED_FILE))?
+            == desired(
+                &site
+                    .join("nodes")
+                    .join(&node.name)
+                    .join(nett_mesh::config::DESIRED_FILE),
+            )?;
         report.check(
             &format!("hub-back:{}:same-as-site", node.name),
             same,
@@ -860,7 +873,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
             .map_or_else(|e| format!("{e:#}"), Clone::clone),
     );
     joined?;
-    let doc = desired(&new_dir.join("desired.json"))?;
+    let doc = desired(&new_dir.join(nett_mesh::config::DESIRED_FILE))?;
     report.check(
         "join:new-node-id",
         doc.node_id != b.node_id,
@@ -891,7 +904,8 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
     let rejoined = LabNode {
         name: b.name.clone(),
         node_id: doc.node_id.clone(),
-        mesh_public_key: PrivateKey::load(&new_dir.join("mesh.key"))?.public_key(),
+        mesh_public_key: PrivateKey::load(&new_dir.join(nett_mesh::key::MESH_KEY_FILE))?
+            .public_key(),
         mesh_ipv4: m.mesh.ipv4,
         mesh_ipv6: m.mesh.ipv6,
         edge_ipv4: None,
@@ -1093,7 +1107,7 @@ pub fn leave_here(dir: &Path) -> anyhow::Result<()> {
     let config = HubConfig::load(dir)
         .map_err(anyhow::Error::msg)?
         .context("no hub.json")?;
-    let identity = PrivateKey::load(&dir.join("identity.key"))?;
+    let identity = PrivateKey::load(&dir.join(nett_mesh::key::IDENTITY_KEY_FILE))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

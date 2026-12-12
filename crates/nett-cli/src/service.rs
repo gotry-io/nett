@@ -79,7 +79,7 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
     require_root()?;
     ensure_dir(DIR, 0o700)?;
     let keys = crate::daemon::node_keys(Path::new(DIR))?;
-    let desired = Path::new(DIR).join(crate::daemon::DESIRED_FILE);
+    let desired = Path::new(DIR).join(nett_mesh::config::DESIRED_FILE);
     let token = apply_token(DIR, args.token.as_deref(), &keys.0)?;
     let hub_changed = token.hub_changed;
     let linked = HubConfig::load(Path::new(DIR))

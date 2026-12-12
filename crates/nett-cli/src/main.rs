@@ -28,6 +28,8 @@ mod install;
 mod join;
 mod layout;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod logging;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod node;
 #[cfg(target_os = "linux")]
 mod relay;

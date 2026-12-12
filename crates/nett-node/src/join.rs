@@ -58,8 +58,10 @@ pub async fn enroll(dir: &Path, token: &JoinToken, now: i64) -> Result<Enrolled,
         .node_id
         .parse()
         .map_err(|e| invalid(&format!("the token's node ID: {e}")))?;
-    let identity = PrivateKey::load(&dir.join("identity.key")).map_err(|e| invalid(&e))?;
-    let mesh = PrivateKey::load(&dir.join("mesh.key")).map_err(|e| invalid(&e))?;
+    let identity =
+        PrivateKey::load(&dir.join(nett_mesh::key::IDENTITY_KEY_FILE)).map_err(|e| invalid(&e))?;
+    let mesh =
+        PrivateKey::load(&dir.join(nett_mesh::key::MESH_KEY_FILE)).map_err(|e| invalid(&e))?;
     let proof = EnrollmentKeyPair::from_seed(&secret.key.0)
         .and_then(|key| {
             key.sign_proof(&AdmissionProofDoc {

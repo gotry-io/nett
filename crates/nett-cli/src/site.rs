@@ -16,12 +16,11 @@ use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_core::transport::{CertFingerprint, DomainName};
-use nett_mesh::config::{AliasTarget, DesiredMeshDoc, MAX_MEMBERS, Reachability};
+use nett_mesh::config::{AliasTarget, DESIRED_FILE, DesiredMeshDoc, MAX_MEMBERS, Reachability};
 use nett_site::changes::{alias_text, describe, path_kind, ports_text};
 use nett_site::compose::{connections, desired};
 use nett_site::dir::{
-    DESIRED_FILE, NODES_DIR, SiteDir, new_device_ids, new_node_id, new_obfs_padding, new_obfs_port,
-    new_relay_key,
+    NODES_DIR, SiteDir, new_device_ids, new_node_id, new_obfs_padding, new_obfs_port, new_relay_key,
 };
 use nett_site::ops::{AliasTo, MachineChange, MachineOptions, NewDevice};
 use nett_site::sign::{sign, sign_changed};

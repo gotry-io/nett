@@ -144,13 +144,14 @@ pub fn hub_relay(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
             &nett.display().to_string(),
             ["join", &token, "--dir", &dir.to_string_lossy()],
         )?;
-        let doc = desired(&dir.join("desired.json"))?;
+        let doc = desired(&dir.join(nett_mesh::config::DESIRED_FILE))?;
         let state = State::from_json(&std::fs::read(site.join("state.json"))?)?;
         let m = state.machine(&name.parse()?)?;
         let node = LabNode {
             name: name.to_owned(),
             node_id: doc.node_id.clone(),
-            mesh_public_key: PrivateKey::load(&dir.join("mesh.key"))?.public_key(),
+            mesh_public_key: PrivateKey::load(&dir.join(nett_mesh::key::MESH_KEY_FILE))?
+                .public_key(),
             mesh_ipv4: m.mesh.ipv4,
             mesh_ipv6: m.mesh.ipv6,
             edge_ipv4: None,
@@ -203,7 +204,7 @@ pub fn hub_relay(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
     // fingerprints and the members get TLS candidates through both
     let deadline = Instant::now() + LEARN;
     let tls_candidates = loop {
-        let doc = desired(&a.dir.join("desired.json"))?;
+        let doc = desired(&a.dir.join(nett_mesh::config::DESIRED_FILE))?;
         // Relays a reaches over TLS: one per learned fingerprint
         let found = doc
             .paths
@@ -328,7 +329,7 @@ pub fn hub_relay(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
     h.site_cmd(&["allow", "a", "c", "--yes"])?;
     let deadline = Instant::now() + LEARN;
     let lan = loop {
-        let doc = desired(&a.dir.join("desired.json"))?;
+        let doc = desired(&a.dir.join(nett_mesh::config::DESIRED_FILE))?;
         let found = doc
             .paths
             .iter()

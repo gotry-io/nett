@@ -7,20 +7,19 @@
 //! key and the identity private key on this machine (local-signing.md section 3). The event file
 //! and simulated clock skew exist only in the lab build (the `lab` feature).
 
-#[cfg(target_os = "macos")]
-use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 use nett_core::id::NodeId;
+use nett_mesh::config::DESIRED_FILE;
 #[cfg(target_os = "linux")]
 use nett_mesh::config::{DesiredMesh, DesiredMeshDoc};
 use nett_mesh::engine::Engine;
 use nett_mesh::event::{EventSink, LogSink};
 #[cfg(target_os = "linux")]
 use nett_mesh::helper::HelperServer;
-use nett_mesh::key::PrivateKey;
+use nett_mesh::key::{IDENTITY_KEY_FILE, MESH_KEY_FILE, PrivateKey};
 #[cfg(feature = "lab")]
 use nett_mesh::lab::{JsonLinesSink, LabClock};
 #[cfg(target_os = "linux")]
@@ -38,10 +37,6 @@ use nett_node::daemon::Ended;
 use nett_trust::keys::X25519PublicKey;
 use tokio::signal::unix::{SignalKind, signal};
 
-/// The files in the daemon's directory (design/release.md section 8).
-pub const DESIRED_FILE: &str = "desired.json";
-pub const MESH_KEY_FILE: &str = "mesh.key";
-pub const IDENTITY_KEY_FILE: &str = "identity.key";
 /// The relay's saved bindings, next to the daemon's sockets (design/mesh.md section 5.2).
 #[cfg(target_os = "linux")]
 const RELAY_STATE: &str = "relay-state.json";
@@ -197,83 +192,6 @@ pub(crate) fn print_keys(
     outln!("(with --public --ipv4 <address> when other machines connect to it)");
 }
 
-/// Logs go to standard error (collected into the journal by systemd on Linux). When running as a
-/// launchd service on macOS (standard error is not a terminal), they go to the system log: the
-/// standard error file only records startup failures, and launchd reopens it each time it starts
-/// the process, so rotation works.
-pub(crate) fn init_logging() {
-    let builder =
-        tracing_subscriber::fmt().with_max_level(tracing_subscriber::filter::LevelFilter::INFO);
-    #[cfg(target_os = "macos")]
-    if !std::io::stderr().is_terminal() {
-        builder
-            .without_time()
-            .with_writer(syslog::Syslog(std::sync::Arc::new(
-                nett_mesh::macos::SystemLog::open(),
-            )))
-            .init();
-        return;
-    }
-    builder.with_writer(std::io::stderr).init();
-}
-
-#[cfg(target_os = "macos")]
-mod syslog {
-    use std::sync::Arc;
-
-    use nett_mesh::macos::SystemLog;
-    use tracing_subscriber::fmt::MakeWriter;
-
-    /// One writer per log record; when dropped, it is written out as one system log entry.
-    pub struct Syslog(pub Arc<SystemLog>);
-
-    pub struct Line {
-        log: Arc<SystemLog>,
-        level: tracing::Level,
-        buf: Vec<u8>,
-    }
-
-    impl std::io::Write for Line {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.buf.extend_from_slice(data);
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Drop for Line {
-        fn drop(&mut self) {
-            if !self.buf.is_empty() {
-                self.log
-                    .write(self.level, &String::from_utf8_lossy(&self.buf));
-            }
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Syslog {
-        type Writer = Line;
-
-        fn make_writer(&'a self) -> Line {
-            Line {
-                log: Arc::clone(&self.0),
-                level: tracing::Level::INFO,
-                buf: Vec::new(),
-            }
-        }
-
-        fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Line {
-            Line {
-                log: Arc::clone(&self.0),
-                level: *meta.level(),
-                buf: Vec::new(),
-            }
-        }
-    }
-}
-
 /// Whether the desired state this machine starts from gives it an obfuscated port: the file the
 /// engine applies first when it is this machine's, otherwise the one it last accepted
 /// (design/userspace.md section 4.2).
@@ -328,7 +246,7 @@ fn node_id(config: &Path) -> anyhow::Result<NodeId> {
 
 pub fn run(parser: lexopt::Parser) -> anyhow::Result<()> {
     let args = parse(parser)?;
-    init_logging();
+    crate::logging::init();
     let config = args.dir.join(DESIRED_FILE);
     // nett-node in this process, with a Hub: a newly installed version counts its starts before the
     // mesh comes up, so that one whose mesh exits goes back too (design/release.md section 7)

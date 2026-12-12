@@ -660,7 +660,7 @@ pub fn admission(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
 
     // Reload a desired state that only carries lower-version material: it is rejected, and the
     // peers already in effect stay unchanged
-    let desired_a = a.dir.join("desired.json");
+    let desired_a = a.dir.join(nett_mesh::config::DESIRED_FILE);
     let original = std::fs::read(&desired_a).context("reading desired state of a")?;
     let downgraded = match &generated.lower_version_of_second {
         Some(lower) => {

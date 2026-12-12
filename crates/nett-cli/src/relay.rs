@@ -26,10 +26,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let Some(cert) = cert else {
         anyhow::bail!(USAGE);
     };
-    tracing_subscriber::fmt()
-        .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
-        .with_writer(std::io::stderr)
-        .init();
+    crate::logging::init();
     if let Some(short) = nett_mesh::open_files::raise_for(nett_relay::server::OPEN_FILES) {
         tracing::error!("{short}");
     }

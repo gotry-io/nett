@@ -407,7 +407,7 @@ pub fn generate(
         let dir = out.join(&node.name);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let (private, public) = wireguard_keypair()?;
-        write_private(&dir.join("mesh.key"), private.as_bytes())?;
+        write_private(&dir.join(nett_mesh::key::MESH_KEY_FILE), private.as_bytes())?;
         let enrollment = EnrollmentKeyPair::generate()?;
         let addresses = mesh_addresses(topo, index)?;
         let edge = node
@@ -753,7 +753,7 @@ pub fn generate(
             relay: relays.get(&node.name).cloned(),
             obfs: machine_port(&node.name),
         };
-        write_json(&nodes[i].dir.join("desired.json"), &doc)?;
+        write_json(&nodes[i].dir.join(nett_mesh::config::DESIRED_FILE), &doc)?;
         if i == 0 {
             first_desired = Some(doc);
         }

@@ -148,7 +148,12 @@ pub fn machine_obfs(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<
     let saved: Vec<(&LabNode, Vec<u8>)> = generated
         .nodes
         .iter()
-        .map(|n| Ok((n, std::fs::read(n.dir.join("desired.json"))?)))
+        .map(|n| {
+            Ok((
+                n,
+                std::fs::read(n.dir.join(nett_mesh::config::DESIRED_FILE))?,
+            ))
+        })
         .collect::<std::io::Result<_>>()?;
     let changes = count(&events(b), "data_plane_changes");
     for (n, bytes) in &saved {
@@ -446,7 +451,7 @@ fn without_obfs_port(doc: &mut Value) {
 
 /// Writes a node's desired state and has its nett daemon read it.
 fn deliver(lab: &Lab, node: &LabNode, bytes: &[u8]) -> anyhow::Result<()> {
-    std::fs::write(node.dir.join("desired.json"), bytes)
+    std::fs::write(node.dir.join(nett_mesh::config::DESIRED_FILE), bytes)
         .with_context(|| format!("writing {}'s desired state", node.name))?;
     let pid = lab
         .pid(&node.name)

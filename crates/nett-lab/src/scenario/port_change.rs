@@ -112,7 +112,7 @@ pub fn port_change(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<R
     // Every desired state, the relays' sections included: a relay applies its changed assignment in
     // place (design/mesh.md section 5.2)
     for n in &generated.nodes {
-        let file = n.dir.join("desired.json");
+        let file = n.dir.join(nett_mesh::config::DESIRED_FILE);
         let mut doc = read_json(&file)?;
         retarget(&mut doc, b_public.into());
         if n.name == "b" {

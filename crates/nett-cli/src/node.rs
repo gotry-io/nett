@@ -7,14 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use nett_mesh::key::PrivateKey;
+use nett_mesh::config::DESIRED_FILE;
+use nett_mesh::key::{IDENTITY_KEY_FILE, PrivateKey};
 use nett_mesh::status::StatusSource;
 use nett_node::config::{HUB_FILE, HubConfig};
 use nett_node::daemon::{Ended, NodeThread};
 use nett_node::session::{Exit, Node};
 use nett_node::upgrade::{Install, ServiceManager, Services as _, Start, Upgrader};
-
-use crate::daemon::{DESIRED_FILE, IDENTITY_KEY_FILE};
 
 /// This machine's directory where `sudo nett install` puts it: keys, desired state, Hub
 /// configuration and trust store.

@@ -27,6 +27,9 @@ use nett_core::prefix::IpPrefix;
 
 use crate::probe::TUNNEL_PROBE_PORT;
 
+/// The site exports this file and the mesh reads it from the machine's configuration directory.
+pub const DESIRED_FILE: &str = "desired.json";
+
 /// Document form of the desired state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

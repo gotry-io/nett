@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
-use nett_mesh::config::{DesiredMeshDoc, MAX_DESIRED_BYTES, MeshPrefixes, read_bounded};
+use nett_mesh::config::{
+    DESIRED_FILE, DesiredMeshDoc, MAX_DESIRED_BYTES, MeshPrefixes, read_bounded,
+};
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
 use nett_trust::signing::RecoveryKeyPair;
 
@@ -23,7 +25,6 @@ pub const RECOVERY_FILE: &str = "recovery.pk8";
 /// The private key the Hub's backups are sealed to (design/hub.md section 8.2).
 pub const BACKUP_FILE: &str = "backup.key";
 pub const NODES_DIR: &str = "nodes";
-pub const DESIRED_FILE: &str = "desired.json";
 const LOCK_FILE: &str = ".lock";
 /// How long a command waits for the site directory's lock.
 pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);

@@ -122,7 +122,7 @@ pub fn join_command(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let outcome = apply_token(&dir, Some(&token), &keys.0)?;
     if let Some(bytes) = outcome.desired {
         replace_if_changed(
-            &Path::new(&dir).join(crate::daemon::DESIRED_FILE),
+            &Path::new(&dir).join(nett_mesh::config::DESIRED_FILE),
             &bytes,
             0o600,
         )?;
@@ -254,8 +254,8 @@ fn enroll(
     mesh_public: &X25519PublicKey,
 ) -> anyhow::Result<TokenOutcome> {
     let dir = Path::new(dir);
-    let member =
-        state_dir.join(nett_mesh::store::TRUST_FILE).exists() || dir.join("desired.json").exists();
+    let member = state_dir.join(nett_mesh::store::TRUST_FILE).exists()
+        || dir.join(nett_mesh::config::DESIRED_FILE).exists();
     if member {
         if HubConfig::load(dir)
             .map_err(anyhow::Error::msg)?
@@ -303,7 +303,7 @@ pub fn tell_hub(dir: &str) -> anyhow::Result<()> {
         );
         return Ok(());
     };
-    let identity = PrivateKey::load(&Path::new(dir).join("identity.key"))?;
+    let identity = PrivateKey::load(&Path::new(dir).join(nett_mesh::key::IDENTITY_KEY_FILE))?;
     let secret = x25519_dalek::StaticSecret::from(*identity.as_bytes());
     drop(identity);
     let told = runtime()?.block_on(async {
@@ -334,9 +334,9 @@ pub fn forget(dir: &str) -> anyhow::Result<()> {
     remove_files(
         dir,
         &[
-            "mesh.key",
-            "identity.key",
-            "desired.json",
+            nett_mesh::key::MESH_KEY_FILE,
+            nett_mesh::key::IDENTITY_KEY_FILE,
+            nett_mesh::config::DESIRED_FILE,
             nett_node::config::HUB_FILE,
             nett_node::session::BACKUP_FILE,
         ],

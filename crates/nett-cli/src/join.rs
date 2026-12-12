@@ -39,7 +39,7 @@ fn membership(dir: &Path, state_dir: &Path) -> anyhow::Result<Option<(NodeId, Tr
             .with_context(|| format!("{} is not valid", trust.display()))?;
         return Ok(Some((saved.node_id, saved.trust_anchors)));
     }
-    let desired = dir.join("desired.json");
+    let desired = dir.join(nett_mesh::config::DESIRED_FILE);
     let Some(bytes) = crate::site::read_desired(&desired)? else {
         return Ok(None);
     };
@@ -51,7 +51,7 @@ fn membership(dir: &Path, state_dir: &Path) -> anyhow::Result<Option<(NodeId, Tr
 /// Checks `token` and writes the Hub configuration into `dir`.
 pub fn join(dir: &Path, state_dir: &Path, token: &str) -> anyhow::Result<Joined> {
     let token = JoinToken::decode(token)?;
-    if !dir.join("identity.key").exists() {
+    if !dir.join(nett_mesh::key::IDENTITY_KEY_FILE).exists() {
         bail!(
             "this machine has no identity key in {}; joining new machines through the Hub comes later, \
              for now add it with `nett site add --keys`",

@@ -89,7 +89,7 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
     ensure_dir(DIR, 0o700)?;
     std::os::unix::fs::chown(DIR, Some(0), Some(0))
         .with_context(|| format!("giving {DIR} to root"))?;
-    let desired = Path::new(DIR).join(crate::daemon::DESIRED_FILE);
+    let desired = Path::new(DIR).join(nett_mesh::config::DESIRED_FILE);
     let keys = crate::daemon::node_keys(Path::new(DIR))?;
     let token = apply_token(DIR, args.token.as_deref(), &keys.0)?;
     let hub_changed = token.hub_changed;

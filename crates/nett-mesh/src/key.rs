@@ -28,6 +28,10 @@ pub enum KeyFileError {
     Random,
 }
 
+/// The two private keys generated on a machine (design/release.md section 8).
+pub const MESH_KEY_FILE: &str = "mesh.key";
+pub const IDENTITY_KEY_FILE: &str = "identity.key";
+
 /// Mesh private key. `Debug` does not print the contents.
 pub struct PrivateKey(Zeroizing<[u8; 32]>);
 

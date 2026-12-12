@@ -87,7 +87,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     if let Some(arg) = parser.next()? {
         return Err(arg.unexpected().into());
     }
-    crate::daemon::init_logging();
+    crate::logging::init();
     let state = state_dir().with_context(|| {
         format!("{STATE_ENV} is not set: `nett container` is the entry point of nett's image")
     })?;
