@@ -13,6 +13,24 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const RELAY_PROBE: u8 = 0x90;
 pub const RELAY_REPLY: u8 = 0x91;
 
+/// An IPv4 source on a dual-stack UDP socket is mapped. Preserve IPv6 scope and flow info.
+pub fn udp_source(addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = addr
+        && let Some(v4) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::from((v4, v6.port()));
+    }
+    addr
+}
+
+/// A dual-stack UDP socket sends IPv4 packets to mapped destinations.
+pub fn udp_destination(addr: SocketAddr, dual_stack: bool) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(a) if dual_stack => SocketAddr::from((a.ip().to_ipv6_mapped(), a.port())),
+        _ => addr,
+    }
+}
+
 /// The largest padding a site may choose for the obfuscated transport's sealed messages
 /// (design/obfuscation.md section 4: a minimum up to 64 bytes and a maximum up to 256 above it).
 pub const MAX_OBFS_PADDING: u16 = 320;
@@ -289,6 +307,22 @@ impl<'de> Deserialize<'de> for CertFingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_mapped_ipv4_is_converted_and_ipv6_scope_survives() {
+        let v4: SocketAddr = "192.0.2.2:82".parse().expect("IPv4");
+        let mapped: SocketAddr = "[::ffff:192.0.2.2]:82".parse().expect("mapped");
+        assert_eq!(udp_source(mapped), v4);
+        assert_eq!(udp_source(v4), v4);
+        assert_eq!(udp_destination(v4, false), v4);
+        assert_eq!(udp_destination(v4, true), mapped);
+        assert_eq!(udp_destination(mapped, true), mapped);
+        for addr in ["[::1]:82", "[fe80::1%3]:80", "[::192.0.2.2]:82"] {
+            let native: SocketAddr = addr.parse().expect("IPv6");
+            assert_eq!(udp_source(native), native);
+            assert_eq!(udp_destination(native, true), native);
+        }
+    }
 
     #[test]
     fn fingerprint_round_trips_in_canonical_form_only() {

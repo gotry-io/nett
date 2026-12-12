@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nett_core::transport::{udp_destination, udp_source};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -199,7 +200,7 @@ pub async fn serve(
             () = &mut shutdown => break,
             received = udp.recv_from(&mut buf) => {
                 let (len, from) = received?;
-                let from = PeerAddr::Udp(unmap(from));
+                let from = PeerAddr::Udp(udp_source(from));
                 let packet = &buf[..len];
                 let outcome = relay.handle(from, packet, Instant::now(), now_ms());
                 dispatch(&udp, handoff.as_ref(), obfs.as_ref(), &mut wire, &conns.by_id, from, packet, outcome, &mut dropped);
@@ -244,7 +245,7 @@ pub async fn serve(
             received = recv_on(obfs.as_ref().map(|o| &o.socket), &mut obuf) => {
                 let (len, from) = received?;
                 let Some(o) = obfs.as_mut() else { continue };
-                let from = unmap(from);
+                let from = udp_source(from);
                 // What does not unwrap is dropped and gets no answer (hard rule 2)
                 if !o.open(from, &obuf[..len], &mut plain) {
                     dropped += 1;
@@ -345,7 +346,7 @@ fn dispatch(
     dropped: &mut u64,
 ) {
     let mut send = |to: PeerAddr, data: &[u8]| match to {
-        PeerAddr::Udp(addr) => drop(udp.try_send_to(data, map_v6(addr))),
+        PeerAddr::Udp(addr) => drop(udp.try_send_to(data, udp_destination(addr, true))),
         PeerAddr::Tls(id) => {
             if let (Some(h), Some(addr)) = (handoff, conns.get(&id)) {
                 drop(h.try_send_to(data, *addr));
@@ -355,7 +356,7 @@ fn dispatch(
             if let Some(o) = obfs
                 && o.wrap(addr, data, wire)
             {
-                drop(o.socket.try_send_to(wire, map_v6(addr)));
+                drop(o.socket.try_send_to(wire, udp_destination(addr, true)));
             }
         }
     };
@@ -408,23 +409,6 @@ fn save(path: &Path, snapshot: &RelayState) -> std::io::Result<()> {
 fn save_or_warn(path: &Path, snapshot: &RelayState) {
     if let Err(error) = save(path, snapshot) {
         tracing::warn!(%error, path = %path.display(), "saving relay state failed");
-    }
-}
-
-fn unmap(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(IpAddr::V4(v4), a.port()),
-            None => addr,
-        },
-        SocketAddr::V4(_) => addr,
-    }
-}
-
-fn map_v6(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V4(a) => SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port()),
-        SocketAddr::V6(_) => addr,
     }
 }
 

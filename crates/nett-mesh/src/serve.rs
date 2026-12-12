@@ -230,10 +230,7 @@ async fn place(permits: &Arc<Semaphore>, connections: &mut JoinSet<()>) -> Owned
 /// address through another interface; a forged mesh source cannot complete the handshake, since the
 /// reply to it is routed into the mesh interface.
 fn from_mesh(peer: IpAddr, mesh: &[IpPrefix]) -> bool {
-    let peer = match peer {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(peer, IpAddr::V4),
-        IpAddr::V4(_) => peer,
-    };
+    let peer = peer.to_canonical();
     mesh.iter().any(|p| p.contains(peer))
 }
 

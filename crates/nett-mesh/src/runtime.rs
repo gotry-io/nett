@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nett_core::id::NodeId;
 use nett_core::prefix::IpPrefix;
+use nett_core::transport::{udp_destination, udp_source};
 use nett_trust::payload::ServedPort;
 
 use crate::clock::Clock;
@@ -748,7 +749,7 @@ impl<D: DataPlane, E: EventSink> Worker<D, E> {
                 let mut buf = vec![0u8; MAX_DATAGRAM];
                 while !stop.load(Ordering::Relaxed) {
                     if let Ok((len, from)) = socket.recv_from(&mut buf) {
-                        forward(&tx, &dropped, kind, unmap(from), buf[..len].to_vec());
+                        forward(&tx, &dropped, kind, udp_source(from), buf[..len].to_vec());
                     }
                 }
             }));
@@ -811,9 +812,10 @@ impl<D: DataPlane, E: EventSink> Worker<D, E> {
                     };
                     socket.send_to(&data, to).map(drop)
                 }
-                Outgoing::Transport { to, data } => {
-                    s.transport.send_to(&data, map_v6(to)).map(drop)
-                }
+                Outgoing::Transport { to, data } => s
+                    .transport
+                    .send_to(&data, udp_destination(to, true))
+                    .map(drop),
                 Outgoing::WgPort { to, data } => s.wg_port.send.send(to, &data),
                 Outgoing::ObfsPort { to, data } => s.wg_port.send.send_obfs(to, &data),
                 Outgoing::Hub { peer, data } => {
@@ -840,24 +842,5 @@ fn forward(
     };
     if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
         dropped.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// An IPv4 source received on a dual-stack socket is a mapped address; restores it to IPv4.
-fn unmap(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(IpAddr::V4(v4), a.port()),
-            None => addr,
-        },
-        SocketAddr::V4(_) => addr,
-    }
-}
-
-/// Uses the mapped address when sending to an IPv4 address from a dual-stack socket.
-fn map_v6(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V4(a) => SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port()),
-        SocketAddr::V6(_) => addr,
     }
 }

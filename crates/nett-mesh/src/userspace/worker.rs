@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use nett_core::transport::{udp_destination, udp_source};
 use nett_trust::keys::X25519PublicKey;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -216,25 +217,6 @@ impl WgPortSend for ProbeSender {
     }
 }
 
-/// Uses the mapped address when a dual-stack socket sends to an IPv4 address.
-fn outgoing(to: SocketAddr, v6: bool) -> SocketAddr {
-    match to {
-        SocketAddr::V4(a) if v6 => SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port()),
-        _ => to,
-    }
-}
-
-/// An IPv4 source received on a dual-stack socket is a mapped address; restores it to IPv4.
-fn incoming(from: SocketAddr) -> SocketAddr {
-    match from {
-        SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(IpAddr::V4(v4), a.port()),
-            None => from,
-        },
-        SocketAddr::V4(_) => from,
-    }
-}
-
 struct Loop<S, T> {
     plane: Plane<S>,
     tun: T,
@@ -335,8 +317,8 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
             },
         };
         let mut hand = |plane: &mut Plane<S>, from: SocketAddr, datagram: &[u8]| match port {
-            UdpPort::WireGuard => plane.from_udp(incoming(from), datagram, now, out),
-            UdpPort::Obfs => plane.from_obfs(incoming(from), datagram, now, out),
+            UdpPort::WireGuard => plane.from_udp(udp_source(from), datagram, now, out),
+            UdpPort::Obfs => plane.from_obfs(udp_source(from), datagram, now, out),
         };
         #[cfg(target_os = "linux")]
         {
@@ -515,7 +497,10 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                     port: UdpPort::WireGuard,
                     to,
                     datagram,
-                } => self.batch.wireguard.push((outgoing(to, self.v6), datagram)),
+                } => self
+                    .batch
+                    .wireguard
+                    .push((udp_destination(to, self.v6), datagram)),
                 #[cfg(target_os = "linux")]
                 Action::Udp {
                     port: UdpPort::Obfs,
@@ -523,7 +508,7 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                     datagram,
                 } => {
                     if let Some((_, v6)) = &self.obfs {
-                        self.batch.obfs.push((outgoing(to, *v6), datagram));
+                        self.batch.obfs.push((udp_destination(to, *v6), datagram));
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -532,7 +517,7 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                     to,
                     datagram,
                 } => {
-                    let _ = self.socket.send_to(&datagram, outgoing(to, self.v6));
+                    let _ = self.socket.send_to(&datagram, udp_destination(to, self.v6));
                 }
                 #[cfg(not(target_os = "linux"))]
                 Action::Udp {
@@ -541,7 +526,7 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                     datagram,
                 } => {
                     if let Some((obfs, v6)) = &self.obfs {
-                        let _ = obfs.send_to(&datagram, outgoing(to, *v6));
+                        let _ = obfs.send_to(&datagram, udp_destination(to, *v6));
                     }
                 }
                 Action::Tun(packet) => {

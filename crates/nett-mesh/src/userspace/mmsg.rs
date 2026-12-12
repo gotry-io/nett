@@ -171,15 +171,11 @@ mod tests {
         let mut batch = RecvBatch::new();
         assert_eq!(batch.recv(&socket).expect("received"), 2);
         let from = sender.local_addr().expect("addr");
-        let unmapped = |a: SocketAddr| match a {
-            SocketAddr::V6(v6) => v6
-                .ip()
-                .to_ipv4_mapped()
-                .map_or(a, |ip| SocketAddr::from((ip, v6.port()))),
-            v4 => v4,
-        };
         let (first, src) = batch.get(0).expect("first");
-        assert_eq!((first, unmapped(src)), (&[1u8; 100][..], from));
+        assert_eq!(
+            (first, nett_core::transport::udp_source(src)),
+            (&[1u8; 100][..], from)
+        );
         let (third, _) = batch.get(1).expect("third");
         assert_eq!(third, &[3u8; 1400][..]);
         assert!(batch.get(2).is_none());

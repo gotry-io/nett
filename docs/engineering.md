@@ -61,7 +61,8 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
 - [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.
-- [ ] Consolidate dual-stack socket addressing and the message size shared across transports.
+- [x] `core::transport` handles UDP socket addresses. Tests cover mapped sources, IPv4-only sends, native IPv6 and interface scope.
+- [ ] Share the message size across transports.
 - [ ] Validate the transport's padding range once at construction. Keep the serialized field names and error text stable.
 - [ ] Check the ownership of bounded file reads used by five packages. Preserve caller-specific file opening and replacement constraints.
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
