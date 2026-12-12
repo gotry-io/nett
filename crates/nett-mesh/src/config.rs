@@ -252,7 +252,7 @@ pub fn read_bounded(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
         )));
     }
     let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes)?;
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(std::io::Error::other(format!(
             "{} is larger than {max} bytes",
@@ -814,6 +814,16 @@ fn min_len(addr: IpAddr) -> u8 {
 mod tests {
     use super::*;
     use crate::testutil::{Mesh, node_id};
+
+    #[test]
+    fn a_maximum_file_limit_still_reads_the_contents() {
+        let file = tempfile::NamedTempFile::new().expect("temporary file");
+        std::fs::write(file.path(), b"abc").expect("write");
+        assert_eq!(
+            read_bounded(file.path(), u64::MAX).expect("read"),
+            Some(b"abc".to_vec())
+        );
+    }
 
     #[test]
     fn counts_and_sizes_are_bounded() {

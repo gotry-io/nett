@@ -65,6 +65,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `core::transport::MAX_MESSAGE` limits unwrapped relay messages. `mesh::obfs::MAX_DATAGRAM` accounts for wrapping. A 2048-byte round trip with maximum padding and a 2049-byte rejection guard the boundary.
 - [x] `ObfsPadding::is_valid` owns the range check. `Obfuscator::new` takes the same range as the transport config and checks it before creating the codec.
 - [x] The Hub and node share `fetch::FetchBackoff` and the five-minute settlement deadline in `upgrade_state`. The paused-clock upgrade test follows retries from one minute to the one-hour ceiling. Manifest checks and session reconnects keep their own timers.
+- [x] The maximum byte limit on a read cannot wrap to zero. `a_maximum_file_limit_still_reads_the_contents` reproduces the original overflow.
 - [ ] Check the ownership of bounded file reads used by five packages. Preserve caller-specific file opening and replacement constraints.
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
 - [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
