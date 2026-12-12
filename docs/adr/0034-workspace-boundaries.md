@@ -13,9 +13,10 @@ the test lab. An import that only builds on Linux can escape a developer's macOS
 ## Decision
 
 The [workspace map](../engineering.md) lists the direct dependencies each package needs.
-Check it against Cargo for all targets, separating test-only edges. Keep versions and lint
-policy in the workspace. Within a package, place a shared contract with the code that owns
-its invariants. Callers depend on that contract. Keep platform and process setup at the
+Check it against Cargo for all targets, separating test-only edges. Keep package metadata,
+dependency versions and lint policy in the workspace. Select external dependency features
+explicitly. Within a package, place a shared contract with the code that owns its
+invariants. Callers depend on that contract. Keep platform and process setup at the
 edges. Test interoperability where separately built programs meet.
 
 The architecture integration test in `nett-lab` visits the Rust syntax trees rooted at

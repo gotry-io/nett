@@ -25,9 +25,20 @@ def graph():
 
 
 def check():
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=ROOT
-    ))
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    for dep, spec in workspace["dependencies"].items():
+        if (
+            not isinstance(spec, dict)
+            or ("path" not in spec and spec.get("default-features") is not False)
+            or "default" in spec.get("features", [])
+        ):
+            yield f"Cargo.toml: disable default features for {dep} and name the features needed"
+
+    metadata = json.loads(
+        subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=ROOT
+        )
+    )
     packages = {p["name"]: p for p in metadata["packages"]}
     expected = graph()
     for name in sorted(packages.keys() ^ expected.keys()):
@@ -42,11 +53,16 @@ def check():
             ("direct", "test only"), (direct, tests - direct), expected.get(name, ())
         ):
             if actual != allowed:
-                yield (f"{name} ({kind}): extra {sorted(actual - allowed)}, "
-                       f"missing {sorted(allowed - actual)} against docs/engineering.md")
+                yield (
+                    f"{name} ({kind}): extra {sorted(actual - allowed)}, "
+                    f"missing {sorted(allowed - actual)} against docs/engineering.md"
+                )
 
         # Cargo metadata expands inheritance. Check the declaration itself as well.
         manifest = tomllib.loads(Path(package["manifest_path"]).read_text())
+        for field in workspace["package"]:
+            if manifest["package"].get(field) != {"workspace": True}:
+                yield f"{name}: inherit package.{field} from the workspace"
         if manifest.get("lints") != {"workspace": True}:
             yield f"{name}: inherit workspace lints"
         for section in (manifest, *manifest.get("target", {}).values()):
@@ -54,6 +70,8 @@ def check():
                 for dep, spec in section.get(key, {}).items():
                     if not isinstance(spec, dict) or spec.get("workspace") is not True:
                         yield f"{name}: declare {dep} in [workspace.dependencies] and inherit it"
+                    elif spec.get("default-features") or "default" in spec.get("features", []):
+                        yield f"{name}: name the features needed from {dep}"
 
 
 if __name__ == "__main__":

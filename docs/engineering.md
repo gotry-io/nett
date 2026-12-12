@@ -51,7 +51,7 @@ for the stack, packaging and resource limits.
 Checked items describe the current guards. Git records the individual changes. For each
 open item, compare the behavior of every caller before sharing an implementation.
 
-- [x] `python3 scripts/check-architecture.py` checks the dependency table, workspace versions and lint inheritance in CI.
+- [x] `python3 scripts/check-architecture.py` checks the dependency table, inherited package metadata, shared versions, explicit features and lint inheritance in CI.
 - [x] `path` owns pair roles and probe timing. `both_ends_agree_on_who_decides_and_whether_to_coordinate` covers both directions of each pair. The probe driver is private.
 - [x] `dataplane` owns the backend kind, `forward` the redirect table and limits, and `sys` the platform calls. Status serialization, forwarding under load and peer identity tests protect these boundaries.
 - [x] `forward::Target` owns loopback binding, restart delay and recovery. Transport tests cover a busy port, a pre-bound port, live reconfiguration and task cleanup on error.
