@@ -309,7 +309,7 @@ pub fn doctor(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             service_log_hint("nett", nett_node::platform::macos::LABEL),
         )),
     }
-    findings.extend(check_install());
+    findings.extend(check_install(Path::new(crate::node::DEFAULT_DIR)));
     if cfg!(target_os = "linux") {
         findings.extend(check_host_firewall());
     }
@@ -578,7 +578,7 @@ fn names_finding(
 }
 
 /// Leftovers that keep an older setup running, and upgrades that failed.
-fn check_install() -> Vec<Finding> {
+fn check_install(dir: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
     if cfg!(target_os = "linux") {
         let overrides: Vec<String> = ["nett", "nett-relay"]
@@ -595,18 +595,10 @@ fn check_install() -> Vec<Finding> {
             ));
         }
     }
-    let upgrade = Path::new(crate::node::DEFAULT_DIR).join(nett_node::upgrade::STATE_FILE);
-    if let Ok(bytes) = std::fs::read(&upgrade)
-        && let Ok(state) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(failed) = state.get("failed").and_then(|f| f.as_object())
-        && let Some((version, reason)) = failed.iter().next_back()
-    {
+    if let Some((version, reason)) = nett_node::upgrade::last_failure(dir) {
         out.push(Finding::warn(
             "upgrade",
-            format!(
-                "version {version} was not installed: {}",
-                reason.as_str().unwrap_or("-")
-            ),
+            format!("version {version} was not installed: {reason}"),
             "the next higher release is tried on its own; the reason above says what to fix",
         ));
     }
@@ -863,6 +855,21 @@ mod tests {
         let level = |what: &str| findings.iter().find(|f| f.what == what).map(|f| f.level);
         assert_eq!(level("relay"), Some(Level::Problem));
         assert_eq!(level("clock"), Some(Level::Warning));
+    }
+
+    #[test]
+    fn doctor_reports_the_highest_failed_upgrade_by_version() {
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::write(
+            dir.path().join("upgrade.json"),
+            br#"{"failed":{"0.9.0":"earlier","0.10.0":"later"}}"#,
+        )
+        .expect("failed");
+        let finding = check_install(dir.path())
+            .into_iter()
+            .find(|f| f.what == "upgrade")
+            .expect("upgrade");
+        assert_eq!(finding.found, "version 0.10.0 was not installed: later");
     }
 
     #[test]

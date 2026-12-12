@@ -55,6 +55,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `path` owns pair roles and probe timing. `both_ends_agree_on_who_decides_and_whether_to_coordinate` covers both directions of each pair. The probe driver is private.
 - [x] `dataplane` owns the backend kind, `forward` the redirect table and limits, and `sys` the platform calls. Status serialization, forwarding under load and peer identity tests protect these boundaries.
 - [x] `forward::Target` owns loopback binding, restart delay and recovery. Transport tests cover a busy port, a pre-bound port, live reconfiguration and task cleanup on error.
+- [x] Hub and `nett doctor` share the highest failed version lookup. The tests read existing upgrade and pending-marker JSON.
 - [ ] Separate persistent upgrade state from the two installation strategies.
 - [ ] Share machine file names, separate logging from daemon construction, and direct install commands into platform implementations.
 - [ ] Give the access port grammar and range invariant one owner for CLI, lab and signed input.

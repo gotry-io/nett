@@ -901,6 +901,30 @@ mod tests {
     /// A new version that keeps exiting before it settles, its mesh included, goes back to the
     /// previous program
     #[test]
+    fn the_installer_reads_existing_pending_and_failed_upgrades() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path();
+        std::fs::write(
+            path.join("upgrade-pending.json"),
+            br#"{"version":"0.10.0","previous":"0.9.0","starts":2}"#,
+        )
+        .expect("pending");
+        let marker = read_marker(path).expect("upgrade");
+        assert_eq!(marker.version, "0.10.0");
+        assert_eq!(marker.previous, "0.9.0");
+        assert_eq!(marker.starts, 2);
+        std::fs::write(
+            path.join("upgrade.json"),
+            br#"{"failed":{"0.9.0":"earlier","0.10.0":"later"}}"#,
+        )
+        .expect("failed");
+        assert_eq!(
+            last_failure(path),
+            Some(("0.10.0".parse().expect("version"), "later".to_owned()))
+        );
+    }
+
+    #[test]
     fn a_new_version_that_keeps_exiting_is_rolled_back() {
         let (_dir_tmp, dir) = temp("starts");
         let (keys, _) = release("0.2.0", "x86_64-unknown-linux-musl", b"x");

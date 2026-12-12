@@ -332,6 +332,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - With `--json`, reports go to standard error;
 - `nett doctor` asks the DNS responder for this machine's own name and tells apart the ways a resolver can bypass it (names-and-diagnostics.md section 6);
+- `nett doctor` and the Hub choose the highest failed upgrade by its numeric version, including across 0.9 and 0.10;
 - A download over the upgrade limit names the URL and the limit;
 - `sudo nett install` prints the machine's keys only while it has no desired state;
 - A data plane failure stays listed while its retries fail, also after the 5 minutes a single failure is listed, and goes once a retry succeeds (status.md section 6);
@@ -349,6 +350,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Guards**
 
+- `nett-cli:doctor_reports_the_highest_failed_upgrade_by_version`
 - `nett-cli:a_responder_that_does_not_answer_its_own_name_is_a_problem`
 - `nett-cli:a_resolv_conf_past_systemd_resolved_is_named`
 - `nett-mesh:a_data_plane_failure_is_listed_until_a_retry_succeeds`
