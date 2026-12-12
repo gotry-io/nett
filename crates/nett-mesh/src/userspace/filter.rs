@@ -139,14 +139,11 @@ fn matches(m: &Match, ip: &Ip) -> bool {
     match m {
         Match::Source(prefix) => prefix.contains(ip.src),
         Match::Destination(prefix) => prefix.contains(ip.dst),
-        Match::Port(range) => {
-            let port = match (range.protocol, ip.transport) {
-                (Protocol::Tcp, Transport::Tcp { dst_port, .. })
-                | (Protocol::Udp, Transport::Udp { dst_port, .. }) => dst_port,
-                _ => return false,
-            };
-            (range.first..=range.last).contains(&port)
-        }
+        Match::Port(range) => match ip.transport {
+            Transport::Tcp { dst_port, .. } => range.contains(Protocol::Tcp, dst_port),
+            Transport::Udp { dst_port, .. } => range.contains(Protocol::Udp, dst_port),
+            _ => false,
+        },
     }
 }
 

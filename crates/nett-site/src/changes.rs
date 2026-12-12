@@ -296,10 +296,7 @@ fn serve_lines(state: &State, name: &NodeName, old: &[ServedPort], m: &Machine) 
 /// machine (design/devices.md section 5), for example `edge-vps.edge (r4) and the devices`.
 pub fn reached_by(state: &State, m: &Machine, port: ServedPort) -> String {
     let covers = |ports: &[PortRange]| {
-        ports.is_empty()
-            || ports
-                .iter()
-                .any(|r| r.protocol == Protocol::Tcp && (r.first..=r.last).contains(&port.port))
+        ports.is_empty() || ports.iter().any(|r| r.contains(Protocol::Tcp, port.port))
     };
     let mut who: Vec<String> = state
         .rules
@@ -472,17 +469,7 @@ pub fn ports_text(ports: &[PortRange]) -> String {
     }
     ports
         .iter()
-        .map(|p| {
-            let proto = match p.protocol {
-                Protocol::Tcp => "tcp",
-                Protocol::Udp => "udp",
-            };
-            if p.first == p.last {
-                format!("{}/{proto}", p.first)
-            } else {
-                format!("{}-{}/{proto}", p.first, p.last)
-            }
-        })
+        .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
 }

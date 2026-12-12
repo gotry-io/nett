@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use anyhow::{Context as _, bail, ensure};
 use nett_core::prefix::IpPrefix;
 use nett_mesh::config::Reachability;
+use nett_trust::payload::PortRange;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -88,33 +89,15 @@ pub struct EdgeSources {
 pub struct Allow {
     pub from: Vec<String>,
     pub to: Vec<String>,
-    #[serde(default)]
-    pub ports: Vec<String>,
+    #[serde(default, deserialize_with = "port_ranges")]
+    pub ports: Vec<PortRange>,
 }
 
-/// Parses port ranges of the form `8686/tcp`, `1000-2000/udp`.
-pub fn parse_ports(s: &str) -> anyhow::Result<nett_trust::payload::PortRange> {
-    use nett_trust::payload::{PortRange, Protocol};
-    let (range, proto) = s
-        .split_once('/')
-        .with_context(|| format!("port `{s}` must be <port>[-<port>]/<tcp|udp>"))?;
-    let protocol = match proto {
-        "tcp" => Protocol::Tcp,
-        "udp" => Protocol::Udp,
-        _ => bail!("port `{s}`: protocol must be tcp or udp"),
-    };
-    let (first, last) = range.split_once('-').unwrap_or((range, range));
-    let first: u16 = first.parse().with_context(|| format!("port `{s}`"))?;
-    let last: u16 = last.parse().with_context(|| format!("port `{s}`"))?;
-    ensure!(
-        first >= 1 && first <= last,
-        "port `{s}`: need 1 <= first <= last"
-    );
-    Ok(PortRange {
-        protocol,
-        first,
-        last,
-    })
+fn port_ranges<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<PortRange>, D::Error> {
+    Vec::<String>::deserialize(input)?
+        .iter()
+        .map(|s| s.parse().map_err(serde::de::Error::custom))
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -274,9 +257,6 @@ impl Topology {
                 !allow.from.is_empty() && !allow.to.is_empty(),
                 "allow needs `from` and `to`"
             );
-            for port in &allow.ports {
-                parse_ports(port)?;
-            }
         }
         for node in self.nodes.iter().filter(|n| n.obfs) {
             ensure!(

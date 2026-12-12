@@ -31,7 +31,7 @@ use nett_site::state::{
 use nett_site::updates::{Applied, Updates};
 use nett_trust::encoding::Timestamp;
 use nett_trust::keys::X25519PublicKey;
-use nett_trust::payload::{PortRange, Protocol, ServedPort};
+use nett_trust::payload::{PortRange, ServedPort};
 use nett_trust::signing::EnrollmentKeyPair;
 
 use crate::hub::SiteHub;
@@ -1226,32 +1226,7 @@ fn served_ports(items: &[&str], none: bool) -> anyhow::Result<Vec<ServedPort>> {
 }
 
 fn parse_ports(s: &str) -> anyhow::Result<Vec<PortRange>> {
-    s.split(',').map(parse_port_range).collect()
-}
-
-fn parse_port_range(s: &str) -> anyhow::Result<PortRange> {
-    let (range, proto) = s
-        .split_once('/')
-        .with_context(|| format!("port `{s}` must be <port>[-<port>]/<tcp|udp>"))?;
-    let protocol = match proto {
-        "tcp" => Protocol::Tcp,
-        "udp" => Protocol::Udp,
-        _ => bail!("port `{s}`: protocol must be tcp or udp"),
-    };
-    let (first, last) = range.split_once('-').unwrap_or((range, range));
-    let (first, last): (u16, u16) = (
-        first.parse().with_context(|| format!("port `{s}`"))?,
-        last.parse().with_context(|| format!("port `{s}`"))?,
-    );
-    ensure!(
-        first >= 1 && first <= last,
-        "port `{s}`: need 1 <= first <= last"
-    );
-    Ok(PortRange {
-        protocol,
-        first,
-        last,
-    })
+    Ok(s.split(',').map(str::parse).collect::<Result<_, _>>()?)
 }
 
 /// Default location of the site directory (design/site.md section 3).
@@ -1992,6 +1967,24 @@ mod tests {
         assert!(rules(&next) > rules(&stored));
         for (machine, m) in &next.machines {
             assert!(m.policy == stored.machines[machine].policy, "{machine}");
+        }
+    }
+
+    #[test]
+    fn port_lists_preserve_their_order_boundaries_and_diagnostics() {
+        let ports = parse_ports("1-65535/udp,80-80/tcp").expect("port list");
+        assert_eq!(ports_text(&ports), "1-65535/udp, 80/tcp");
+        assert_eq!(ports_text(&[]), "all ports");
+        for (input, message) in [
+            ("22", "port `22` must be <port>[-<port>]/<tcp|udp>"),
+            ("22/TCP", "port `22/TCP`: protocol must be tcp or udp"),
+            ("3-2/tcp", "port `3-2/tcp`: need 1 <= first <= last"),
+            ("65536/tcp", "port `65536/tcp`"),
+        ] {
+            assert_eq!(
+                parse_ports(input).expect_err("invalid").to_string(),
+                message
+            );
         }
     }
 

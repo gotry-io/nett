@@ -37,7 +37,7 @@ use serde::Serialize;
 
 use crate::cmd;
 use crate::net::Underlay;
-use crate::topology::{Topology, parse_ports};
+use crate::topology::Topology;
 
 /// Addresses used when generating the configuration: lab A takes them from this machine's network
 /// plan ([`Underlay`]), lab B from the real addresses written in the topology ([`Topology`],
@@ -317,11 +317,7 @@ impl Signer<'_> {
                 action: RuleAction::Allow,
                 from,
                 to,
-                ports: allow
-                    .ports
-                    .iter()
-                    .map(|p| parse_ports(p))
-                    .collect::<anyhow::Result<_>>()?,
+                ports: allow.ports.clone(),
             });
         }
         let payload = PayloadDoc::EnrollmentPolicy {

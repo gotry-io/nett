@@ -201,6 +201,68 @@ pub enum Protocol {
     Udp,
 }
 
+impl PortRange {
+    fn valid(&self) -> bool {
+        self.first != 0 && self.first <= self.last
+    }
+
+    pub fn contains(&self, protocol: Protocol, port: u16) -> bool {
+        self.protocol == protocol && (self.first..=self.last).contains(&port)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PortRangeError {
+    #[error("port `{0}` must be <port>[-<port>]/<tcp|udp>")]
+    Format(String),
+    #[error("port `{0}`: protocol must be tcp or udp")]
+    Protocol(String),
+    #[error("port `{0}`")]
+    Number(String, #[source] std::num::ParseIntError),
+    #[error("port `{0}`: need 1 <= first <= last")]
+    Bounds(String),
+}
+
+/// The CLI and lab use the same notation. Signed rules use the structured fields.
+impl std::str::FromStr for PortRange {
+    type Err = PortRangeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (range, proto) = s
+            .split_once('/')
+            .ok_or_else(|| PortRangeError::Format(s.into()))?;
+        let protocol = match proto {
+            "tcp" => Protocol::Tcp,
+            "udp" => Protocol::Udp,
+            _ => return Err(PortRangeError::Protocol(s.into())),
+        };
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let port = |n: &str| n.parse().map_err(|e| PortRangeError::Number(s.into(), e));
+        let parsed = Self {
+            protocol,
+            first: port(first)?,
+            last: port(last)?,
+        };
+        if !parsed.valid() {
+            return Err(PortRangeError::Bounds(s.into()));
+        }
+        Ok(parsed)
+    }
+}
+
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.first)?;
+        if self.first != self.last {
+            write!(f, "-{}", self.last)?;
+        }
+        f.write_str(match self.protocol {
+            Protocol::Tcp => "/tcp",
+            Protocol::Udp => "/udp",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshAddresses {
@@ -511,7 +573,7 @@ impl AccessRuleSet {
             if rule.ports.len() > MAX_RULE_PORTS {
                 return Err(err("a rule lists too many port ranges"));
             }
-            if rule.ports.iter().any(|p| p.first == 0 || p.first > p.last) {
+            if rule.ports.iter().any(|p| !p.valid()) {
                 return Err(err("a port range must satisfy 1 <= first <= last"));
             }
         }
@@ -691,6 +753,19 @@ pub(crate) mod tests {
         ] {
             let err = Payload::parse(&bytes(&payload_value(vec![v.clone()]))).expect_err("edge");
             assert!(matches!(err, PayloadError::Edge(_)), "{v}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn a_port_range_includes_both_ends_only_on_its_protocol() {
+        let range: PortRange = "1000-2000/udp".parse().expect("range");
+        assert_eq!(range.to_string(), "1000-2000/udp");
+        for port in [999, 1000, 1500, 2000, 2001] {
+            assert_eq!(
+                range.contains(Protocol::Udp, port),
+                (1000..=2000).contains(&port)
+            );
+            assert!(!range.contains(Protocol::Tcp, port));
         }
     }
 
