@@ -16,11 +16,6 @@ use nett_node::config::HubConfig;
 use nett_proto::token::JoinToken;
 use nett_trust::keys::X25519PublicKey;
 
-#[cfg(target_os = "macos")]
-use crate::service as platform;
-#[cfg(target_os = "linux")]
-use crate::service_linux as platform;
-
 /// Upper bound for waiting on service manager commands to return (hard rule 14).
 #[cfg(target_os = "linux")]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -57,7 +52,7 @@ pub struct InstallArgs {
     pub config: Option<PathBuf>,
 }
 
-pub fn install_command(mut parser: lexopt::Parser) -> anyhow::Result<()> {
+pub fn install_args(mut parser: lexopt::Parser) -> anyhow::Result<InstallArgs> {
     let mut args = InstallArgs {
         token: None,
         config: None,
@@ -72,17 +67,10 @@ pub fn install_command(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     if args.token.is_some() && args.config.is_some() {
         bail!("with a token the desired state comes from the Hub; --config is not used");
     }
-    platform::install(&args)
+    Ok(args)
 }
 
-pub fn uninstall_command(mut parser: lexopt::Parser) -> anyhow::Result<()> {
-    if let Some(arg) = parser.next()? {
-        return Err(arg.unexpected().into());
-    }
-    platform::uninstall()
-}
-
-pub fn leave_command(mut parser: lexopt::Parser) -> anyhow::Result<()> {
+pub fn leave_dir(mut parser: lexopt::Parser) -> anyhow::Result<Option<String>> {
     let mut dir = None;
     while let Some(arg) = parser.next()? {
         match arg {
@@ -90,12 +78,13 @@ pub fn leave_command(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             other => return Err(other.unexpected().into()),
         }
     }
-    let Some(dir) = dir else {
-        return platform::leave();
-    };
-    // A machine set up with `nett join`: its services are not nett's to remove
-    tell_hub(&dir)?;
-    forget(&dir)?;
+    Ok(dir)
+}
+
+/// A machine set up with `nett join` runs under the user's own service manager.
+pub fn leave_joined(dir: &str) -> anyhow::Result<()> {
+    tell_hub(dir)?;
+    forget(dir)?;
     outln!(
         "Left the site: deleted the keys and configuration in {dir}. Stop its `nett daemon` yourself."
     );
@@ -399,6 +388,25 @@ pub fn remove_if_empty(path: &str) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_arguments_are_validated_before_calling_the_platform() {
+        let parser = lexopt::Parser::from_args;
+        assert!(install_args(parser(["token", "--config", "site.json"])).is_err());
+        assert!(install_args(parser(["--config", "site.json", "token"])).is_err());
+        assert!(leave_dir(lexopt::Parser::from_args(["--unexpected"])).is_err());
+        assert_eq!(
+            leave_dir(lexopt::Parser::from_args(["--dir", "./member"]))
+                .expect("custom")
+                .as_deref(),
+            Some("./member")
+        );
+        assert!(
+            leave_dir(lexopt::Parser::from_args(Vec::<String>::new()))
+                .expect("managed")
+                .is_none()
+        );
+    }
 
     /// Leaving deletes the identity and the upgrade records and nothing else; a directory goes only
     /// when nothing is left in it

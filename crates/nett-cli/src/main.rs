@@ -35,10 +35,9 @@ mod node;
 mod relay;
 #[cfg(target_os = "linux")]
 mod resolver;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(target_os = "linux", path = "service_linux.rs")]
 mod service;
-#[cfg(target_os = "linux")]
-mod service_linux;
 mod site;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod status;
@@ -274,11 +273,20 @@ fn run() -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         "reload" => status::reload(parser),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        "install" => install::install_command(parser),
+        "install" => service::install(&install::install_args(parser)?),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        "uninstall" => install::uninstall_command(parser),
+        "uninstall" => {
+            let mut parser = parser;
+            if let Some(arg) = parser.next()? {
+                return Err(arg.unexpected().into());
+            }
+            service::uninstall()
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        "leave" => install::leave_command(parser),
+        "leave" => match install::leave_dir(parser)? {
+            Some(dir) => install::leave_joined(&dir),
+            None => service::leave(),
+        },
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         "join" => install::join_command(parser),
         #[cfg(any(target_os = "linux", target_os = "macos"))]

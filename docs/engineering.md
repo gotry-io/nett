@@ -58,7 +58,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] Hub and `nett doctor` share the highest failed version lookup. The tests read existing upgrade and pending-marker JSON.
 - [x] `node::upgrade_state` owns pending and failure files plus the start budget. Both installers test startup, settlement and rollback.
 - [x] `mesh::config` and `mesh::key` own machine file names. CLI services share `logging::init`. Leave tests check literal on-disk names independently.
-- [ ] Direct install commands into platform implementations.
+- [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [ ] Give the access port grammar and range invariant one owner for CLI, lab and signed input.
 - [ ] Consolidate mapped addresses, transport bounds and wall-clock conversions where their units and fallback agree.
 - [ ] Separate topology validation and namespace ownership from material generation and comparison scenarios. Review repeated scenario startup.
