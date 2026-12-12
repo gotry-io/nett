@@ -104,7 +104,7 @@ pub fn join_command(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     }
     // The container passes it in the environment, which other users cannot read
     let token = token
-        .or_else(|| std::env::var("NETT_TOKEN").ok())
+        .or_else(|| std::env::var(crate::join::TOKEN_ENV).ok())
         .ok_or_else(|| anyhow::anyhow!(JOIN_USAGE))?;
     ensure_dir(&dir, 0o700)?;
     let keys = crate::daemon::node_keys(Path::new(&dir))?;
@@ -273,7 +273,7 @@ fn apply_token(
     if token.enroll.is_some() {
         return enroll(dir, &state_dir, &token, mesh_public);
     }
-    let hub_changed = match crate::join::join(Path::new(dir), &state_dir, text)? {
+    let hub_changed = match crate::join::connect_member(Path::new(dir), &state_dir, &token)? {
         crate::join::Joined::New(url) => {
             outln!("Connecting this machine to the Hub at {url}.");
             true

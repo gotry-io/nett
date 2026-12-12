@@ -8,15 +8,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use nett_node::launch::{Check, Staged};
+use nett_node::upgrade::MESH_START;
 use rustix::process::{Pid, Signal, WaitOptions};
 use rustix::thread::CapabilitySet;
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::join::TOKEN_ENV;
+
 /// Set by the image: the container's state volume. Every `nett` command run with it runs the
 /// newest verified program there (design/container.md section 6).
-pub const STATE_ENV: &str = "NETT_STATE_DIR";
-/// The token from `nett site add`, read on the first start only.
-pub const TOKEN_ENV: &str = "NETT_TOKEN";
+const STATE_ENV: &str = "NETT_STATE_DIR";
 /// The program's name in the volume.
 const PROGRAM: &str = "nett";
 /// How long `nett join` has to enroll at the first start.
@@ -26,8 +27,6 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(120);
 const RESTART_FIRST: Duration = Duration::from_secs(2);
 const RESTART_MAX: Duration = Duration::from_secs(30);
 const RAN_LONG: Duration = Duration::from_secs(60);
-/// How long a new version's mesh has to answer on its local interface.
-const MESH_START: Duration = nett_node::upgrade::MESH_START;
 /// How long each process has to stop after `SIGTERM`, within Docker's stop timeout of 10 seconds.
 const STOP_GRACE: Duration = Duration::from_secs(4);
 

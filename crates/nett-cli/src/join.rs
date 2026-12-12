@@ -20,6 +20,9 @@ use nett_node::config::HubConfig;
 use nett_proto::token::JoinToken;
 use nett_trust::anchors::TrustAnchorsDoc;
 
+/// The container passes the token to `nett join` and removes it before starting the daemon.
+pub const TOKEN_ENV: &str = "NETT_TOKEN";
+
 /// Result of writing the Hub configuration.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Joined {
@@ -48,8 +51,7 @@ fn membership(dir: &Path, state_dir: &Path) -> anyhow::Result<Option<(NodeId, Tr
 }
 
 /// Checks `token` and writes the Hub configuration into `dir`.
-pub fn join(dir: &Path, state_dir: &Path, token: &str) -> anyhow::Result<Joined> {
-    let token = JoinToken::decode(token)?;
+pub fn connect_member(dir: &Path, state_dir: &Path, token: &JoinToken) -> anyhow::Result<Joined> {
     if !dir.join(nett_mesh::key::IDENTITY_KEY_FILE).exists() {
         bail!(
             "this machine has no identity key in {}; joining new machines through the Hub comes later, \
@@ -80,12 +82,7 @@ pub fn join(dir: &Path, state_dir: &Path, token: &str) -> anyhow::Result<Joined>
              holds. To move this machine to that site, `nett leave` first"
         );
     }
-    let config = HubConfig {
-        url: token.url,
-        hub_key: token.hub_key,
-        node_id: token.node_id,
-        tls_fingerprint: token.tls_fingerprint,
-    };
+    let config = HubConfig::from_token(token);
     let old = HubConfig::load(dir).map_err(anyhow::Error::msg)?;
     if old.as_ref() == Some(&config) {
         return Ok(Joined::Unchanged);
@@ -157,7 +154,7 @@ mod tests {
         (doc, state.trust_anchors)
     }
 
-    fn token(node_id: &str, anchors: &TrustAnchorsDoc, url: &str) -> String {
+    fn token(node_id: &str, anchors: &TrustAnchorsDoc, url: &str) -> JoinToken {
         JoinToken {
             url: url.into(),
             hub_key: Bytes32([5; 32]),
@@ -170,7 +167,6 @@ mod tests {
             tls_fingerprint: None,
             enroll: None,
         }
-        .encode()
     }
 
     #[test]
@@ -185,7 +181,7 @@ mod tests {
 
         // No identity key yet, not yet a member
         assert!(
-            join(
+            connect_member(
                 &dir,
                 &state_dir,
                 &token(&id, &anchors, "https://hub.example.com")
@@ -194,7 +190,7 @@ mod tests {
         );
         std::fs::write(dir.join("identity.key"), b"placeholder").expect("key");
         assert!(
-            join(
+            connect_member(
                 &dir,
                 &state_dir,
                 &token(&id, &anchors, "https://hub.example.com")
@@ -208,14 +204,14 @@ mod tests {
         .expect("desired");
 
         let other_id = new_node_id().expect("id").to_string();
-        let e = join(
+        let e = connect_member(
             &dir,
             &state_dir,
             &token(&other_id, &anchors, "https://hub.example.com"),
         )
         .expect_err("another node");
         assert!(e.to_string().contains("token is for node"), "{e}");
-        let e = join(
+        let e = connect_member(
             &dir,
             &state_dir,
             &token(&id, &other_anchors, "https://hub.example.com"),
@@ -226,15 +222,15 @@ mod tests {
 
         let t = token(&id, &anchors, "https://hub.example.com");
         assert_eq!(
-            join(&dir, &state_dir, &t).expect("joined"),
+            connect_member(&dir, &state_dir, &t).expect("joined"),
             Joined::New("https://hub.example.com".into())
         );
         assert_eq!(
-            join(&dir, &state_dir, &t).expect("again"),
+            connect_member(&dir, &state_dir, &t).expect("again"),
             Joined::Unchanged
         );
         assert_eq!(
-            join(
+            connect_member(
                 &dir,
                 &state_dir,
                 &token(&id, &anchors, "https://hub2.example.com")
@@ -256,7 +252,7 @@ mod tests {
         )
         .expect("trust");
         assert!(
-            join(
+            connect_member(
                 &dir,
                 &state_dir,
                 &token(&id, &anchors, "https://hub.example.com")

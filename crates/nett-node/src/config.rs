@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
-use nett_proto::token::Bytes32;
+use nett_proto::token::{Bytes32, JoinToken};
 use serde::{Deserialize, Serialize};
 
 pub const HUB_FILE: &str = "hub.json";
@@ -22,6 +22,16 @@ pub struct HubConfig {
 }
 
 impl HubConfig {
+    /// Copy the connection fields only. The caller checks site membership before saving.
+    pub fn from_token(token: &JoinToken) -> Self {
+        Self {
+            url: token.url.clone(),
+            hub_key: token.hub_key,
+            node_id: token.node_id.clone(),
+            tls_fingerprint: token.tls_fingerprint,
+        }
+    }
+
     pub fn load(dir: &Path) -> Result<Option<Self>, String> {
         let path = dir.join(HUB_FILE);
         match nett_core::file::read_bounded(&path, 64 * 1024) {

@@ -65,7 +65,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] The lab redacts protocol tokens at the command error and report boundaries. A test checks join tokens, link codes and owner tokens in arguments, standard error and report details.
 - [x] Link codes and both sides of the link API hide credentials in `Debug`. The protocol tests check diagnostic output and serialized round trips separately.
 - [x] `TrustAnchorsDoc::token_fingerprint` validates and encodes the anchor list for issuance, local membership and enrollment. An independent digest fixture pins its text. Both token issuers use the same machine fields and keep their eligibility checks separate.
-- [ ] Keep join token configuration with the join command and token prefixes with the protocol.
+- [x] `cli::join` owns the token variable. The CLI decodes each token once. `HubConfig::from_token` selects the fields saved for both membership paths and the lab. CLI tests check argument precedence and redaction. The Hub scenario checks that an invitation for an existing member contains no enrollment secret.
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
 - [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.

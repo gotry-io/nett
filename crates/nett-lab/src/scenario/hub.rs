@@ -30,7 +30,7 @@ use nett_mesh::config::DesiredMeshDoc;
 use nett_mesh::key::PrivateKey;
 use nett_node::config::HubConfig;
 use nett_proto::api::StatusResponse;
-use nett_proto::token::JoinToken;
+use nett_proto::token::{JOIN_PREFIX, JoinToken, LINK_PREFIX};
 use nett_site::state::State;
 
 use super::{Lab, LabNode, Report, memory, ping, wait_for, wg_peers};
@@ -125,11 +125,7 @@ impl<'a> HubLab<'a> {
             args.push("--public");
         }
         let added = self.site_cmd(&args)?;
-        let token = added
-            .split_whitespace()
-            .find(|w| w.starts_with("nett_enr_"))
-            .context("nett site add printed no token")?
-            .to_owned();
+        let token = join_token(&added).context("nett site add printed no token")?;
         let dir = out.join(name);
         std::fs::remove_dir_all(&dir).ok();
         run(
@@ -139,7 +135,7 @@ impl<'a> HubLab<'a> {
         run_in(
             netns,
             &self.nett.display().to_string(),
-            ["join", &token, "--dir", &dir.to_string_lossy()],
+            ["join", token, "--dir", &dir.to_string_lossy()],
         )?;
         let doc = desired(&dir.join(nett_mesh::config::DESIRED_FILE))?;
         let state = State::from_json(&std::fs::read(self.site.join(nett_site::dir::STATE_FILE))?)?;
@@ -185,7 +181,7 @@ impl<'a> HubLab<'a> {
         )?;
         let code = init
             .split_whitespace()
-            .find(|w| w.starts_with("nett_lnk_"))
+            .find(|w| w.starts_with(LINK_PREFIX))
             .context("nett-hub init printed no link code")?;
         self.start_hub()?;
         Ok(code.to_owned())
@@ -303,6 +299,13 @@ impl Drop for HubLab<'_> {
     fn drop(&mut self) {
         self.stop_hub();
     }
+}
+
+/// The install line from `nett site add` or `nett site invite`.
+fn join_token(output: &str) -> Option<&str> {
+    output
+        .split_whitespace()
+        .find(|word| word.starts_with(JOIN_PREFIX))
 }
 
 /// The public keys in the `--keys "..."` line printed by `nett keys`.
@@ -466,24 +469,16 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
     // writes is this configuration), and each daemon starts again with it
     for node in &lab_nodes {
         let invite = h.site_cmd(&["invite", &node.name])?;
-        let token = invite
-            .split_whitespace()
-            .find(|w| w.starts_with("nett_enr_"))
-            .context("nett site invite printed no token")?;
+        let token = join_token(&invite).context("nett site invite printed no token")?;
         let token = JoinToken::decode(token)?;
         report.check(
             &format!("invite:{}:token-has-no-secret", node.name),
-            token.node_id == node.node_id.as_str(),
+            token.node_id == node.node_id.as_str() && token.enroll.is_none(),
             format!("token for {}", token.node_id),
         );
-        HubConfig {
-            url: token.url,
-            hub_key: token.hub_key,
-            node_id: token.node_id,
-            tls_fingerprint: token.tls_fingerprint,
-        }
-        .save(&node.dir)
-        .map_err(anyhow::Error::msg)?;
+        HubConfig::from_token(&token)
+            .save(&node.dir)
+            .map_err(anyhow::Error::msg)?;
         lab.restart_with_hub(node, nett)?;
     }
     let connected = h.wait_acked("applied", Duration::from_secs(30));
@@ -828,11 +823,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         ),
         added.clone(),
     );
-    let token = added
-        .split_whitespace()
-        .find(|w| w.starts_with("nett_enr_"))
-        .context("nett site add printed no token")?
-        .to_owned();
+    let token = join_token(&added).context("nett site add printed no token")?;
     let new_dir = out.join(format!("{}-new", b.name));
     std::fs::remove_dir_all(&new_dir).ok();
     run(
@@ -843,7 +834,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
     let joined = run_in(
         &ns_b,
         &nett.display().to_string(),
-        ["join", &token, "--dir", &new_dir.to_string_lossy()],
+        ["join", token, "--dir", &new_dir.to_string_lossy()],
     );
     report.check(
         "join:enrolled",
@@ -869,7 +860,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         run_in(
             &ns_b,
             &nett.display().to_string(),
-            ["join", &token, "--dir", &other.to_string_lossy()],
+            ["join", token, "--dir", &other.to_string_lossy()],
         )
     };
     report.check(

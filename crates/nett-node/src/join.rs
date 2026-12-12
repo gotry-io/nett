@@ -71,12 +71,7 @@ pub async fn enroll(dir: &Path, token: &JoinToken, now: i64) -> Result<Enrolled,
         })
         .map_err(|e| invalid(&format!("signing the admission proof: {e}")))?;
     let proof = serde_json::to_vec(&proof).map_err(|e| invalid(&e))?;
-    let config = HubConfig {
-        url: token.url.clone(),
-        hub_key: token.hub_key,
-        node_id: token.node_id.clone(),
-        tls_fingerprint: token.tls_fingerprint,
-    };
+    let config = HubConfig::from_token(token);
     let desired =
         session::enroll(&config, &StaticSecret::from(*identity.as_bytes()), proof).await?;
     check(&desired, &node_id, &token.anchors)?;
