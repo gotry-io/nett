@@ -60,6 +60,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `mesh::config` and `mesh::key` own machine file names. CLI services share `logging::init`. Leave tests check literal on-disk names independently.
 - [x] `InstallArgs::configure` selects the source for both services. `cli::desired` reads local files and checks machine ownership. Temporary site and Hub pin tests exercise explicit imports, discovery, unchanged state, and refusal to overwrite a linked machine.
 - [x] `linux::nft` encodes appended inet rules, metadata and verdicts. The host firewall prepends rules with its own interface encoding. Netlink tests check byte order. Linux lab scenarios cover access, gateway forwarding and devices.
+- [x] `cargo deny --locked check` rejects yanked releases on supported targets. Review only the affected dependency family and exercise its callers on both platforms.
 - [x] Both platform jobs build public Rust documentation with warnings as errors. Public contracts refer to public types and describe private behavior in words.
 - [x] Service polls and the signing identity check read complete streams under `pipefail`. Run `actionlint` when editing the workflows.
 - [x] The lab redacts protocol tokens at the command error and report boundaries. A test checks join tokens, link codes and owner tokens in arguments, standard error and report details.

@@ -13,6 +13,7 @@ targets = [
 ]
 
 [advisories]
+yanked = "deny"
 ignore = [
     # sqlx 0.9.0 limits libsqlite3-sys to below 0.38, and the fix is in 0.39 (SQLite 3.54). It
     # matters only when opening a database and -wal file written by a lower-privileged party; the
