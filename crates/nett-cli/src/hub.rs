@@ -45,7 +45,7 @@ const POLL: Duration = Duration::from_millis(300);
 const RECENT_EVENTS: usize = 10;
 
 /// The Hub a site is linked to.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteHub {
     pub url: String,

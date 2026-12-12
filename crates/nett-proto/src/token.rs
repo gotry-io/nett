@@ -83,7 +83,7 @@ impl<'de> Deserialize<'de> for Secret32 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkCode {
     pub url: String,
@@ -91,6 +91,12 @@ pub struct LinkCode {
     pub secret: Bytes32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_fingerprint: Option<Bytes32>,
+}
+
+impl fmt::Debug for LinkCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LinkCode(..)")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +192,43 @@ mod tests {
         };
         assert_eq!(JoinToken::decode(&format!(" {} ", join.encode())), Ok(join));
         assert!(LinkCode::decode("nett_lnk_!!!").is_err());
+    }
+
+    #[test]
+    fn link_credentials_stay_out_of_debug_output() {
+        use crate::api::{LinkRequest, LinkResponse};
+
+        let secret = Bytes32([231; 32]);
+        let link = LinkCode {
+            url: "https://hub.example.com".into(),
+            hub_key: Bytes32([7; 32]),
+            secret,
+            tls_fingerprint: None,
+        };
+        let request = LinkRequest {
+            secret,
+            trust_anchors: serde_json::json!([]),
+        };
+        let response = LinkResponse {
+            token: "nett_tok_00_sample".into(),
+        };
+        let debug = format!("{link:?} {request:?} {response:?}");
+        assert!(!debug.contains("231, 231") && !debug.contains(&response.token));
+        assert_eq!(LinkCode::decode(&link.encode()), Ok(link));
+        let bytes = serde_json::to_vec(&request).expect("request");
+        assert_eq!(
+            serde_json::from_slice::<LinkRequest>(&bytes)
+                .expect("secret")
+                .secret,
+            secret
+        );
+        let bytes = serde_json::to_vec(&response).expect("response");
+        assert_eq!(
+            serde_json::from_slice::<LinkResponse>(&bytes)
+                .expect("owner")
+                .token,
+            response.token
+        );
     }
 
     #[test]

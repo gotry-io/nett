@@ -422,6 +422,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - `nett-core:a_serialized_configuration_carries_no_key`
 - `nett-lab:reports_and_command_errors_hide_tokens`
+- `nett-proto:link_credentials_stay_out_of_debug_output`
+- `nett-proto:the_enrollment_key_round_trips_and_stays_out_of_debug_output`
 
 **Not yet guarded**: the redacted `Debug` of each key type; each is one implementation next to its type.
 

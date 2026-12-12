@@ -20,7 +20,7 @@ pub const LINKS_STREAM_PATH: &str = "/api/v1/streams/links";
 
 /// `POST /api/v1/link`: the random secret in the link code, plus the site's trust anchor list (JSON
 /// as is).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LinkRequest {
@@ -30,12 +30,24 @@ pub struct LinkRequest {
     pub trust_anchors: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for LinkRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkRequest(..)")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LinkResponse {
     /// The site's `owner` token (auth.md section 6), which appears only here, once.
     pub token: String,
+}
+
+impl std::fmt::Debug for LinkResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkResponse(..)")
+    }
 }
 
 /// Reply of `PUT /api/v1/site`: the generation after the Hub accepts it.
