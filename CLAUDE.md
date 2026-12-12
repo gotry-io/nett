@@ -129,16 +129,9 @@ The user does not review code. So:
 
 ## Commands
 
-The same checks as CI (`.github/workflows/ci.yml`):
-
-```bash
-python3 scripts/check-architecture.py  # Python 3.11+
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked
-cargo deny --locked check        # licenses, advisories, duplicate dependencies, sources; configured in deny.toml
-scripts/check-failure-classes.sh # every guard in docs/failure-classes.md exists and runs in CI
-```
+Run the [workspace checks](CONTRIBUTING.md#development) used in
+`.github/workflows/ci.yml`. Use the [engineering map](docs/engineering.md) to find the
+state owner, affected callers and additional tests for the change.
 
 Lab scenarios (Linux, needs root; `nett` is built with the `lab` feature; scenarios and pass criteria are in design/prototype.md, all scenarios in `nett-lab --help`):
 

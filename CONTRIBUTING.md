@@ -10,9 +10,12 @@ Thanks for your interest. nett is mesh networking infrastructure: a mistake can 
 
 ## Development
 
-The toolchain is pinned in `rust-toolchain.toml`. The checks CI runs:
+Use the [engineering map](docs/engineering.md) to find the code and state owners,
+split work across packages and select integration tests. The toolchain is pinned in
+`rust-toolchain.toml`. Run these workspace checks with the pinned toolchain.
 
 ```bash
+export SQLX_OFFLINE=true
 python3 scripts/check-architecture.py  # Python 3.11+
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
