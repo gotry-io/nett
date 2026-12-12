@@ -9,7 +9,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use lexopt::ValueExt as _;
 use nett_mesh::key::PrivateKey;
 use nett_node::config::HubConfig;
@@ -48,8 +48,8 @@ writes hub.json and desired.json there; then run `nett daemon --dir` with that d
 The directory defaults to /etc/nett, and in the container to its volume.";
 
 pub struct InstallArgs {
-    pub token: Option<String>,
-    pub config: Option<PathBuf>,
+    token: Option<String>,
+    config: Option<PathBuf>,
 }
 
 pub fn install_args(mut parser: lexopt::Parser) -> anyhow::Result<InstallArgs> {
@@ -191,20 +191,76 @@ pub fn run(program: &str, args: &[&str]) -> anyhow::Result<bool> {
     nett_node::platform::run(program, args, COMMAND_TIMEOUT).map_err(anyhow::Error::msg)
 }
 
+/// What the service installer needs to decide whether to start, restart or reload.
+#[derive(Debug)]
+pub struct InstalledConfig {
+    pub desired: PathBuf,
+    pub linked: bool,
+    pub hub_changed: bool,
+    pub desired_changed: bool,
+}
+
+impl InstallArgs {
+    /// Enrollment supplies the initial state. Once linked, only the daemon receives updates.
+    /// Without a Hub, macOS can supply the invoking user's site as a fallback for --config.
+    pub fn configure(
+        &self,
+        dir: &str,
+        mesh_public: &X25519PublicKey,
+        site: Option<&Path>,
+    ) -> anyhow::Result<InstalledConfig> {
+        let token = apply_token(dir, self.token.as_deref(), mesh_public)?;
+        let dir = Path::new(dir);
+        let linked = HubConfig::load(dir).map_err(anyhow::Error::msg)?.is_some();
+        let imported = if token.desired.is_some() {
+            token.desired
+        } else if linked {
+            ensure!(
+                self.config.is_none(),
+                "this machine receives its desired state from its Hub; --config is not used"
+            );
+            None
+        } else if let Some(path) = &self.config {
+            let bytes = crate::desired::read(path)?
+                .with_context(|| format!("{} is not a regular file", path.display()))?;
+            crate::desired::check_for(&bytes, mesh_public)?;
+            Some(bytes)
+        } else if let Some(site) = site {
+            crate::desired::find_for(site, mesh_public)?.map(|(path, bytes)| {
+                outln!("Using {}", path.display());
+                bytes
+            })
+        } else {
+            None
+        };
+        let desired = dir.join(nett_mesh::config::DESIRED_FILE);
+        let desired_changed = match imported {
+            Some(bytes) => replace_if_changed(&desired, &bytes, 0o600)?,
+            None => false,
+        };
+        Ok(InstalledConfig {
+            desired,
+            linked,
+            hub_changed: linked && token.hub_changed,
+            desired_changed,
+        })
+    }
+}
+
 /// Result when there is a token.
 #[derive(Default)]
-pub struct TokenOutcome {
+struct TokenOutcome {
     /// The Hub configuration changed: the nett service restarts to connect with it.
-    pub hub_changed: bool,
+    hub_changed: bool,
     /// The first desired state the Hub sends when a new machine joins; the caller writes it as the
     /// desired state file.
-    pub desired: Option<Vec<u8>>,
+    desired: Option<Vec<u8>>,
 }
 
 /// Checks the token when there is one, writes the Hub configuration and reports the result. An
 /// enrollment token (design/hub.md section 6) enrolls through the Hub first; a join token (section
 /// 3.5) only checks that this machine is already a member.
-pub fn apply_token(
+fn apply_token(
     dir: &str,
     token: Option<&str>,
     mesh_public: &X25519PublicKey,
@@ -264,7 +320,7 @@ fn enroll(
         token,
         nett_core::time::now_seconds(),
     ))?;
-    crate::site::check_desired_for(&enrolled.desired, mesh_public)
+    crate::desired::check_for(&enrolled.desired, mesh_public)
         .context("the Hub's desired state for this machine")?;
     enrolled.config.save(dir).map_err(anyhow::Error::msg)?;
     Ok(TokenOutcome {
@@ -404,6 +460,41 @@ mod tests {
                 .expect("managed")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_linked_installation_keeps_the_state_received_from_its_hub() {
+        let tmp = tempfile::tempdir().expect("machine");
+        let dir = tmp.path();
+        let desired = dir.join("desired.json");
+        fs::write(&desired, b"from hub").expect("write");
+        let pin = HubConfig {
+            url: "https://hub.example".into(),
+            hub_key: nett_proto::token::Bytes32([4; 32]),
+            node_id: "node_01JD7M3XQ4W8N2K5R9T6V3B7C2".into(),
+            tls_fingerprint: None,
+        };
+        pin.save(dir).expect("link");
+        let mesh = X25519PublicKey::from_bytes([7; 32]);
+        let mut args = InstallArgs {
+            token: None,
+            config: None,
+        };
+        // Attempting to scan this site would fail. A linked installation must skip it.
+        fs::write(dir.join(nett_site::dir::NODES_DIR), b"file").expect("invalid site");
+        let path = dir.to_str().expect("path");
+        let result = args.configure(path, &mesh, Some(dir)).expect("linked");
+        assert!(result.linked && !result.hub_changed && !result.desired_changed);
+        args.config = Some(dir.join("missing"));
+        let err = args
+            .configure(path, &mesh, None)
+            .expect_err("explicit config refused");
+        assert_eq!(
+            err.to_string(),
+            "this machine receives its desired state from its Hub; --config is not used"
+        );
+        assert_eq!(fs::read(desired).expect("read"), b"from hub");
+        assert_eq!(HubConfig::load(dir).expect("pin"), Some(pin));
     }
 
     /// Leaving deletes the identity and the upgrade records and nothing else; a directory goes only

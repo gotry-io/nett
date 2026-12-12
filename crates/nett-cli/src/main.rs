@@ -15,6 +15,8 @@ use std::process::ExitCode;
 mod container;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod daemon;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod desired;
 mod device;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod diagnose;

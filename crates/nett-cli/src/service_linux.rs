@@ -11,11 +11,8 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
-use nett_node::config::HubConfig;
 
-use crate::install::{
-    InstallArgs, apply_token, copy_self, ensure_dir, replace_if_changed, require_root,
-};
+use crate::install::{InstallArgs, copy_self, ensure_dir, replace_if_changed, require_root};
 
 use nett_node::platform::linux::{
     CONFIG_DIR as DIR, DAEMON, Flavor, LINK, PROGRAM as BINARY, PROGRAM_DIR, RELAY, RELAY_CERT_DIR,
@@ -89,28 +86,8 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
     ensure_dir(DIR, 0o700)?;
     std::os::unix::fs::chown(DIR, Some(0), Some(0))
         .with_context(|| format!("giving {DIR} to root"))?;
-    let desired = Path::new(DIR).join(nett_mesh::config::DESIRED_FILE);
     let keys = crate::daemon::node_keys(Path::new(DIR))?;
-    let token = apply_token(DIR, args.token.as_deref(), &keys.0)?;
-    let hub_changed = token.hub_changed;
-    let linked = HubConfig::load(Path::new(DIR))
-        .map_err(anyhow::Error::msg)?
-        .is_some();
-    let desired_changed = match (token.desired, &args.config, linked) {
-        // The first one the Hub sends when a new machine joins (design/hub.md section 6);
-        // afterwards only the nett service writes it
-        (Some(bytes), _, _) => replace_if_changed(&desired, &bytes, 0o600)?,
-        (None, Some(_), true) => {
-            bail!("this machine receives its desired state from its Hub; --config is not used")
-        }
-        (None, Some(path), false) => {
-            let bytes = crate::site::read_desired(path)?
-                .with_context(|| format!("{} is not a regular file", path.display()))?;
-            crate::site::check_desired_for(&bytes, &keys.0)?;
-            replace_if_changed(&desired, &bytes, 0o600)?
-        }
-        (None, None, _) => false,
-    };
+    let config = args.configure(DIR, &keys.0, None)?;
     ensure_dir(PROGRAM_DIR, 0o755)?;
     let binary_changed = copy_self(BINARY)?;
     if !ensure_link(LINK, BINARY)? {
@@ -124,12 +101,12 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
         bail!("systemctl daemon-reload failed");
     }
 
-    if !desired.exists() {
+    if !config.desired.exists() {
         crate::daemon::print_keys(Path::new(DIR), keys);
         outln!(
             "Installed {BINARY} and {}. Not started: {} does not exist yet.",
             unit.name,
-            desired.display()
+            config.desired.display()
         );
         outln!(
             "Once the machine is in the site, copy its desired state here and run \
@@ -143,10 +120,10 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
         messages.extend(crate::dsm::ensure_boot_task()?);
     }
     // With a new Hub configuration, the service starts nett-node afresh
-    let restart = unit_changed || binary_changed || (linked && hub_changed);
+    let restart = unit_changed || binary_changed || config.hub_changed;
     match ensure_running(&unit, restart, flavor)? {
         Some(m) => messages.push(m),
-        None if desired_changed => out!(
+        None if config.desired_changed => out!(
             "{}",
             crate::status::reload_at(Path::new(nett_mesh::status::DEFAULT_SOCKET))?
         ),
@@ -154,7 +131,9 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
     }
     // Without a Hub the relay's TLS entry follows the imported desired state; with one, the nett
     // service starts and stops it
-    if !linked && let Some(doc) = read_doc(&desired) {
+    if !config.linked
+        && let Some(doc) = read_doc(&config.desired)
+    {
         let wants = nett_node::services::Wants::of(&doc);
         for problem in nett_node::services::reconcile(wants) {
             messages.push(problem);
@@ -179,7 +158,7 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
             ));
         }
     }
-    if messages.is_empty() && !desired_changed {
+    if messages.is_empty() && !config.desired_changed {
         messages.push("The service is running. Nothing changed.".to_owned());
     }
     if let Some(firewall) = crate::diagnose::check_host_firewall() {

@@ -41,7 +41,7 @@ fn membership(dir: &Path, state_dir: &Path) -> anyhow::Result<Option<(NodeId, Tr
         return Ok(Some((saved.node_id, saved.trust_anchors)));
     }
     let desired = dir.join(nett_mesh::config::DESIRED_FILE);
-    let Some(bytes) = crate::site::read_desired(&desired)? else {
+    let Some(bytes) = crate::desired::read(&desired)? else {
         return Ok(None);
     };
     let doc: DesiredMeshDoc = serde_json::from_slice(&bytes)

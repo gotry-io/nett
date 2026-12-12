@@ -10,12 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, bail};
-use nett_node::config::HubConfig;
+use anyhow::bail;
 
-use crate::install::{
-    InstallArgs, apply_token, copy_self, ensure_dir, replace_if_changed, require_root,
-};
+use crate::install::{InstallArgs, copy_self, ensure_dir, replace_if_changed, require_root};
 
 use nett_node::launchd::{self, DAEMON, Service, plist};
 use nett_node::platform::macos::{COMMAND, DIR, PROGRAM as BINARY};
@@ -79,42 +76,8 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
     require_root()?;
     ensure_dir(DIR, 0o700)?;
     let keys = crate::daemon::node_keys(Path::new(DIR))?;
-    let desired = Path::new(DIR).join(nett_mesh::config::DESIRED_FILE);
-    let token = apply_token(DIR, args.token.as_deref(), &keys.0)?;
-    let hub_changed = token.hub_changed;
-    let linked = HubConfig::load(Path::new(DIR))
-        .map_err(anyhow::Error::msg)?
-        .is_some();
-
-    // On a machine linked to a Hub, the desired state is written only by nett-node (design/hub.md
-    // section 5)
     let site = invoking_site_dir();
-    let imported = match (&args.config, linked) {
-        // The first one the Hub sends when a new machine joins (design/hub.md section 6);
-        // afterwards only nett-node writes it
-        _ if token.desired.is_some() => token.desired,
-        (Some(_), true) => {
-            bail!("this machine receives its desired state from its Hub; --config is not used")
-        }
-        (Some(path), false) => {
-            let bytes = crate::site::read_desired(path)?
-                .with_context(|| format!("{} is not a regular file", path.display()))?;
-            crate::site::check_desired_for(&bytes, &keys.0)?;
-            Some(bytes)
-        }
-        (None, false) => match &site {
-            Some(site) => crate::site::find_desired_for(site, &keys.0)?.map(|(path, bytes)| {
-                outln!("Using {}", path.display());
-                bytes
-            }),
-            None => None,
-        },
-        (None, true) => None,
-    };
-    let desired_changed = match imported {
-        Some(bytes) => replace_if_changed(&desired, &bytes, 0o600)?,
-        None => false,
-    };
+    let config = args.configure(DIR, &keys.0, site.as_deref())?;
     let binary_changed = copy_self(BINARY)?;
     // launchd keeps the configuration from load time: a current file can still run as an older
     // one, which the service itself rewrote after an upgrade
@@ -123,7 +86,7 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
             || !launchd::runs_current(&DAEMON).map_err(anyhow::Error::msg)?;
 
     // The public key line is only needed when this machine has not been added to the site yet
-    if !desired.exists() {
+    if !config.desired.exists() {
         crate::daemon::print_keys(Path::new(DIR), keys);
         let site = site.map_or_else(|| "~/.config/nett".to_owned(), |s| s.display().to_string());
         outln!("Installed to {DIR}. Not started: {site} has no desired state for this machine.");
@@ -137,10 +100,10 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
     }
     let mut messages = Vec::new();
     // With a new Hub configuration, the service starts nett-node afresh
-    let restart = binary_changed || (linked && hub_changed);
+    let restart = binary_changed || config.hub_changed;
     match ensure_running(&DAEMON, plist_changed, restart)? {
         Some(m) => messages.push(m),
-        None if desired_changed => {
+        None if config.desired_changed => {
             // Only the desired state changed: re-read through the local interface, without restart
             // or connection interruption, and show whether it was accepted (design/status.md
             // section 4.1)
@@ -151,7 +114,7 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
         }
         None => {}
     }
-    if messages.is_empty() && !desired_changed {
+    if messages.is_empty() && !config.desired_changed {
         messages.push("The service is running. Nothing changed.".to_owned());
     }
     for m in messages {
@@ -160,7 +123,7 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
     if plist_changed || binary_changed {
         outln!("Logs: {}", nett_node::platform::macos::log_command("1h"));
         // With a Hub, the desired state and approved upgrades arrive through it
-        if !linked {
+        if !config.linked {
             outln!("Run `sudo nett install` again after the site changes or nett is upgraded.");
         }
     }
