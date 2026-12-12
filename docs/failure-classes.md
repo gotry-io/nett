@@ -59,7 +59,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: whatever is computed, bound, opened or started from configuration or from the program is redone when that source changes, while running and across restarts, and redone until it succeeds when setting it up failed: what made it fail, such as a device the system provides later, can pass with no source changing. A saved or learned copy never outranks a newer source.
 
-**Breaks when** something is set up once at startup and the configuration changes later; a snapshot of the configuration taken before a batch of input is used for input that arrives after the configuration changed; saved state is restored over an assignment that changed while it was saved; a learned value is preferred to a configured one that has since changed, and the event that would teach the new value never comes; a member reaches one relay from two sockets, and the one it last used for a path of its own is taken for where every member reaches it; a helper process or a service manager keeps running the program or the unit it started with, or two mechanisms each restart it for the same change, one of them before the change has proved itself; a counter goes away with the artifact that carried it.
+**Breaks when** something is set up once at startup and the configuration changes later; a snapshot of the configuration taken before a batch of input is used for input that arrives after the configuration changed; saved state is restored over an assignment that changed while it was saved; a learned value is preferred to a configured one that has since changed, and the event that would teach the new value never comes; a member reaches one relay from two sockets, and the one it last used for a path of its own is taken for where every member reaches it; a helper process or a service manager keeps running the program or the unit it started with, or two mechanisms each restart it for the same change, one of them before the change has proved itself; a counter goes away with the artifact that carried it; what was set up for a connection outlives it, as a WireGuard peer that kept the endpoint it learned and its keepalive after the rules stopped connecting the pair.
 
 **Where it holds**
 
@@ -76,7 +76,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett site status` lists the problems of a machine that applied the latest push from the status it reports every 15 seconds, not from the reason it gave when applying, which describes that moment only (hub.md section 3.4);
 - launchd keeps the configuration it loaded: `sudo nett install` compares the fingerprint the loaded service carries with the current configuration, not the file, which the service itself rewrites after an upgrade (release.md section 7);
 - On Linux the data plane follows the desired state: the daemon starts on the userspace data plane when the desired state it starts from gives the machine an obfuscated port and on kernel WireGuard otherwise, and an accepted desired state that needs the other one is saved and the daemon exits to start on it; the userspace data plane takes over the interface and probe copy rules kernel WireGuard left (userspace.md section 4.2);
-- The DNS responder judges each query by the names and the devices in effect once the query has arrived, also among the queries it reads in one batch: a device's query sent after its gateway learned the device is forwarded (names-and-diagnostics.md section 2.1).
+- The DNS responder judges each query by the names and the devices in effect once the query has arrived, also among the queries it reads in one batch: a device's query sent after its gateway learned the device is forwarded (names-and-diagnostics.md section 2.1);
+- A member is a WireGuard peer only while the desired state connects the pair, and goes with its learned endpoint, session and keepalive when the connection does (mesh.md section 4).
 
 **Guards**
 
@@ -107,6 +108,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `ci:Full flow of sudo nett install (needs root)` (an older configuration loaded with the file current is loaded again)
 - `nett-mesh:a_desired_state_for_the_other_data_plane_is_saved_and_asks_for_a_restart`
 - `nett-mesh:a_gateway_forwards_for_its_devices_only` (a query sent right after the gateway learned its device)
+- `nett-mesh:a_peer_goes_with_its_connection`
 - `lab:port-change`, `lab:relay-restart`, `lab:machine-obfs`
 
 **Not yet guarded**: the restart of the relay by `sudo nett install` with a new program. It needs a second, different build of nett installed as root in one CI job, which the install flow does not build; until it does, it is watched when each release is installed on real machines.

@@ -611,7 +611,7 @@ pub fn generate(
             members.extend(extra_members.iter().cloned());
             node_revocations = revocations.clone();
         }
-        let paths = topo
+        let mut paths: Vec<PathDoc> = topo
             .links
             .iter()
             .filter_map(|link| {
@@ -712,6 +712,25 @@ pub fn generate(
                 })
             })
             .collect();
+        if i == 0 {
+            // A member is a peer only with a connection: each negative gets one, so only admission
+            // verification keeps it off the data plane. Its address is unused
+            // (documentation-reserved, outside the lab's networks)
+            for id in negative_list.iter().filter_map(|n| n.node_id.clone()) {
+                if !paths.iter().any(|p| p.peer == id) {
+                    paths.push(PathDoc {
+                        peer: id,
+                        peer_reachability: Reachability::Public,
+                        candidates: vec![Candidate::Direct {
+                            endpoint: SocketAddr::new(
+                                Ipv4Addr::new(203, 0, 113, 1).into(),
+                                LISTEN_PORT,
+                            ),
+                        }],
+                    });
+                }
+            }
+        }
         let doc = DesiredMeshDoc {
             node_id: nodes[i].node_id.clone(),
             reachability: node.reachability,

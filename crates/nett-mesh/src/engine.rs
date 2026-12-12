@@ -1,6 +1,6 @@
 //! Lands the admitted members on the data plane: this machine's mesh interface, and one WireGuard peer for
-//! each other member; switches peers' endpoints according to the result of path selection, and corrects
-//! endpoints changed by WireGuard roaming (design/mesh.md sections 4 and 8).
+//! each member it has a connection with; switches peers' endpoints according to the result of path
+//! selection, and corrects endpoints changed by WireGuard roaming (design/mesh.md sections 4 and 8).
 //!
 //! When a data plane operation fails the current state is kept and retried on the next desired state or
 //! the next check ("when unsure, connections stay as they are"). Access control is the exception:
@@ -686,11 +686,13 @@ impl<D: DataPlane> Engine<D> {
             .chain(peer_obfs)
             .copied()
             .collect();
+        // A member without a connection is no peer: a peer kept past its connection would keep the
+        // endpoint WireGuard learned, and a `dial-only` side would keep sending it keepalives
         let mut peers: Vec<PeerSpec> = self
             .members
             .members()
             .values()
-            .filter(|m| m.node_id != self.node_id)
+            .filter(|m| m.node_id != self.node_id && desired.paths.contains_key(&m.node_id))
             .map(|m| {
                 // The side with path selection state always writes the intended endpoint; the side that follows through
                 // roaming writes it only when adding a peer
@@ -1798,6 +1800,7 @@ mod tests {
         // Another member: the device's addresses are on the gateway's peer, and there is no device peer
         let mut doc2 = doc;
         doc2.node_id = node_id(2);
+        doc2.paths = mesh.desired(2, vec![]).paths;
         let mut member = engine(2);
         member
             .apply(&validated(doc2), &mut VecSink::default())
@@ -2742,6 +2745,45 @@ mod tests {
             node_id: node_id(1)
         }));
         assert_eq!(peer_keys(&e), Vec::<u8>::new());
+    }
+
+    /// A member is a WireGuard peer only while this machine has a connection with it (design/mesh.md
+    /// section 4): when the connection goes, the peer goes with it, so no endpoint, keepalive or session
+    /// outlives it, and a connection that comes back adds the peer again.
+    #[test]
+    fn a_peer_goes_with_its_connection() {
+        let mesh = Mesh::new(&[1, 2, 3]);
+        let mut e = engine(1);
+        let doc = mesh.desired(
+            1,
+            vec![
+                mesh.material(1, 1),
+                mesh.material(2, 1),
+                mesh.material(3, 1),
+            ],
+        );
+        e.apply(&validated(doc.clone()), &mut VecSink::default())
+            .expect("accepted");
+        assert_eq!(peer_keys(&e), vec![2, 3]);
+
+        let mut without = doc.clone();
+        without.paths.retain(|p| p.peer != node_id(3));
+        let mut events = VecSink::default();
+        e.apply(&validated(without), &mut events).expect("accepted");
+        assert_eq!(peer_keys(&e), vec![2]);
+        assert!(events.0.contains(&Event::PeersApplied { peers: 1 }));
+        let status = e.status(Instant::now(), SystemTime::now(), Timestamp::now());
+        let third = status
+            .peers
+            .iter()
+            .find(|p| p.id == node_id(3))
+            .expect("still a member");
+        assert_eq!(third.state, PeerState::NoPath);
+        assert_eq!(third.path, None);
+
+        e.apply(&validated(doc), &mut VecSink::default())
+            .expect("accepted");
+        assert_eq!(peer_keys(&e), vec![2, 3]);
     }
 
     #[test]

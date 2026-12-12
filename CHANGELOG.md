@@ -4,6 +4,12 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- When a change of access rules removes the connection between two machines, each removes the
+  other as a WireGuard peer, and what was open between them ends at once. Each kept the other as a
+  peer with the address it had learned, so a `dial-only` machine went on sending it a keepalive
+  every 25 seconds and handshaking every 2 minutes until one of them restarted, and `nett status`
+  showed the pair connected.
+
 ## [0.14.0] - 2026-12-11
 
 - Docker containers on a gateway, a machine that advertises routes or carries devices, reach other
