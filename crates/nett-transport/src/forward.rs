@@ -39,8 +39,8 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const REPEAT_WARNING: Duration = Duration::from_secs(600);
 /// After a relay's loopback port failed, for example while another process still holds it, it is
 /// opened again after a delay that starts here and doubles up to [`REOPEN_MAX`].
-pub(crate) const REOPEN_DELAY: Duration = Duration::from_secs(1);
-pub(crate) const REOPEN_MAX: Duration = Duration::from_secs(60);
+const REOPEN_DELAY: Duration = Duration::from_secs(1);
+const REOPEN_MAX: Duration = Duration::from_secs(60);
 /// Number of packets held before the connection is authenticated: they go to the connection's send
 /// queue, which keeps as many.
 const MAX_HELD: usize = SEND_QUEUE;
@@ -104,24 +104,14 @@ pub async fn run(
                 stop(&mut obfs, |t| config.obfs.contains(t));
                 for t in &config.targets {
                     if !tls.iter().any(|(running, _)| running == t) {
-                        let task = target_or_log(
-                            t.clone(),
-                            wireguard,
-                            config.interface,
-                            ports.clone(),
-                            mesh.clone(),
-                        );
+                        let task = Target::Tls(t.clone(), mesh.clone())
+                            .run(wireguard, config.interface, ports.clone());
                         tls.push((t.clone(), tokio::spawn(task)));
                     }
                 }
                 for t in &config.obfs {
                     if !obfs.iter().any(|(running, _)| running == t) {
-                        let task = crate::obfuscated::target_or_log(
-                            t.clone(),
-                            wireguard,
-                            config.interface,
-                            ports.clone(),
-                        );
+                        let task = Target::Obfs(t.clone()).run(wireguard, config.interface, ports.clone());
                         obfs.push((t.clone(), tokio::spawn(task)));
                     }
                 }
@@ -151,10 +141,7 @@ fn stop<T>(tasks: &mut Vec<(T, JoinHandle<()>)>, keep: impl Fn(&T) -> bool) {
 }
 
 /// The loopback port of a target: the one the mesh opened ahead, or opened here.
-pub(crate) async fn loopback_port(
-    ports: &LoopbackPorts,
-    listen: SocketAddr,
-) -> std::io::Result<UdpSocket> {
+async fn loopback_port(ports: &LoopbackPorts, listen: SocketAddr) -> std::io::Result<UdpSocket> {
     match ports.take(listen) {
         Some(socket) => UdpSocket::from_std(socket),
         None => {
@@ -165,29 +152,48 @@ pub(crate) async fn loopback_port(
     }
 }
 
-/// Runs one relay's forwarding until the task is aborted with its configuration: a port that fails
-/// is opened again, so the relay stays reachable once the cause goes away.
-async fn target_or_log(
-    target: TlsTarget,
-    wireguard: SocketAddr,
-    interface: Option<u32>,
-    ports: Arc<LoopbackPorts>,
-    mesh: Arc<dyn HelperSource + Sync>,
-) {
-    let listen = target.listen;
-    let mut delay = REOPEN_DELAY;
-    loop {
-        let started = Instant::now();
-        if let Err(error) = target_loop(target.clone(), wireguard, interface, &ports, &*mesh).await
-        {
-            // A port that worked for a while starts over from the shortest delay
-            if started.elapsed() > REOPEN_MAX {
-                delay = REOPEN_DELAY;
+/// A configured port lives until its target is removed. Only TLS needs to ask
+/// the mesh for a fresh authentication probe when it reconnects.
+pub(crate) enum Target {
+    Tls(TlsTarget, Arc<dyn HelperSource + Sync>),
+    Obfs(ObfsTarget),
+}
+
+impl Target {
+    pub(crate) async fn run(
+        self,
+        wireguard: SocketAddr,
+        interface: Option<u32>,
+        ports: Arc<LoopbackPorts>,
+    ) {
+        let (listen, stopped) = match &self {
+            Self::Tls(t, _) => (t.listen, "TLS transport for this relay stopped"),
+            Self::Obfs(t) => (t.listen, "obfuscated transport for this port stopped"),
+        };
+        let mut delay = REOPEN_DELAY;
+        loop {
+            let started = Instant::now();
+            let result = match loopback_port(&ports, listen).await {
+                Ok(socket) => match &self {
+                    Self::Tls(t, mesh) => {
+                        forward_tls(t, wireguard, interface, socket, &**mesh).await
+                    }
+                    Self::Obfs(t) => {
+                        crate::obfuscated::forward(t, wireguard, interface, socket).await
+                    }
+                },
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                // A port that worked for a while starts over from the shortest delay.
+                if started.elapsed() > REOPEN_MAX {
+                    delay = REOPEN_DELAY;
+                }
+                tracing::warn!(%listen, %error, retry_in = ?delay, "{stopped}");
             }
-            tracing::warn!(%listen, %error, retry_in = ?delay, "TLS transport for this relay stopped");
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(REOPEN_MAX);
         }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(REOPEN_MAX);
     }
 }
 
@@ -246,14 +252,13 @@ impl Failures {
     }
 }
 
-async fn target_loop(
-    target: TlsTarget,
+async fn forward_tls(
+    target: &TlsTarget,
     wireguard: SocketAddr,
     interface: Option<u32>,
-    ports: &LoopbackPorts,
+    udp: UdpSocket,
     mesh: &(dyn HelperSource + Sync),
 ) -> std::io::Result<()> {
-    let udp = loopback_port(ports, target.listen).await?;
     let connector = client::connector(&target.check).map_err(std::io::Error::other)?;
     let (events_tx, mut events) = mpsc::channel(EVENT_QUEUE);
     let mut link: Option<Link> = None;

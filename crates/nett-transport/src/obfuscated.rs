@@ -6,52 +6,24 @@
 //! only that port's datagrams: nothing here listens on a public address (hard rule 2).
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nett_core::transport::{ObfsTarget, RELAY_PROBE, RELAY_REPLY};
 use nett_mesh::probe::{DIRECT_PROBE, DIRECT_REPLY};
 use ring::rand::SystemRandom;
 use tokio::net::UdpSocket;
 
-use crate::forward::{REOPEN_DELAY, REOPEN_MAX};
-use nett_mesh::loopback::LoopbackPorts;
 use nett_mesh::obfs::{MAX_MESSAGE, MAX_OVERHEAD, ObfsKey, Obfuscator, Padding, Salts};
 
 /// The largest datagram from an obfuscated port: the largest message, wrapped.
 const MAX_DATAGRAM: usize = MAX_MESSAGE + MAX_OVERHEAD;
 
-/// Runs one obfuscated port's forwarding until the task is aborted with its configuration: a port
-/// that fails is opened again, so the port stays reachable once the cause goes away.
-pub(crate) async fn target_or_log(
-    target: ObfsTarget,
-    wireguard: SocketAddr,
-    interface: Option<u32>,
-    ports: Arc<LoopbackPorts>,
-) {
-    let listen = target.listen;
-    let mut delay = REOPEN_DELAY;
-    loop {
-        let started = Instant::now();
-        if let Err(error) = target_loop(&target, wireguard, interface, &ports).await {
-            // A port that worked for a while starts over from the shortest delay
-            if started.elapsed() > REOPEN_MAX {
-                delay = REOPEN_DELAY;
-            }
-            tracing::warn!(%listen, %error, retry_in = ?delay, "obfuscated transport for this port stopped");
-        }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(REOPEN_MAX);
-    }
-}
-
-async fn target_loop(
+pub(crate) async fn forward(
     target: &ObfsTarget,
     wireguard: SocketAddr,
     interface: Option<u32>,
-    ports: &LoopbackPorts,
+    local: UdpSocket,
 ) -> std::io::Result<()> {
-    let local = crate::forward::loopback_port(ports, target.listen).await?;
     let relay = connected(target.connect, interface).await?;
     for socket in [&local, &relay] {
         nett_mesh::sockbuf::enlarge_receive_buffer(socket);
@@ -142,7 +114,10 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forward::Target;
     use nett_core::transport::{ObfsKeyBytes, ObfsPadding};
+    use nett_mesh::loopback::LoopbackPorts;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn free_loopback_port() -> SocketAddr {
@@ -175,7 +150,7 @@ mod tests {
             .await
             .expect("sent before the transport runs");
         let wg_addr = wireguard.local_addr().expect("addr");
-        let task = tokio::spawn(target_or_log(target, wg_addr, None, ports));
+        let task = tokio::spawn(Target::Obfs(target).run(wg_addr, None, ports));
         let mut buf = vec![0u8; MAX_DATAGRAM];
         let (len, _) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
             .await
@@ -207,8 +182,7 @@ mod tests {
         };
         let listen = target.listen;
         let wg_addr = wireguard.local_addr().expect("addr");
-        let task =
-            tokio::spawn(async move { target_or_log(target, wg_addr, None, Arc::default()).await });
+        let task = tokio::spawn(Target::Obfs(target).run(wg_addr, None, Arc::default()));
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let o = Obfuscator::new(&ObfsKey::from_bytes(key), padding);
