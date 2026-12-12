@@ -117,7 +117,7 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 
 [design/mesh.md](design/mesh.md) section 10; ADR 0017.
 
-- [ ] LAN smart gateway: members, devices and Edge addresses reach advertised LAN prefixes as the access rules allow, through the gateway's own LAN address; masquerading on Linux, connection forwarding on DSM; members route only the prefixes they may reach and never their own LAN
+- [x] LAN smart gateway: members, devices and Edge addresses reach advertised LAN prefixes as the access rules allow, through the gateway's own LAN address; masquerading on Linux, connection forwarding on DSM; members route only the prefixes they may reach and never their own LAN (CI, scenarios 37 and 38; on the site's Synology NAS, a member outside reached a LAN host through it, the host saw the NAS's LAN address, and a member on that host's LAN kept reaching it over its own interface)
 - [ ] Home Assistant OS app: nett's image on the host network, upgraded like the container, and its app repository
 
 ### 9. Several signing devices
