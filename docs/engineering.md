@@ -60,7 +60,8 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `mesh::config` and `mesh::key` own machine file names. CLI services share `logging::init`. Leave tests check literal on-disk names independently.
 - [x] `InstallArgs::configure` selects the source for both services. `cli::desired` reads local files and checks machine ownership. Temporary site and Hub pin tests exercise explicit imports, discovery, unchanged state, and refusal to overwrite a linked machine.
 - [x] `linux::nft` encodes appended inet rules, metadata and verdicts. The host firewall prepends rules with its own interface encoding. Netlink tests check byte order. Linux lab scenarios cover access, gateway forwarding and devices.
-- [ ] Check public Rust documentation for references to private implementations.
+- [x] Both platform jobs build public Rust documentation with warnings as errors. Public contracts refer to public types and describe private behavior in words.
+- [ ] Make the service polling commands reliable with pipefail and check the workflow with actionlint.
 - [ ] Keep join token configuration with the join command and token prefixes with the protocol.
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.

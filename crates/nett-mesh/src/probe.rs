@@ -352,13 +352,12 @@ impl SwitchMessage {
 }
 
 impl SwitchMessage {
-    /// The message relayed through the Hub, sealed by [`seal_relayed`].
+    /// Seals a switch message and its send time with the pair's key for delivery through the Hub.
     pub fn seal(&self, sent_ms: u64, key: &ProbeKey) -> [u8; HUB_SWITCH_LEN] {
         seal_relayed(&self.encode(), sent_ms, key)
     }
 
-    /// Opens a message relayed through the Hub: `None` when [`open_relayed`] refuses it or it is not a
-    /// switch message.
+    /// Returns a switch message only after verifying its format, authentication and send time.
     pub fn open(b: &[u8], key: &ProbeKey, now_ms: u64) -> Option<Self> {
         Self::decode(&open_relayed(b, key, now_ms)?.0)
     }
@@ -413,7 +412,7 @@ impl RestartNotice {
         seal_relayed(&b, sent_ms, key)
     }
 
-    /// The notice, as [`open_relayed`] lets it through.
+    /// Returns a restart notice only after verifying its format, authentication and send time.
     pub fn open(b: &[u8], key: &ProbeKey, now_ms: u64) -> Option<Self> {
         let (b, _) = open_relayed(b, key, now_ms)?;
         if b[0] != RESTART_NOTICE || b[1..4] != [0; 3] || b[12..] != [0; 4] {

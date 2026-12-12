@@ -149,8 +149,8 @@ pub mod macos {
 /// The most of a command's standard output nett reads (hard rule 14).
 const OUTPUT_LIMIT: u64 = 256 * 1024;
 
-/// Like [`run`], and also returns what the program wrote to standard output, up to
-/// [`OUTPUT_LIMIT`]; the rest is read and dropped, so the program never blocks on a full pipe.
+/// Like [`run`], with a bounded copy of standard output. Excess bytes are drained
+/// so the program can finish even after the buffer fills.
 pub fn run_output(
     program: &str,
     args: &[&str],

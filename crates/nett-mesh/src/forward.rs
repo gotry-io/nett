@@ -1,9 +1,9 @@
 //! Connection forwarding on a smart gateway without nftables (design/mesh.md section 10.2, ADR
 //! 0033). The data plane redirects each TCP connection the rules allow to an advertised prefix to
 //! the forwarding port on this machine's mesh address, with a source port unique among the
-//! connections it forwards, and records the original addresses in [`Redirects`]; the forwarder
-//! looks the record up when it accepts the connection and dials the original destination. UDP goes
-//! through [`Flows`], one socket per flow, connected to its destination.
+//! connections it forwards, and records the original addresses in [`Redirects`]. The forwarder
+//! looks up the record when it accepts the connection and dials the original destination. Each
+//! UDP flow has one socket connected to its destination.
 
 use std::collections::HashMap;
 use std::io;

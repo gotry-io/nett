@@ -98,8 +98,8 @@ pub enum Action {
     },
     /// Write to the TUN, handing it to this machine's protocol stack.
     Tun(Vec<u8>),
-    /// Hand to the engine ([`crate::prober::Incoming::WgPort`]): probe messages, and copies of cookie
-    /// replies, with the port they came in on.
+    /// Hand probe messages and copies of cookie replies to the engine with the port
+    /// they came in on.
     Probe {
         port: UdpPort,
         from: SocketAddr,

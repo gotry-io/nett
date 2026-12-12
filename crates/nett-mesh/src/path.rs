@@ -1270,14 +1270,14 @@ impl PeerPaths {
         self.phase = Phase::Normal;
     }
 
-    /// Whether the pair carries more than [`BUSY_RATE`] at the moment (section 8.2).
+    /// Whether the pair currently exceeds the busy traffic threshold (section 8.2).
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
     }
 
-    /// The peer's measurement of its leg to `relay`, arrived at `at` with an in-tunnel reply. It is over a
-    /// window of probes, so it shows the leg working since a break beyond that relay only when it has no
-    /// loss and came at least [`REPORT_LAG`] after the break.
+    /// Records the peer's measurement of its leg to `relay`, received at `at` with a tunnel reply.
+    /// After a break beyond the relay, a lossless report counts once the old probes have had
+    /// time to expire and the peer has had time to measure again.
     pub fn on_relay_report(&mut self, relay: KeyId, loss: f64, at: Instant) {
         if loss > 0.0 {
             return;

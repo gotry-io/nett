@@ -34,10 +34,9 @@ use crate::dataplane::{
 use crate::key::PrivateKey;
 use nett_core::prefix::IpPrefix;
 
-/// System clock, synchronized while the maximum error the kernel reports
-/// ([`sys::max_clock_error`]) is below its limit. `STA_UNSYNC` is not read: systemd-timesyncd sets it
-/// to keep the kernel from writing a real-time clock that runs in local time, as systemd's own check
-/// ignores it.
+/// The system clock counts as synchronized while the kernel's maximum error stays below
+/// its limit. As in systemd's check, ignore `STA_UNSYNC`. systemd-timesyncd also sets that
+/// flag to protect a hardware clock that runs in local time.
 pub struct SystemClock;
 
 impl crate::clock::Clock for SystemClock {

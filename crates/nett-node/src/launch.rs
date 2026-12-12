@@ -92,10 +92,9 @@ impl Staged {
         false
     }
 
-    /// The installed program's check. At a start of the service (`start`) it also counts the
-    /// starts of a new version, goes back from one that started [`MAX_STARTS`] times without
-    /// settling (calling `rollback`, which restores what that version changed), and deletes the
-    /// programs this one supersedes; any other command only runs the newest verified program.
+    /// Selects the newest verified program. A service start also counts attempts and
+    /// removes superseded programs. If a new version exhausts its starts without settling,
+    /// the previous program is restored and `rollback` restores the state it changed.
     pub fn check(&self, start: bool, rollback: &dyn Fn()) -> Check {
         // The program, then at most the previous one, then this one
         for _ in 0..3 {
