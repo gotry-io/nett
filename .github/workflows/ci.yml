@@ -146,7 +146,7 @@ jobs:
           sudo "$nett" install | tee install.log
           grep -F "$HOME/.config/nett/nodes/ci/desired.json" install.log
           for _ in $(seq 20); do
-            sudo launchctl print system/io.gotry.nett | grep -q 'state = running' && break
+            sudo launchctl print system/io.gotry.nett | grep -F 'state = running' > /dev/null && break
             sleep 0.5
           done
           sudo launchctl print system/io.gotry.nett | grep 'state = running'
@@ -154,7 +154,7 @@ jobs:
           # (256 by default), which the service raises (architecture.md section 13.2)
           for _ in $(seq 20); do
             log show --last 2m --predicate 'process BEGINSWITH "nett"' \
-              | grep -q 'raised the limit on open files' && break
+              | grep -F 'raised the limit on open files' > /dev/null && break
             sleep 1
           done
           log show --last 2m --predicate 'process BEGINSWITH "nett"' \
@@ -218,7 +218,7 @@ jobs:
           "$nett" site relay relay1 --fingerprint "sha256:$(printf '%064d' 0)" --yes
           sudo "$nett" install
           for _ in $(seq 20); do
-            log show --last 2m --predicate 'process BEGINSWITH "nett"' | grep -q 'transport config applied' && break
+            log show --last 2m --predicate 'process BEGINSWITH "nett"' | grep -F 'transport config applied' > /dev/null && break
             sleep 1
           done
           log show --last 2m --predicate 'process BEGINSWITH "nett"' | grep -F 'transport config applied'
@@ -226,7 +226,7 @@ jobs:
             | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p')
           sudo lsof -nP -a -p "$pid" -iUDP@127.0.0.1 | grep -F 'UDP 127.0.0.1:'
           # Small allocations stay out of the nano zone (architecture.md section 13.1)
-          sudo vmmap --summary "$pid" > vmmap.txt
+          { sudo vmmap --summary "$pid"; } > vmmap.txt
           grep -F MALLOC_TINY vmmap.txt
           if grep -F MALLOC_NANO vmmap.txt; then exit 1; fi
           [ "$(sudo stat -f %Lp /var/run/nett)" = 711 ]
@@ -520,7 +520,7 @@ jobs:
           "$nett" site add relay1 --keys "$relay_keys" --public --ipv4 198.51.100.7 --yes
           "$nett" site relay relay1 --fingerprint "sha256:$(printf '%064d' 0)" --yes
           for _ in $(seq 60); do
-            sudo journalctl -u nett --no-pager | grep -q 'transport config applied' && break
+            sudo journalctl -u nett --no-pager | grep -F 'transport config applied' > /dev/null && break
             sleep 1
           done
           sudo journalctl -u nett --no-pager | grep -F 'transport config applied'

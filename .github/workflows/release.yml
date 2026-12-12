@@ -115,7 +115,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain"
           # The chain to Apple's root must verify, or codesign fails later with less to go on
-          security find-identity -v -p codesigning "$keychain" | grep -q '1 valid identities found' \
+          security find-identity -v -p codesigning "$keychain" | grep -F '1 valid identities found' > /dev/null \
             || { echo "the keychain holds no valid Developer ID Application identity" >&2; exit 1; }
           echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
       - name: Sign
