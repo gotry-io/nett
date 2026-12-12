@@ -11,7 +11,7 @@ use std::collections::{HashSet, VecDeque};
 use blake2::Blake2sMac;
 use blake2::digest::consts::U16;
 use blake2::digest::{KeyInit as _, Mac as _};
-use nett_core::transport::MAX_MESSAGE;
+use nett_core::transport::{MAX_MESSAGE, MAX_OBFS_PADDING, ObfsPadding};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf;
 use ring::rand::SecureRandom;
@@ -30,10 +30,9 @@ const KEEPALIVE_LEN: usize = 32;
 /// Version, time in milliseconds and the message's length, in front of the message in the sealed form.
 const SEALED_HEADER: usize = 1 + 8 + 2;
 const TAG_LEN: usize = 16;
-pub use nett_core::transport::MAX_OBFS_PADDING as MAX_PADDING;
 /// What wrapping adds to a message at most: the salt, the sealed form's header and tag, and the
 /// largest padding.
-pub const MAX_OVERHEAD: usize = SALT_LEN + SEALED_HEADER + TAG_LEN + MAX_PADDING as usize;
+pub const MAX_OVERHEAD: usize = SALT_LEN + SEALED_HEADER + TAG_LEN + MAX_OBFS_PADDING as usize;
 /// The receive buffer needed for any wrapped message, including maximum padding.
 pub const MAX_DATAGRAM: usize = MAX_MESSAGE + MAX_OVERHEAD;
 /// A sealed message whose time differs from the receiver's clock by more than this is dropped.
@@ -59,33 +58,9 @@ impl std::fmt::Debug for ObfsKey {
     }
 }
 
-/// The site's padding range for sealed messages, in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Padding {
-    min: u16,
-    max: u16,
-}
-
-impl Padding {
-    pub fn new(min: u16, max: u16) -> Result<Self, ObfsError> {
-        if min > max || max > MAX_PADDING {
-            return Err(ObfsError::Padding { min, max });
-        }
-        Ok(Self { min, max })
-    }
-
-    pub fn min(&self) -> u16 {
-        self.min
-    }
-
-    pub fn max(&self) -> u16 {
-        self.max
-    }
-}
-
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ObfsError {
-    #[error("padding range {min}-{max} is not within 0-{MAX_PADDING} with the minimum first")]
+    #[error("padding range {min}-{max} is not within 0-{MAX_OBFS_PADDING} with the minimum first")]
     Padding { min: u16, max: u16 },
     #[error("a message of {0} bytes is larger than the transport carries ({MAX_MESSAGE})")]
     TooLong(usize),
@@ -111,7 +86,7 @@ pub enum ObfsError {
 pub struct Obfuscator {
     data: Zeroizing<[u8; 32]>,
     control: LessSafeKey,
-    padding: Padding,
+    padding: ObfsPadding,
 }
 
 struct Len(usize);
@@ -123,7 +98,13 @@ impl hkdf::KeyType for Len {
 }
 
 impl Obfuscator {
-    pub fn new(key: &ObfsKey, padding: Padding) -> Self {
+    pub fn new(key: &ObfsKey, padding: ObfsPadding) -> Result<Self, ObfsError> {
+        if !padding.is_valid() {
+            return Err(ObfsError::Padding {
+                min: padding.min,
+                max: padding.max,
+            });
+        }
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(key.0.as_slice());
         let mut data = Zeroizing::new([0u8; 32]);
         prk.expand(&[b"data"], Len(32))
@@ -134,11 +115,11 @@ impl Obfuscator {
             .map(UnboundKey::from)
             .map(LessSafeKey::new)
             .expect("HKDF-SHA256 gives a ChaCha20-Poly1305 key");
-        Self {
+        Ok(Self {
             data,
             control,
             padding,
-        }
+        })
     }
 
     fn mask(&self, salt: &[u8]) -> [u8; MASKED] {
@@ -304,8 +285,9 @@ mod tests {
     fn obfuscator(key: u8) -> Obfuscator {
         Obfuscator::new(
             &ObfsKey::from_bytes([key; 32]),
-            Padding::new(16, 200).expect("padding"),
+            ObfsPadding { min: 16, max: 200 },
         )
+        .expect("padding")
     }
 
     fn data(len: usize) -> Vec<u8> {
@@ -334,8 +316,9 @@ mod tests {
     fn the_largest_transport_message_fits_with_full_padding() {
         let o = Obfuscator::new(
             &ObfsKey::from_bytes([1; 32]),
-            Padding::new(320, 320).expect("padding"),
-        );
+            ObfsPadding { min: 320, max: 320 },
+        )
+        .expect("padding");
         let message = handshake(1, 2048);
         let (wire, decoded) = round_trip(&o, &message);
         assert_eq!(decoded, message);
@@ -486,8 +469,11 @@ mod tests {
 
     #[test]
     fn padding_stays_within_its_limit() {
-        assert!(Padding::new(64, 320).is_ok());
-        assert!(Padding::new(65, 64).is_err());
-        assert!(Padding::new(0, 321).is_err());
+        let key = ObfsKey::from_bytes([1; 32]);
+        assert!(Obfuscator::new(&key, ObfsPadding { min: 64, max: 320 }).is_ok());
+        for (min, max) in [(65, 64), (0, 321)] {
+            let err = Obfuscator::new(&key, ObfsPadding { min, max }).err();
+            assert_eq!(err, Some(ObfsError::Padding { min, max }));
+        }
     }
 }

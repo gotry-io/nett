@@ -67,11 +67,10 @@ pub async fn obfs_ingress(doc: &ObfsPortDoc) -> Result<ObfsIngress, ServiceError
                 port: doc.port,
                 source,
             })?;
-    let padding = nett_mesh::obfs::Padding::new(doc.padding.min, doc.padding.max)?;
     let key = nett_mesh::obfs::ObfsKey::from_bytes(doc.key.0);
     Ok(ObfsIngress {
         socket,
-        obfuscator: nett_mesh::obfs::Obfuscator::new(&key, padding),
+        obfuscator: nett_mesh::obfs::Obfuscator::new(&key, doc.padding)?,
         rng: ring::rand::SystemRandom::new(),
         salts: nett_mesh::obfs::Salts::default(),
         members: std::collections::HashMap::new(),

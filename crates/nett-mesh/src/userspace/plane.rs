@@ -30,7 +30,7 @@ use crate::config::{ObfsPadding, ObfsSecret};
 use crate::dataplane::{ObfsSpec, PeerSpec, PeerStat, UdpPort};
 use crate::dns::NameTable;
 use crate::forward::{Flags, Redirects};
-use crate::obfs::{ObfsKey, Obfuscator, Padding, Salts};
+use crate::obfs::{ObfsKey, Obfuscator, Salts};
 use crate::probe::{OUTER_LEN, WG_COOKIE_LEN, WG_COOKIE_REPLY, WG_PORT_MESSAGES};
 
 /// The maximum number of handshake messages per source IP per second that enter the session layer
@@ -126,11 +126,10 @@ impl Codec {
     /// `None` for a padding range the format does not take, which the desired state's validation
     /// already refuses.
     fn new(key: &ObfsSecret, padding: ObfsPadding) -> Option<Self> {
-        let range = Padding::new(padding.min, padding.max).ok()?;
         Some(Self {
             key: key.clone(),
             padding,
-            obfuscator: Obfuscator::new(&ObfsKey::from_bytes(key.0), range),
+            obfuscator: Obfuscator::new(&ObfsKey::from_bytes(key.0), padding).ok()?,
             salts: Salts::default(),
         })
     }

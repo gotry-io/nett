@@ -13,7 +13,7 @@ use nett_mesh::probe::{DIRECT_PROBE, DIRECT_REPLY};
 use ring::rand::SystemRandom;
 use tokio::net::UdpSocket;
 
-use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, Obfuscator, Padding, Salts};
+use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, Obfuscator, Salts};
 
 pub(crate) async fn forward(
     target: &ObfsTarget,
@@ -25,9 +25,8 @@ pub(crate) async fn forward(
     for socket in [&local, &relay] {
         nett_mesh::sockbuf::enlarge_receive_buffer(socket);
     }
-    let padding =
-        Padding::new(target.padding.min, target.padding.max).map_err(std::io::Error::other)?;
-    let obfuscator = Obfuscator::new(&ObfsKey::from_bytes(target.key.0), padding);
+    let obfuscator = Obfuscator::new(&ObfsKey::from_bytes(target.key.0), target.padding)
+        .map_err(std::io::Error::other)?;
     let rng = SystemRandom::new();
     let mut salts = Salts::default();
     // The mesh port that sent the probe: replies to probes go back to it
@@ -123,14 +122,14 @@ mod tests {
     #[tokio::test]
     async fn a_packet_sent_before_the_transport_starts_is_not_lost() {
         let key = [9u8; 32];
-        let padding = Padding::new(8, 64).expect("padding");
+        let padding = ObfsPadding { min: 8, max: 64 };
         let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
         let wireguard = UdpSocket::bind("127.0.0.1:0").await.expect("wireguard");
         let target = ObfsTarget {
             listen: free_loopback_port(),
             connect: relay.local_addr().expect("addr"),
             key: ObfsKeyBytes(key),
-            padding: ObfsPadding { min: 8, max: 64 },
+            padding,
         };
         let ports = Arc::new(LoopbackPorts::default());
         ports.prepare(&[target.listen]);
@@ -147,7 +146,7 @@ mod tests {
             .await
             .expect("in time")
             .expect("relay receives");
-        let o = Obfuscator::new(&ObfsKey::from_bytes(key), padding);
+        let o = Obfuscator::new(&ObfsKey::from_bytes(key), padding).expect("padding");
         let mut plain = Vec::new();
         o.unwrap(now_ms(), &mut Salts::default(), &buf[..len], &mut plain)
             .expect("unwraps");
@@ -161,7 +160,7 @@ mod tests {
     #[tokio::test]
     async fn packets_cross_wrapped_and_only_the_relay_is_heard() {
         let key = [9u8; 32];
-        let padding = Padding::new(8, 64).expect("padding");
+        let padding = ObfsPadding { min: 8, max: 64 };
         let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
         let wireguard = UdpSocket::bind("127.0.0.1:0").await.expect("wireguard");
         let mesh = UdpSocket::bind("127.0.0.1:0").await.expect("mesh");
@@ -169,14 +168,14 @@ mod tests {
             listen: free_loopback_port(),
             connect: relay.local_addr().expect("addr"),
             key: ObfsKeyBytes(key),
-            padding: ObfsPadding { min: 8, max: 64 },
+            padding,
         };
         let listen = target.listen;
         let wg_addr = wireguard.local_addr().expect("addr");
         let task = tokio::spawn(Target::Obfs(target).run(wg_addr, None, Arc::default()));
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let o = Obfuscator::new(&ObfsKey::from_bytes(key), padding);
+        let o = Obfuscator::new(&ObfsKey::from_bytes(key), padding).expect("padding");
         let rng = SystemRandom::new();
         let mut salts = Salts::default();
         let mut buf = vec![0u8; MAX_DATAGRAM];

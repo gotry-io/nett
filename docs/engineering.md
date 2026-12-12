@@ -63,7 +63,8 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.
 - [x] `core::transport` handles UDP socket addresses. Tests cover mapped sources, IPv4-only sends, native IPv6 and interface scope.
 - [x] `core::transport::MAX_MESSAGE` limits unwrapped relay messages. `mesh::obfs::MAX_DATAGRAM` accounts for wrapping. A 2048-byte round trip with maximum padding and a 2049-byte rejection guard the boundary.
-- [ ] Validate the transport's padding range once at construction. Keep the serialized field names and error text stable.
+- [x] `ObfsPadding::is_valid` owns the range check. `Obfuscator::new` takes the same range as the transport config and checks it before creating the codec.
+- [ ] Make the release fetch backoff shared by the Hub and the node. Leave manifest and session timers independent.
 - [ ] Check the ownership of bounded file reads used by five packages. Preserve caller-specific file opening and replacement constraints.
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
 - [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
@@ -80,5 +81,6 @@ open item, compare the behavior of every caller before sharing an implementation
 - Keep the site's owner credentials and the node's Hub pin separate even though both files
   are called `hub.json`. Keep the relay assignment ceiling separate from the site's member
   ceiling. Changing these formats or capacities needs a compatibility or resource decision.
+- Failed upgrades use a map capped at 16 entries. The existing eviction order uses the text of the version. Choosing between oldest attempt and lowest release can change which program is eligible for a retry. Preserve the on-disk map and eviction policy pending a decision.
 - Preserve distinct certificate lifetimes, sender-specific protocol timestamps, and
   create-only, atomic replacement and mode-preserving file writes. Their contracts differ.

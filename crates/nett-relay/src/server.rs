@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::relay::{AssignedMember, ConnId, Outcome, PeerAddr, Relay, RelayState};
 use nett_core::time::now_ms;
 use nett_mesh::config::{ObfsPadding, ObfsSecret};
-use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, Obfuscator, Padding, Salts};
+use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, Obfuscator, Salts};
 use nett_trust::keys::X25519PublicKey;
 use ring::rand::SystemRandom;
 
@@ -70,10 +70,7 @@ impl ObfsIngress {
                     _ => MemberPort {
                         key: key.clone(),
                         padding: *padding,
-                        obfuscator: Obfuscator::new(
-                            &ObfsKey::from_bytes(key.0),
-                            Padding::new(padding.min, padding.max).ok()?,
-                        ),
+                        obfuscator: Obfuscator::new(&ObfsKey::from_bytes(key.0), *padding).ok()?,
                         salts: Salts::default(),
                     },
                 };
@@ -519,7 +516,7 @@ mod tests {
     #[test]
     fn the_obfuscated_port_routes_between_plain_and_obfuscated_members() {
         use crate::wg::tests::{data, initiation, response};
-        use nett_mesh::obfs::{ObfsKey, Obfuscator, Padding, Salts};
+        use nett_mesh::obfs::{ObfsKey, Obfuscator, Salts};
 
         let (a, b) = ([1; 32], [2; 32]);
         let plain_a = std::net::UdpSocket::bind("127.0.0.1:0").expect("a's socket");
@@ -544,7 +541,7 @@ mod tests {
         )
         .expect("assignment");
         let key = ObfsKey::from_bytes([7; 32]);
-        let padding = Padding::new(8, 64).expect("padding");
+        let padding = ObfsPadding { min: 8, max: 64 };
         let udp = std::net::UdpSocket::bind("[::]:0").expect("relay socket");
         let obfs = std::net::UdpSocket::bind("[::]:0").expect("obfuscated socket");
         for s in [&udp, &obfs] {
@@ -564,7 +561,7 @@ mod tests {
             runtime.block_on(async move {
                 let ingress = ObfsIngress {
                     socket: UdpSocket::from_std(obfs).expect("tokio socket"),
-                    obfuscator: Obfuscator::new(&server_key, padding),
+                    obfuscator: Obfuscator::new(&server_key, padding).expect("padding"),
                     rng: SystemRandom::new(),
                     salts: Salts::default(),
                     members: HashMap::new(),
@@ -583,7 +580,7 @@ mod tests {
         obfs_b
             .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("timeout");
-        let wrapper = Obfuscator::new(&key, padding);
+        let wrapper = Obfuscator::new(&key, padding).expect("padding");
         let rng = SystemRandom::new();
         let mut salts = Salts::default();
         let send = |message: &[u8]| {
@@ -653,11 +650,10 @@ mod tests {
     #[test]
     fn a_member_with_its_own_obfuscated_port_is_reached_there_with_its_key() {
         use crate::wg::tests::{data, initiation, response};
-        use nett_mesh::obfs::{ObfsKey, Obfuscator, Padding, Salts};
+        use nett_mesh::obfs::{ObfsKey, Obfuscator, Salts};
 
         let (a, c) = ([1; 32], [3; 32]);
-        let range = ObfsPadding { min: 8, max: 64 };
-        let padding = Padding::new(8, 64).expect("padding");
+        let padding = ObfsPadding { min: 8, max: 64 };
         let (relay_key, c_key) = ([7u8; 32], [9u8; 32]);
         let socket = |timeout| {
             let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket");
@@ -706,12 +702,13 @@ mod tests {
             runtime.block_on(async move {
                 let mut ingress = ObfsIngress {
                     socket: UdpSocket::from_std(obfs).expect("tokio socket"),
-                    obfuscator: Obfuscator::new(&ObfsKey::from_bytes(relay_key), padding),
+                    obfuscator: Obfuscator::new(&ObfsKey::from_bytes(relay_key), padding)
+                        .expect("padding"),
                     rng: SystemRandom::new(),
                     salts: Salts::default(),
                     members: HashMap::new(),
                 };
-                ingress.set_members(&[(c_port, ObfsSecret(c_key), range)]);
+                ingress.set_members(&[(c_port, ObfsSecret(c_key), padding)]);
                 let udp = UdpSocket::from_std(udp).expect("tokio socket");
                 serve(udp, None, Some(ingress), relay, None, None, async {
                     drop(stopped.await);
@@ -721,8 +718,9 @@ mod tests {
         });
 
         let rng = SystemRandom::new();
-        let with_relay = Obfuscator::new(&ObfsKey::from_bytes(relay_key), padding);
-        let with_c = Obfuscator::new(&ObfsKey::from_bytes(c_key), padding);
+        let with_relay =
+            Obfuscator::new(&ObfsKey::from_bytes(relay_key), padding).expect("padding");
+        let with_c = Obfuscator::new(&ObfsKey::from_bytes(c_key), padding).expect("padding");
         let wrap = |o: &Obfuscator, message: &[u8]| {
             let mut wire = Vec::new();
             o.wrap(&rng, now_ms(), message, &mut wire).expect("wrap");
