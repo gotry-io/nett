@@ -81,6 +81,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Guards**
 
+- `nett-transport:a_rejected_configuration_releases_the_running_ports`
 - `nett-relay:a_member_whose_assigned_address_changed_is_bound_there`
 - `nett-relay:a_saved_binding_yields_to_a_changed_assignment`
 - `nett-relay:the_relays_own_machine_stays_on_loopback`

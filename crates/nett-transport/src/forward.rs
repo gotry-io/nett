@@ -78,8 +78,8 @@ pub async fn run(
 ) -> Result<(), ForwardError> {
     tokio::pin!(shutdown);
     let mut current: Option<TransportConfig> = None;
-    let mut tls: Vec<(TlsTarget, JoinHandle<()>)> = Vec::new();
-    let mut obfs: Vec<(ObfsTarget, JoinHandle<()>)> = Vec::new();
+    let mut tls = Vec::new();
+    let mut obfs = Vec::new();
     let mut poll = tokio::time::interval(CONFIG_POLL);
     loop {
         tokio::select! {
@@ -95,26 +95,14 @@ pub async fn run(
                 let same_base = current.as_ref().is_some_and(|c| {
                     (c.wireguard_port, c.interface) == (config.wireguard_port, config.interface)
                 });
-                if !same_base {
-                    stop(&mut tls, |_| false);
-                    stop(&mut obfs, |_| false);
-                }
+                tls.retain(|(t, _)| same_base && config.targets.contains(t));
+                obfs.retain(|(t, _)| same_base && config.obfs.contains(t));
                 let wireguard = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), config.wireguard_port);
-                stop(&mut tls, |t| config.targets.contains(t));
-                stop(&mut obfs, |t| config.obfs.contains(t));
-                for t in &config.targets {
-                    if !tls.iter().any(|(running, _)| running == t) {
-                        let task = Target::Tls(t.clone(), mesh.clone())
-                            .run(wireguard, config.interface, ports.clone());
-                        tls.push((t.clone(), tokio::spawn(task)));
-                    }
-                }
-                for t in &config.obfs {
-                    if !obfs.iter().any(|(running, _)| running == t) {
-                        let task = Target::Obfs(t.clone()).run(wireguard, config.interface, ports.clone());
-                        obfs.push((t.clone(), tokio::spawn(task)));
-                    }
-                }
+                let start = |target: Target| {
+                    PortTask(tokio::spawn(target.run(wireguard, config.interface, ports.clone())))
+                };
+                start_missing(&mut tls, &config.targets, |t| start(Target::Tls(t, mesh.clone())));
+                start_missing(&mut obfs, &config.obfs, |t| start(Target::Obfs(t)));
                 tracing::info!(
                     targets = config.targets.len(),
                     obfuscated = config.obfs.len(),
@@ -124,20 +112,29 @@ pub async fn run(
             }
         }
     }
-    stop(&mut tls, |_| false);
-    stop(&mut obfs, |_| false);
     Ok(())
 }
 
-/// Stops the tasks whose target `keep` does not keep.
-fn stop<T>(tasks: &mut Vec<(T, JoinHandle<()>)>, keep: impl Fn(&T) -> bool) {
-    tasks.retain(|(target, task)| {
-        let kept = keep(target);
-        if !kept {
-            task.abort();
+/// Dropping a JoinHandle detaches its task. A port belongs to its configuration
+/// even if fetching or validating the next configuration ends the supervisor.
+struct PortTask(JoinHandle<()>);
+
+impl Drop for PortTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn start_missing<T: Clone + PartialEq>(
+    running: &mut Vec<(T, PortTask)>,
+    targets: &[T],
+    start: impl Fn(T) -> PortTask,
+) {
+    for target in targets {
+        if !running.iter().any(|(active, _)| active == target) {
+            running.push((target.clone(), start(target.clone())));
         }
-        kept
-    });
+    }
 }
 
 /// The loopback port of a target: the one the mesh opened ahead, or opened here.
@@ -176,7 +173,7 @@ impl Target {
             let result = match loopback_port(&ports, listen).await {
                 Ok(socket) => match &self {
                     Self::Tls(t, mesh) => {
-                        forward_tls(t, wireguard, interface, socket, &**mesh).await
+                        forward_tls(t, wireguard, interface, socket, mesh.as_ref()).await
                     }
                     Self::Obfs(t) => {
                         crate::obfuscated::forward(t, wireguard, interface, socket).await
@@ -541,6 +538,37 @@ mod tests {
                 return from;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_configuration_releases_the_running_ports() {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").expect("free port");
+        let listen = free.local_addr().expect("address");
+        drop(free);
+        let config = TransportConfig {
+            wireguard_port: 51820,
+            targets: vec![TlsTarget {
+                listen,
+                connect: "127.0.0.1:443".parse().expect("address"),
+                check: TlsCheck::Fingerprint(CertFingerprint([0; 32])),
+            }],
+            interface: None,
+            obfs: vec![],
+        };
+        let mesh = Arc::new(Mesh(config.into()));
+        let forwarding = tokio::spawn(run(mesh.clone(), Arc::default(), std::future::pending()));
+        tokio::time::timeout(CONFIG_POLL * 3, async {
+            while UdpSocket::bind(listen).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            mesh.0.lock().expect("config").wireguard_port = 0;
+            assert!(forwarding.await.expect("task").is_err());
+            while UdpSocket::bind(listen).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a running port must close when the supervisor exits");
     }
 
     /// A target that stays keeps its task and its connection when another target is added: the
