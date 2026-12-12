@@ -197,7 +197,7 @@ pub(crate) fn print_keys(
 /// (design/userspace.md section 4.2).
 #[cfg(target_os = "linux")]
 fn offers_obfs(config: &Path, node_id: &NodeId, trust: &mut TrustStore) -> bool {
-    let file = nett_mesh::config::read_bounded(config, nett_mesh::config::MAX_DESIRED_BYTES)
+    let file = nett_core::file::read_bounded(config, nett_mesh::config::MAX_DESIRED_BYTES)
         .ok()
         .flatten()
         .and_then(|bytes| serde_json::from_slice::<DesiredMeshDoc>(&bytes).ok())
@@ -228,7 +228,7 @@ fn userspace_fits(desired: &DesiredMesh) -> Option<&'static str> {
 /// When there is no trust store yet, this machine's node ID is taken from the desired state file:
 /// the engine uses it to confirm that every desired state is meant for this machine.
 fn node_id(config: &Path) -> anyhow::Result<NodeId> {
-    let bytes = nett_mesh::config::read_bounded(config, nett_mesh::config::MAX_DESIRED_BYTES)
+    let bytes = nett_core::file::read_bounded(config, nett_mesh::config::MAX_DESIRED_BYTES)
         .with_context(|| format!("reading {}", config.display()))?
         .with_context(|| {
             format!(

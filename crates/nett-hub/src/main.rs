@@ -223,7 +223,7 @@ async fn restore(data: &Path, file: &Path) -> anyhow::Result<()> {
             data.display()
         );
     }
-    let sealed = nett_mesh::config::read_bounded(file, nett_trust::MAX_BACKUP_BYTES as u64)
+    let sealed = nett_core::file::read_bounded(file, nett_trust::MAX_BACKUP_BYTES as u64)
         .with_context(|| format!("reading {}", file.display()))?
         .with_context(|| format!("{} does not exist", file.display()))?;
     if std::io::stdin().is_terminal() {
@@ -373,7 +373,7 @@ fn follow_releases(hub: std::sync::Arc<hub::Hub>, source: String) {
                 .await
                 .map_err(|e| e.to_string())
             } else {
-                nett_mesh::config::read_bounded(
+                nett_core::file::read_bounded(
                     Path::new(&source),
                     u64::try_from(nett_trust::release::MAX_MANIFEST_BYTES).unwrap_or(u64::MAX),
                 )

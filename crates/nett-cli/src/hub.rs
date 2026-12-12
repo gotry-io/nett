@@ -60,7 +60,7 @@ pub struct SiteHub {
 impl SiteHub {
     pub fn load(dir: &Path) -> anyhow::Result<Option<Self>> {
         let path = dir.join(SITE_HUB_FILE);
-        match nett_mesh::config::read_bounded(&path, 64 * 1024)
+        match nett_core::file::read_bounded(&path, 64 * 1024)
             .with_context(|| format!("reading {}", path.display()))?
         {
             None => Ok(None),

@@ -13,7 +13,7 @@ and platform conditions live in each Cargo manifest.
 
 | Package | Direct | Test only | Entry points and responsibility |
 |---|---|---|---|
-| `nett-core` | — | — | IDs, names, IP prefixes, wall time, transport configuration, command output |
+| `nett-core` | — | — | IDs, names, IP prefixes, wall time, transport configuration, bounded file reads and command output |
 | `nett-proto` | — | — | HTTP types and routes in `api`, tokens, control messages, Noise and framing |
 | `nett-proto-gen` | — | — | Development tool, generates `proto` Rust messages from the versioned schema |
 | `nett-trust` | core | — | Signed payloads, anchors, admission, revocations, releases, signing and backup features |
@@ -58,6 +58,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] Hub and `nett doctor` share the highest failed version lookup. The tests read existing upgrade and pending-marker JSON.
 - [x] `node::upgrade_state` owns pending and failure files plus the start budget. Both installers test startup, settlement and rollback.
 - [x] `mesh::config` and `mesh::key` own machine file names. CLI services share `logging::init`. Leave tests check literal on-disk names independently.
+- [ ] Share desired state selection between both service installers. Keep macOS site discovery optional and protect the Hub pin.
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
 - [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.
@@ -66,7 +67,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `ObfsPadding::is_valid` owns the range check. `Obfuscator::new` takes the same range as the transport config and checks it before creating the codec.
 - [x] The Hub and node share `fetch::FetchBackoff` and the five-minute settlement deadline in `upgrade_state`. The paused-clock upgrade test follows retries from one minute to the one-hour ceiling. Manifest checks and session reconnects keep their own timers.
 - [x] The maximum byte limit on a read cannot wrap to zero. `a_maximum_file_limit_still_reads_the_contents` reproduces the original overflow.
-- [ ] Check the ownership of bounded file reads used by five packages. Preserve caller-specific file opening and replacement constraints.
+- [x] `core::file::read_bounded` handles local file size limits for the mesh, site, CLI, node and Hub. The privileged installer keeps its no-follow and nonblocking open policy with a separate symlink and FIFO test.
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
 - [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
 - [x] `proto::api` paths drive clients, routing and OpenAPI. `published_owner_operations_require_authentication` checks methods and permissions against the running router.

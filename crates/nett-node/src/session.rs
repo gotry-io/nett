@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use nett_mesh::config::{DesiredMeshDoc, MAX_DESIRED_BYTES, read_bounded};
+use nett_core::file::read_bounded;
+use nett_mesh::config::{DesiredMeshDoc, MAX_DESIRED_BYTES};
 use nett_mesh::status::{PeerState, ReloadOutcome, StatusDoc, StatusSource};
 use nett_proto::api::CONNECT_PATH;
 use nett_proto::frame::{self, Reassembler};
@@ -780,7 +781,7 @@ impl Node {
     /// The SHA-256 of the Hub backup this machine holds; empty when it has none.
     fn backup_held(&self) -> Vec<u8> {
         let path = self.backup_path();
-        match nett_mesh::config::read_bounded(&path, nett_trust::MAX_BACKUP_BYTES as u64) {
+        match read_bounded(&path, nett_trust::MAX_BACKUP_BYTES as u64) {
             Ok(Some(bytes)) => ring::digest::digest(&ring::digest::SHA256, &bytes)
                 .as_ref()
                 .to_vec(),

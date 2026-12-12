@@ -10,13 +10,14 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use nett_core::file::read_bounded;
 use nett_core::id::{CredentialId, NodeId};
 use nett_trust::admission::AppliedRecord;
 use nett_trust::anchors::TrustAnchorsDoc;
 use nett_trust::encoding::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DesiredMeshDoc, MAX_DESIRED_BYTES, read_bounded};
+use crate::config::{DesiredMeshDoc, MAX_DESIRED_BYTES};
 
 /// The trust store's directory inside nett's directory (design/mesh.md section 4.2,
 /// design/release.md section 8).

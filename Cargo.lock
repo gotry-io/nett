@@ -1753,6 +1753,7 @@ version = "0.14.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "zeroize",
 ]

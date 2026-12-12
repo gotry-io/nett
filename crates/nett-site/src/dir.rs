@@ -9,11 +9,10 @@ use std::net::Ipv6Addr;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use nett_core::file::read_bounded;
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
-use nett_mesh::config::{
-    DESIRED_FILE, DesiredMeshDoc, MAX_DESIRED_BYTES, MeshPrefixes, read_bounded,
-};
+use nett_mesh::config::{DESIRED_FILE, DesiredMeshDoc, MAX_DESIRED_BYTES, MeshPrefixes};
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
 use nett_trust::signing::RecoveryKeyPair;
 

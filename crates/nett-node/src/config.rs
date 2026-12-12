@@ -24,7 +24,7 @@ pub struct HubConfig {
 impl HubConfig {
     pub fn load(dir: &Path) -> Result<Option<Self>, String> {
         let path = dir.join(HUB_FILE);
-        match nett_mesh::config::read_bounded(&path, 64 * 1024) {
+        match nett_core::file::read_bounded(&path, 64 * 1024) {
             Ok(None) => Ok(None),
             Ok(Some(bytes)) => serde_json::from_slice(&bytes)
                 .map(Some)

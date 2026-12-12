@@ -7,9 +7,7 @@
 //! [`crate::members`] and are never skipped because of the source.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
 
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
@@ -237,30 +235,6 @@ pub const MAX_ALIASES: usize = 256;
 pub const MAX_REVOCATIONS: usize = 4096;
 /// Upper limit on the links assigned to one relay.
 pub const MAX_RELAY_LINKS: usize = 8192;
-
-/// Reads a regular file of at most `max` bytes; `Ok(None)` when it does not exist.
-pub fn read_bounded(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(std::io::Error::other(format!(
-            "{} is larger than {max} bytes",
-            path.display()
-        )));
-    }
-    Ok(Some(bytes))
-}
 
 /// The probe port on the mesh address, which neither the WireGuard port nor a relay's ports may be:
 /// they bind all local addresses, and the party that binds later fails (design/site.md section 4).
@@ -816,17 +790,7 @@ mod tests {
     use crate::testutil::{Mesh, node_id};
 
     #[test]
-    fn a_maximum_file_limit_still_reads_the_contents() {
-        let file = tempfile::NamedTempFile::new().expect("temporary file");
-        std::fs::write(file.path(), b"abc").expect("write");
-        assert_eq!(
-            read_bounded(file.path(), u64::MAX).expect("read"),
-            Some(b"abc".to_vec())
-        );
-    }
-
-    #[test]
-    fn counts_and_sizes_are_bounded() {
+    fn revocation_count_is_bounded() {
         let mesh = Mesh::new(&[1]);
         let mut doc = mesh.desired(1, vec![]);
         doc.revocations = vec![
@@ -842,28 +806,6 @@ mod tests {
                 max: MAX_REVOCATIONS
             })
         );
-
-        let dir_tmp = tempfile::Builder::new()
-            .prefix("nett-config-")
-            .tempdir()
-            .expect("temp dir");
-        let dir = dir_tmp.path().join("dir");
-        std::fs::create_dir_all(&dir).expect("dir");
-        let file = dir.join("desired.json");
-        std::fs::write(&file, [b' '; 11]).expect("written");
-        assert!(read_bounded(&file, 10).is_err());
-        assert_eq!(
-            read_bounded(&file, 11)
-                .expect("small enough")
-                .map(|b| b.len()),
-            Some(11)
-        );
-        assert_eq!(
-            read_bounded(&dir.join("missing"), 10).expect("no error"),
-            None
-        );
-        assert!(read_bounded(&dir, 10).is_err());
-        std::fs::remove_dir_all(&dir).expect("cleaned up");
     }
 
     #[test]

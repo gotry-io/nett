@@ -311,7 +311,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:loopback_ports_go_around_the_machines_own_ports`
 - `nett-mesh:automatic_port_skips_the_ports_nett_uses_itself`
 - `nett-cli:reads_only_regular_files_without_following_links_or_blocking`
-- `nett-mesh:a_maximum_file_limit_still_reads_the_contents`
+- `nett-core:a_maximum_file_limit_still_reads_the_contents`
 - `nett-trust:manifests_and_versions_from_the_network_are_checked`
 - `nett-hub:nodes_fetch_the_program_of_a_release_from_the_hub`
 - `nett-relay:a_handed_over_tls_connection_authenticates_and_carries_its_member`

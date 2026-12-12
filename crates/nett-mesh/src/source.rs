@@ -5,10 +5,11 @@
 
 use std::path::PathBuf;
 
+use nett_core::file::read_bounded;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::Receiver;
 
-use crate::config::{ConfigError, DesiredMesh, MAX_DESIRED_BYTES, read_bounded};
+use crate::config::{ConfigError, DesiredMesh, MAX_DESIRED_BYTES};
 use crate::run::{ConfigSource, Delivery};
 use crate::status::ReloadReply;
 
