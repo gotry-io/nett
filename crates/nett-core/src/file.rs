@@ -47,17 +47,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: WriteMode) -> std::io::Resu
     use std::io::{Error, ErrorKind, Write as _};
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    let dir = path
-        .parent()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing file name"))?;
-    // Containers can reuse the same PID after every crash. Vary the names across
-    // writes. Exclusive creation, independent of the suffix, establishes ownership.
-    let nonce = RandomState::new().hash_one(std::process::id());
-    for attempt in 0..128 {
-        let tmp = dir.join(format!(".nett-{nonce:016x}-{attempt}.tmp"));
-        if tmp.file_name() == path.file_name() {
-            continue;
-        }
+    let (dir, name) = split(path)?;
+    for _ in 0..128 {
+        // Concurrent writers each get their own name; exclusive creation establishes ownership
+        let nonce = RandomState::new().hash_one(std::process::id());
+        let tmp = dir.join(format!(".{name}.{nonce:016x}.tmp"));
         // Exclusive creation rejects existing symlinks, including dangling ones.
         let mut file = match OpenOptions::new()
             .write(true)
@@ -93,6 +87,55 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: WriteMode) -> std::io::Resu
         ErrorKind::AlreadyExists,
         "no free temporary file name",
     ))
+}
+
+/// Removes `path` and what interrupted writes of it left beside it; a missing file is fine. The
+/// temporary files carry the name of the file they were for, so removing a file nett placed leaves
+/// nothing of it behind.
+#[cfg(unix)]
+pub fn remove(path: &Path) -> std::io::Result<()> {
+    let (dir, name) = split(path)?;
+    let missing_is_fine = |result: std::io::Result<()>| match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    missing_is_fine(std::fs::remove_file(path))?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let prefix = format!(".{name}.");
+    for entry in entries {
+        let entry = entry?;
+        let staged = entry.file_name().to_str().is_some_and(|file| {
+            file.strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+                .is_some_and(|nonce| {
+                    nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        });
+        if staged {
+            missing_is_fine(std::fs::remove_file(entry.path()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The directory and name of a file path; a bare name is in the current directory.
+#[cfg(unix)]
+fn split(path: &Path) -> std::io::Result<(&Path, &str)> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+    let dir = match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => Path::new("."),
+        Some(dir) => dir,
+        None => return Err(invalid()),
+    };
+    Ok((dir, name))
 }
 
 /// Replace a private state file with mode 0600 and report the destination on failure.
@@ -136,18 +179,31 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).expect("entries").count(), 1);
     }
 
+    /// What a crashed writer left is not taken for the writer's own, and removing the file
+    /// removes it, while other files stay.
     #[cfg(unix)]
     #[test]
-    fn leftovers_from_a_reused_process_id_do_not_block_publication() {
+    fn removing_a_file_also_removes_what_interrupted_writes_left() {
         let dir = tempfile::tempdir().expect("directory");
-        for attempt in 0..128 {
-            let name = format!(".nett-{}-{attempt}.tmp", std::process::id());
-            std::fs::write(dir.path().join(name), b"other").expect("old entry");
+        let entry = |name: &str| dir.path().join(name);
+        let left = entry(".upgrade.json.0123456789abcdef.tmp");
+        std::fs::write(&left, b"crashed").expect("leftover");
+        let path = entry("upgrade.json");
+        write_private(&path, b"{}").expect("published");
+        assert_eq!(std::fs::read(&path).expect("published"), b"{}");
+        assert_eq!(std::fs::read(&left).expect("left alone"), b"crashed");
+        let others = [
+            ".other.json.0123456789abcdef.tmp",
+            ".upgrade.json.tmp",
+            "upgrade.json.bak",
+        ];
+        for name in others {
+            std::fs::write(entry(name), b"other").expect("other file");
         }
-        let path = dir.path().join("upgrade.json");
-        write_private(&path, b"{}").expect("fresh name");
-        assert_eq!(std::fs::read(path).expect("published"), b"{}");
-        assert_eq!(std::fs::read_dir(dir.path()).expect("entries").count(), 129);
+        remove(&path).expect("removed");
+        remove(&path).expect("already gone");
+        assert!(!path.exists() && !left.exists());
+        assert!(others.iter().all(|name| entry(name).exists()));
     }
 
     #[cfg(unix)]

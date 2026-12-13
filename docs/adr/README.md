@@ -40,7 +40,7 @@ One record per decision with a long-term architectural impact: context, decision
 | [0032](0032-relay-in-the-daemon.md) | The relay runs in the nett daemon; public TCP stays in nett-relay | Accepted |
 | [0033](0033-connection-forwarding-without-nftables.md) | Connection forwarding on a smart gateway without nftables | Accepted |
 | [0034](0034-workspace-boundaries.md) | Check dependencies at their owners | Accepted |
-| [0035](0035-local-state-publication.md) | Publish local state according to its owner | Accepted |
+| [0035](0035-local-state-publication.md) | Writing nett's files | Accepted |
 
 Template:
 

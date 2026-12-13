@@ -1,7 +1,8 @@
 //! `sudo nett install [<token>]` and `sudo nett uninstall` (design/hub.md section 7, release.md
 //! section 4): both platforms do the same things with different service managers (launchd on macOS,
 //! systemd on Linux). This module holds the command line and the file and subprocess operations
-//! shared by both platforms; the per-platform steps are in `service` (macOS) and `service_linux`.
+//! shared by both platforms; the per-platform steps are in `service` (`service.rs` on macOS,
+//! `service_linux.rs` on Linux).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -391,13 +392,9 @@ pub fn remove_files(dir: &str, names: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Deletes a file; a missing one is fine.
+/// Deletes a file and what interrupted writes of it left; a missing one is fine.
 pub fn remove_file(path: &str) -> anyhow::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("removing {path}")),
-    }
+    nett_core::file::remove(Path::new(path)).with_context(|| format!("removing {path}"))
 }
 
 /// Deletes a directory with everything in it; a missing one is fine.
@@ -424,7 +421,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn service_arguments_are_validated_before_calling_the_platform() {
+    fn install_and_leave_arguments_are_checked() {
         let parser = lexopt::Parser::from_args;
         assert!(install_args(parser(["token", "--config", "site.json"])).is_err());
         assert!(install_args(parser(["--config", "site.json", "token"])).is_err());

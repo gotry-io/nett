@@ -256,7 +256,7 @@ fn remove_services() -> anyhow::Result<()> {
         if !systemctl(stop)? {
             bail!("systemctl could not stop {}", unit.name);
         }
-        fs::remove_file(&path).with_context(|| format!("removing {path}"))?;
+        crate::install::remove_file(&path)?;
     }
     systemctl(&["daemon-reload"])?;
     Ok(())

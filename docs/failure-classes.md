@@ -428,11 +428,13 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - Lab command errors and report details redact join tokens, Hub link codes and owner tokens. Commands pass their original output to the next step.
 - Each key type prints as redacted: the mesh's private key, probe tokens, obfuscation keys, the relay key and the backup key;
-- The transport configuration, which the lab's event file writes whole, serializes its obfuscation keys as redacted; it goes to the transport in memory only.
+- The transport configuration, which the lab's event file writes whole, serializes its obfuscation keys as redacted; it goes to the transport in memory only;
+- A file that keeps a key is written to a temporary file of its own, `0600` from creation, and published whole; a key, a recovery key and the first site state are published only where no entry has the name, a link included, so concurrent creators never mix one's key with the other's certificate; removing such a file also removes the temporary copies interrupted writes of it left (ADR 0035);
+- The desired state is never written through a link, whose target's permissions it would take.
 
 **Guards**
 
-- `nett-core:leftovers_from_a_reused_process_id_do_not_block_publication`
+- `nett-core:removing_a_file_also_removes_what_interrupted_writes_left`
 - `nett-relay:concurrent_creators_load_the_same_relay_identity`
 - `nett-core:only_one_creator_can_publish_a_private_file`
 - `nett-core:a_failed_replacement_leaves_only_the_original_entry`

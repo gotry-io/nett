@@ -7,9 +7,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 - A relay whose TLS certificate is lost while its key remains gets the same certificate back,
   so members keep reaching it with the fingerprint they have. This holds for certificates
   created from this version on; an existing certificate is kept as it is.
-- Site initialization preserves existing entries, including broken links. Installation and
-  state updates leave other writers' temporary files alone. A node refuses to replace a
-  symbolic link as its desired state file to avoid inheriting another file's permissions.
+- Two processes writing the same file at once each publish only their own complete content,
+  and `sudo nett uninstall` and `sudo nett leave` also remove the temporary files an
+  interrupted write left. `nett site init` refuses a directory where `recovery.pk8` or
+  `state.json` exists, even as a broken link, and nett-node does not write its desired state
+  through a symbolic link.
 - When a change of access rules removes the connection between two machines, each removes the
   other as a WireGuard peer, and what was open between them ends at once. Each kept the other as a
   peer with the address it had learned, so a `dial-only` machine went on sending it a keepalive
