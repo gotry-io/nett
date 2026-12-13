@@ -84,6 +84,7 @@ open item, compare the behavior of every caller before sharing an implementation
 
 - [x] `python3 scripts/check-architecture.py` checks the dependency table, inherited package metadata, shared versions, explicit features and lint inheritance in CI.
 - [x] `cargo test --locked -p nett-lab --test architecture` rejects top-level import cycles and direct dependencies from mesh policy on platform implementations. The fixture exercises a grouped import and a nested reference back to its caller.
+- [x] `check_release` compares the distinct versions of each dependency with the reviewed counts in `duplicate_versions` per binary and target. Run `cargo tree --locked -p <package> --target <target> -e normal,build -d` to see the callers. Retire exceptions as the upstream version ranges converge.
 - [x] `cargo deny --locked check` rejects yanked releases on supported targets. Review only the affected dependency family and exercise its callers on both platforms.
 - [x] Both platform jobs build public Rust documentation with warnings as errors. Public contracts refer to public types and describe private behavior in words.
 - [x] Service polls and the signing identity check read complete streams under `pipefail`. Run `actionlint` when editing the workflows.

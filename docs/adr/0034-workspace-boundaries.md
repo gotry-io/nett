@@ -43,6 +43,13 @@ Only a development build needs to exercise all roles
 together. Cargo unifies features when multiple packages build in one invocation, so check
 each released package separately on the targets in `deny.toml`.
 
+Review dependency multiplicity on that same graph. Most packages should have one
+version. Some upstreams require incompatible major versions, such as the two X25519
+implementations selected by the tunnel library and current cryptography dependencies.
+Check each package count, including build dependencies, in CI. A decrease requires
+lowering the recorded count. An increase requires tracing its callers. Keep the broader
+workspace warnings from `cargo deny` visible.
+
 ## Rationale
 
 A dependency review then has two concrete questions. Which operation needs the edge?
