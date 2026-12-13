@@ -202,10 +202,8 @@ Each modifying command: read the site state → compute the state after the chan
 - **Narrowing**: removing a machine generates an identity revocation (auth.md section 10.4); deleting a rule or removing an Edge or routes re-signs with a higher version. Nodes only increase versions (mesh.md section 4.2), and replaying an old signed artifact cannot restore narrowed permissions;
 - **Delivery**: with a Hub, push to the Hub and wait for the machines to apply it (hub.md section 3.2); without one, rewrite `nodes/<machine>/desired.json` for every machine whose desired state changed, and list these machines and how to apply it (local-signing.md section 5);
 - When validation fails, the whole command makes no change and says what is wrong;
-- The site directory is locked, and only one modifying command runs at a time.
-- Create the initial recovery key, state and backup key exclusively. A link, including a
-  dangling one, occupies its name. Publish each fully written file with a hard link in
-  the same directory. Later state updates replace the file with an atomic rename.
+- The site directory is locked, and only one modifying command runs at a time;
+- The recovery key, the first state and the backup key are created only where no entry has their name, a link that leads nowhere included, and each appears whole; later writes of the state replace it whole (ADR 0035).
 
 ## 8. Site directory
 

@@ -93,7 +93,7 @@ message Envelope {
 }
 ```
 
-- The Hub fills `sent_at` with whole Unix seconds. A node omits it. An absent timestamp carries no clock reading.
+- The Hub fills `sent_at` in whole seconds; a node leaves it out, and an envelope without it carries no clock reading;
 - A single encoded Envelope does not exceed 60 KiB (a single Noise message is limited to 65535 bytes);
 - Content above the limit (such as a full desired state) uses chunking: `Chunk { stream_id, seq, last, data }`, which the receiver reassembles by `stream_id`, with a total size limit per stream.
 
