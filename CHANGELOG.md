@@ -6,6 +6,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 - On a `public` machine whose `dial-only` peer comes in through a relay, `nett status` shows that
   relay as the path, where it showed `direct (obfs)` with the relay's address.
+- `nett status` names the peers that measure and choose the path with this machine, whose RTT and
+  LOSS it shows as `-`.
 
 ## [0.14.1] - 2026-12-13
 

@@ -223,7 +223,7 @@ pub(crate) fn overview(doc: &StatusDoc, now: Timestamp) -> String {
             ]
             .map(str::to_owned),
         ];
-        for p in peers {
+        for p in &peers {
             rows.push([
                 peer_label(p),
                 p.mesh.first().map_or_else(dash, ToString::to_string),
@@ -235,6 +235,14 @@ pub(crate) fn overview(doc: &StatusDoc, now: Timestamp) -> String {
             ]);
         }
         out.push_str(&table(&rows));
+        let measuring: Vec<String> = peers
+            .iter()
+            .filter(|p| p.role == Some(PeerRole::Follower))
+            .map(|p| peer_label(p))
+            .collect();
+        if let Some(line) = measured_by(&measuring) {
+            out.push_str(&line);
+        }
     }
 
     if let Some(gateway) = &doc.gateway {
@@ -389,6 +397,21 @@ pub(crate) fn labelled(name: Option<&str>, id: &str) -> String {
 /// Sorted by name; those without a name by node ID.
 pub(crate) fn sort_key(p: &PeerStatus) -> &str {
     p.name.as_ref().map_or(p.id.as_str(), |n| n.as_str())
+}
+
+/// The line under the peer table that names the peers measuring the path with this machine: only
+/// the decider of a pair measures it, so their RTT and LOSS are `-` here (design/status.md section
+/// 7.1).
+fn measured_by(peers: &[String]) -> Option<String> {
+    let (last, rest) = peers.split_last()?;
+    Some(if rest.is_empty() {
+        format!("{last} measures and chooses the path: its own nett status shows RTT and LOSS.\n")
+    } else {
+        format!(
+            "{} and {last} measure and choose the path: their own nett status shows RTT and LOSS.\n",
+            rest.join(", ")
+        )
+    })
 }
 
 pub(crate) fn peer_label(p: &PeerStatus) -> String {
@@ -734,6 +757,30 @@ PROBLEMS
 2m ago  desired state rejected, still using the previous one: listen port 41821 is one nett itself uses
 "
         );
+    }
+
+    /// Peers this machine follows show `-` under RTT and LOSS, and the line under the table names
+    /// them, so the dash does not read as a path that answers nothing.
+    #[test]
+    fn the_overview_names_the_peers_that_measure_the_path() {
+        let now = Timestamp::from_unix_seconds(NOW);
+        let mut d = doc();
+        let follow = |d: &mut StatusDoc, name: &str| {
+            let i = find_peer(d, name).expect("peer");
+            let p = &mut d.peers[i];
+            (p.role, p.rtt_ms, p.loss) = (Some(PeerRole::Follower), None, None);
+        };
+        follow(&mut d, "vps-02");
+        let out = overview(&d, now);
+        assert!(out.contains(
+            "vps-02    100.88.0.6  connected    direct              -       -     12s ago\n\
+             vps-02 measures and chooses the path: its own nett status shows RTT and LOSS.\n"
+        ));
+        follow(&mut d, "edge-vps");
+        assert!(overview(&d, now).contains(
+            "edge-vps and vps-02 measure and choose the path: their own nett status shows RTT and LOSS.\n"
+        ));
+        assert!(!overview(&doc(), now).contains("measure"));
     }
 
     #[test]

@@ -357,6 +357,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The change listing names a relay's obfuscated port, which the user opens in the machine's firewall, and `nett site relay --obfs` names the Hub and the machines on a release too old for it (site.md section 4.1, obfuscation.md section 5);
 - `nett site status` names a public machine whose WireGuard port answers no probe from machines that reach it otherwise and not over its obfuscated port, with those machines, the machines it does answer, and what to do, rather than leaving each machine's view to be read one by one (hub.md section 3.4);
 - A follower's path comes from WireGuard's current endpoint, and an endpoint that came in on the machine's obfuscated port shows as `direct_obfs`: the peer sends from the same address over plain and obfuscated UDP, so only the port the data plane records tells them apart; an endpoint that is a relay's own address, where a relay sends to a `public` member, shows that relay (status.md section 6);
+- `nett status` names the peers that measure the path with this machine, whose `RTT` and `LOSS` it shows as `-` (status.md section 7.1);
 - A command whose reader has gone ends quietly with success, a message that cannot be written leaves the exit status alone, and any other failure to write the output says why: the programs write through `nett_core::output`, and the workspace lints deny `println!` and its kin, which panic instead (architecture.md section 14.3);
 - A program the installed one runs through its open file names its process after the installed program, not after the file descriptor's number (release.md section 7);
 - The command nett gives for its log on macOS finds the service's lines whatever file the build first ran from on the machine, which the system log names the process after: it selects names beginning with `nett`, and every message that gives it takes it from one place (userspace.md section 6.3);
@@ -379,6 +380,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-cli:a_wireguard_port_obfuscation_carries_is_not_named`
 - `nett-mesh:a_follower_reached_at_its_obfuscated_port_shows_it`
 - `nett-mesh:a_follower_reached_through_a_relay_shows_that_relay`
+- `nett-cli:the_overview_names_the_peers_that_measure_the_path`
 - `nett-cli:a_closed_output_ends_the_command_quietly`
 - `nett-cli:a_terminal_whose_far_end_closed_ends_the_view`
 - `nett-cli:a_closed_error_output_keeps_the_failure`
