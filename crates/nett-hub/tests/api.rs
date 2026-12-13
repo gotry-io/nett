@@ -276,6 +276,48 @@ async fn published_owner_operations_require_authentication() {
     }
 }
 
+/// Every route the router registers is in the OpenAPI document, so the check above covers each one.
+/// The router names its paths with the constants of `nett_proto::api`.
+#[test]
+fn every_route_is_documented() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("source");
+    let constants = read("../nett-proto/src/api.rs");
+    let paths: std::collections::HashMap<&str, &str> = constants
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.strip_prefix("pub const ")?.split_once(": &str = \"")?;
+            Some((name, value.strip_suffix("\";")?))
+        })
+        .collect();
+    let source = read("src/api.rs");
+    let start = source.find("pub fn router(").expect("router");
+    let body = &source[start..start + source[start..].find("\n}\n").expect("end of router")];
+    let api = serde_json::to_value(<nett_hub::openapi::ApiDoc as utoipa::OpenApi>::openapi())
+        .expect("OpenAPI");
+    let mut routes = 0;
+    for call in body.split(".route(").skip(1) {
+        let (name, rest) = call.split_once(',').expect("a path and a method");
+        let name = name.trim();
+        let path = paths
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is not a path constant of nett_proto::api"));
+        let method = rest.trim_start().split('(').next().expect("method");
+        assert!(
+            api["paths"][path][method].is_object(),
+            "{method} {path} is routed but not in the OpenAPI document"
+        );
+        routes += 1;
+    }
+    let documented: usize = api["paths"]
+        .as_object()
+        .expect("paths")
+        .values()
+        .map(|operations| operations.as_object().expect("operations").len())
+        .sum();
+    assert_eq!(routes, documented, "routed and documented operations");
+}
+
 #[tokio::test]
 async fn site_routes_need_the_owner_token() {
     let (_hub, app, token, _site, state, _linked_tmp) = linked("token", URL).await;
