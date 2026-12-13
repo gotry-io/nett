@@ -1278,30 +1278,45 @@ mod tests {
     }
 
     #[test]
-    fn site_hub_file_is_private() {
+    fn site_and_node_hub_files_are_private_and_reject_each_other() {
+        use nett_node::config::HubConfig;
         use std::os::unix::fs::PermissionsExt as _;
-        let dir_tmp = tempfile::Builder::new()
-            .prefix("nett-cli-site-hub-")
-            .tempdir()
-            .expect("temp dir");
-        let dir = dir_tmp.path().join("dir");
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("dir");
+
+        let site = tempfile::tempdir().expect("site");
+        let node = tempfile::tempdir().expect("machine");
+        let dir = site.path();
         let hub = SiteHub {
             url: "https://hub.example.com".into(),
             hub_key: Bytes32([3; 32]),
             tls_fingerprint: None,
             token: "nett_tok_00_x".into(),
         };
-        hub.save(&dir).expect("save");
-        let mode = std::fs::metadata(dir.join(SITE_HUB_FILE))
-            .expect("saved")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        hub.save(dir).expect("site credential");
+        let pin = HubConfig {
+            url: hub.url.clone(),
+            hub_key: hub.hub_key,
+            tls_fingerprint: hub.tls_fingerprint,
+            node_id: "node_01J9Z3K8Q2T7V4X6Y8A0B2C401".into(),
+        };
+        pin.save(node.path()).expect("machine pin");
+        for path in [dir, node.path()] {
+            let metadata = std::fs::metadata(path.join("hub.json")).expect("saved");
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(
-            SiteHub::load(&dir).expect("load").map(|h| h.token),
+            SiteHub::load(dir).expect("site").map(|h| h.token),
             Some(hub.token)
         );
+        assert_eq!(HubConfig::load(node.path()).expect("node"), Some(pin));
+        assert!(SiteHub::load(node.path()).is_err());
+        assert!(HubConfig::load(dir).is_err());
+
+        let file = dir.join("hub.json");
+        let mut mixed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).expect("file")).expect("site json");
+        mixed["node_id"] = "node_01J9Z3K8Q2T7V4X6Y8A0B2C401".into();
+        std::fs::write(file, mixed.to_string()).expect("mixed fields");
+        assert!(SiteHub::load(dir).is_err());
+        assert!(HubConfig::load(dir).is_err());
     }
 }
