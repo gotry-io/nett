@@ -791,10 +791,30 @@ mod tests {
 
     #[test]
     fn relay_credentials_are_redacted_in_desired_state_debug_output() {
-        let credentials = (ProbeToken([7; 32]), ObfsSecret([9; 32]));
-        assert_eq!(
-            format!("{credentials:?}"),
-            "(ProbeToken(<redacted>), ObfsSecret(<redacted>))"
+        let obfs = || ObfsPortDoc {
+            port: 41824,
+            key: ObfsSecret([9; 32]),
+            padding: ObfsPadding { min: 8, max: 64 },
+        };
+        let relay = RelayDoc {
+            port: 41822,
+            tls_port: None,
+            proxied: None,
+            members: vec![RelayMemberDoc {
+                node: node_id(1),
+                address: None,
+                token: ProbeToken([7; 32]),
+                obfs: Some(obfs()),
+            }],
+            links: vec![],
+            obfs: Some(obfs()),
+        };
+        let shown = format!("{relay:?}");
+        assert!(shown.contains("ProbeToken(<redacted>)"), "{shown}");
+        assert!(shown.contains("ObfsSecret(<redacted>)"), "{shown}");
+        assert!(
+            !shown.contains("7, 7") && !shown.contains("9, 9"),
+            "{shown}"
         );
     }
 
@@ -806,7 +826,7 @@ mod tests {
             port: 41822,
             tls_port: None,
             proxied: None,
-            members: (0..=256)
+            members: (0..=MAX_MEMBERS as u64)
                 .map(|n| RelayMemberDoc {
                     node: NodeId::from_parts(n, [0; 10]),
                     address: None,
@@ -821,11 +841,11 @@ mod tests {
             check_relay(&relay, &prefixes),
             Err(ConfigError::TooMany {
                 what: "relay members",
-                max: 256
+                max: MAX_MEMBERS
             })
         );
         relay.members.pop();
-        check_relay(&relay, &prefixes).expect("256 assigned members");
+        check_relay(&relay, &prefixes).expect("as many members as the site holds");
     }
 
     #[test]

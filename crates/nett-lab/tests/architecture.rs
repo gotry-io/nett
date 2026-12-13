@@ -149,6 +149,7 @@ fn check_mesh_boundary(graph: &Graph) {
     for model in [
         "access",
         "config",
+        "coord",
         "dataplane",
         "engine",
         "forward",
@@ -156,6 +157,7 @@ fn check_mesh_boundary(graph: &Graph) {
         "path",
         "probe",
         "prober",
+        "punch",
         "routes",
     ] {
         for backend in ["linux", "macos", "runtime", "sys", "userspace"] {

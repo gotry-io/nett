@@ -445,7 +445,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-core:a_serialized_configuration_carries_no_key`
 - `nett-mesh:loads_wireguard_keys_with_strict_permissions`
 - `nett-mesh:relay_credentials_are_redacted_in_desired_state_debug_output`
-- `nett-mesh:the_codec_key_stays_out_of_debug_output`
+- `nett-mesh:the_obfuscation_key_stays_out_of_debug_output`
 - `nett-site:the_site_relay_key_stays_out_of_debug_output`
 - `nett-trust:the_key_line_round_trips_and_is_not_printed`
 - `nett-relay:the_certificate_is_created_once_and_kept`

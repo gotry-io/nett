@@ -283,7 +283,7 @@ mod tests {
     const NOW: u64 = 1_795_400_000_000;
 
     #[test]
-    fn the_codec_key_stays_out_of_debug_output() {
+    fn the_obfuscation_key_stays_out_of_debug_output() {
         let key = ObfsKey::from_bytes([7; 32]);
         assert_eq!(format!("{key:?}"), "ObfsKey(..)");
     }
