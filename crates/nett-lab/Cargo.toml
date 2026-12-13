@@ -7,11 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Test directories removed when a test ends; the tests are in the modules built only on Linux
-tempfile.workspace = true
-
 [dev-dependencies]
+# Lab tests and temporary source trees in the architecture test.
+tempfile.workspace = true
 # Parse the workspace module graph in the architecture test on either platform.
 syn.workspace = true
 

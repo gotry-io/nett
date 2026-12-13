@@ -203,6 +203,41 @@ fn top_level_modules_are_acyclic() {
 }
 
 #[test]
+fn platform_files_and_local_imports_count_but_test_modules_do_not() {
+    let src = tempfile::tempdir().expect("fixture");
+    fs::write(
+        src.path().join("service.rs"),
+        "fn start() { use super::defaults::Port; }",
+    )
+    .expect("default adapter");
+    fs::write(
+        src.path().join("alternate.rs"),
+        r#"
+            mod nested { use super::super::{platform as os, socket::Addr}; }
+            fn boot() { crate::config::load(); }
+            #[cfg(test)] mod tests { use crate::fixtures; }
+        "#,
+    )
+    .expect("alternate adapter");
+    let mut targets = BTreeSet::new();
+    Imports {
+        dir: src.path().into(),
+        depth: 0,
+        targets: &mut targets,
+    }
+    .visit_item_mod(
+        &syn::parse_str(r#"#[cfg_attr(target_os = "linux", path = "alternate.rs")] mod service;"#)
+            .expect("module declaration"),
+    );
+    assert_eq!(
+        targets,
+        ["config", "defaults", "platform", "socket"]
+            .map(String::from)
+            .into()
+    );
+}
+
+#[test]
 #[should_panic(expected = "model -> driver -> model")]
 fn detects_a_cycle_through_a_grouped_import() {
     let mut graph = Graph::new();
