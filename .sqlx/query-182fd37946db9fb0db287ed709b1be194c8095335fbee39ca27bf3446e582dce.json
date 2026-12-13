@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE hub SET link_secret_hash = NULL, link_expires_at = NULL, link_signer = NULL\n             WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "182fd37946db9fb0db287ed709b1be194c8095335fbee39ca27bf3446e582dce"
+}

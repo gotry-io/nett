@@ -53,7 +53,7 @@
       },
       "LinkRequest": {
         "additionalProperties": false,
-        "description": "`POST /api/v1/link`: the random secret in the link code, plus the site's trust anchor list (JSON\nas is).",
+        "description": "`POST /api/v1/link`: the random secret in the link code and, from the computer that links the\nsite, the site's trust anchor list (JSON as is). Another signing computer sends no list: the\nHub has one, which names it.",
         "properties": {
           "secret": {
             "description": "The one-time secret from the link code, base64url.",
@@ -62,8 +62,7 @@
           "trust_anchors": {}
         },
         "required": [
-          "secret",
-          "trust_anchors"
+          "secret"
         ],
         "type": "object"
       },
@@ -290,6 +289,23 @@
         ],
         "type": "object"
       },
+      "PushRequest": {
+        "additionalProperties": false,
+        "description": "`PUT /api/v1/site`: the bytes of the site state, as text, and the `site_state` signed payload\nover them and the revision they make.",
+        "properties": {
+          "signature": {
+            "type": "object"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "signature"
+        ],
+        "type": "object"
+      },
       "PushResponse": {
         "additionalProperties": false,
         "description": "Reply of `PUT /api/v1/site`: the generation after the Hub accepts it.",
@@ -302,6 +318,57 @@
         },
         "required": [
           "generation"
+        ],
+        "type": "object"
+      },
+      "SignerLinkResponse": {
+        "additionalProperties": false,
+        "description": "Reply of `POST /api/v1/signers/{id}/link`: the one-time secret of the signer's link code, and\nwhen it expires (Unix seconds).",
+        "properties": {
+          "expires_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "secret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "SiteResponse": {
+        "additionalProperties": false,
+        "description": "Reply of `GET /api/v1/site` (design/hub.md section 4): the site state as a signing computer\npushed it, its signature and the revision it made. Without a signed push yet, the revision is\n0 and the other two are absent.",
+        "properties": {
+          "restored": {
+            "description": "The Hub was restored from a backup and has taken no push since: it takes a computer's copy\nof a higher revision (design/hub.md section 8.2).",
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signature": {
+            "description": "The `site_state` signed payload (auth.md section 10.5).",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "The bytes of the state, which the signature covers, as text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "revision"
         ],
         "type": "object"
       },
@@ -362,14 +429,14 @@
     },
     "securitySchemes": {
       "owner_token": {
-        "description": "The site's owner token from `nett site link`",
+        "description": "A signing computer's site token from `nett site link`",
         "scheme": "bearer",
         "type": "http"
       }
     }
   },
   "info": {
-    "description": "The API the signing tool `nett site` uses to link a site to its Hub, push it and read the machines' status (design/hub.md section 4). Errors are application/problem+json.",
+    "description": "The API the signing tool `nett site` uses to link a site to its Hub, fetch and push it and read the machines' status (design/hub.md section 4). Errors are application/problem+json.",
     "license": {
       "name": "MIT OR Apache-2.0"
     },
@@ -454,7 +521,7 @@
             "description": "As many link requests as the Hub reads at a time are in progress"
           }
         },
-        "summary": "Links the site to this Hub with the one-time secret from the link code, and pins the site's\ntrust anchor list (design/hub.md section 3.1). Returns the site's owner token, once.",
+        "summary": "Links the site to this Hub with the one-time secret from the link code, and pins the site's\ntrust anchor list (design/hub.md section 3.1); or links another signing computer with the code\nmade for it, without a list. Returns the computer's token, once.",
         "tags": [
           "site"
         ],
@@ -462,18 +529,122 @@
         "x-nett-scope": "link code"
       }
     },
+    "/api/v1/signers/{id}/link": {
+      "post": {
+        "operationId": "signer_link",
+        "parameters": [
+          {
+            "description": "The signer's ID, `sgn_…`",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignerLinkResponse"
+                }
+              }
+            },
+            "description": "The secret of the link code"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No or a wrong site token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The trust anchors name no such signer"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The signer has linked already"
+          }
+        },
+        "security": [
+          {
+            "owner_token": []
+          }
+        ],
+        "summary": "A link code for another signing computer (design/hub.md section 3.1): the one-time secret, for\na signer the Hub's trust anchors name that has no token yet. It replaces a code not yet used. A\nsigner gets one token only, so no token can make another for a signer that has linked.",
+        "tags": [
+          "site"
+        ],
+        "x-nett-risk": "high",
+        "x-nett-scope": "owner"
+      }
+    },
     "/api/v1/site": {
+      "get": {
+        "operationId": "site",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteResponse"
+                }
+              }
+            },
+            "description": "The site state as pushed"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No or a wrong site token"
+          }
+        },
+        "security": [
+          {
+            "owner_token": []
+          }
+        ],
+        "summary": "The site state as a signing computer last pushed it, its signature and revision (design/hub.md\nsection 4); each `nett site` command starts from it.",
+        "tags": [
+          "site"
+        ],
+        "x-nett-risk": "low",
+        "x-nett-scope": "owner"
+      },
       "put": {
         "operationId": "push",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/PushRequest"
               }
             }
           },
-          "description": "The site state, as `state.json` in the site directory",
           "required": true
         },
         "responses": {
@@ -505,7 +676,7 @@
                 }
               }
             },
-            "description": "No or a wrong owner token"
+            "description": "No or a wrong site token"
           },
           "409": {
             "content": {
@@ -516,6 +687,16 @@
               }
             },
             "description": "Not accepted, with the reason"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The site changed since the computer fetched it"
           }
         },
         "security": [
@@ -523,7 +704,7 @@
             "owner_token": []
           }
         ],
-        "summary": "Pushes the whole site state (design/site.md section 8). Every signed artifact in it is verified\nagainst the pinned trust anchors; older versions, changed content under the same version and a\nrevoked machine coming back are refused (design/hub.md section 4). Returns the generation.",
+        "summary": "Pushes the whole site state (design/hub.md section 4), signed by the computer that pushes it as\nthe revision after the Hub's. Every signed artifact in it is verified against the trust anchors;\nolder versions, changed content under the same version and a revoked machine coming back are\nrefused. A release before signatures pushes the state alone, which the Hub takes only while the\ntrust anchors name no signer. Returns the generation.",
         "tags": [
           "site"
         ],
@@ -587,7 +768,7 @@
                 }
               }
             },
-            "description": "No or a wrong owner token"
+            "description": "No or a wrong site token"
           }
         },
         "security": [
@@ -625,7 +806,7 @@
                 }
               }
             },
-            "description": "No or a wrong owner token"
+            "description": "No or a wrong site token"
           }
         },
         "security": [
@@ -663,7 +844,7 @@
                 }
               }
             },
-            "description": "No or a wrong owner token"
+            "description": "No or a wrong site token"
           }
         },
         "security": [
@@ -701,7 +882,7 @@
                 }
               }
             },
-            "description": "No or a wrong owner token"
+            "description": "No or a wrong site token"
           },
           "503": {
             "content": {

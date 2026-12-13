@@ -358,6 +358,7 @@ pub fn generate(
         rp_id: "hub.example.com".into(),
         origin: "https://hub.example.com".into(),
         passkeys: vec![],
+        signers: vec![],
         recovery_key: recovery.doc(),
     };
 
@@ -706,6 +707,7 @@ pub fn generate(
                 ipv6: topo.mesh.ipv6,
             },
             trust_anchors: anchors.clone(),
+            trust_update: None,
             members,
             revocations: node_revocations,
             paths,

@@ -502,6 +502,7 @@ pub fn desired(state: &State, name: &NodeName) -> Result<Option<DesiredMeshDoc>,
         listen_port: me.listen_port(state.listen_port),
         prefixes: state.prefixes,
         trust_anchors: state.trust_anchors.clone(),
+        trust_update: state.trust_update.clone(),
         members: state
             .machines
             .values()

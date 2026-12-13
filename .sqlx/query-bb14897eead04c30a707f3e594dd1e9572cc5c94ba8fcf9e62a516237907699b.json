@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO hub (id, url, link_secret_hash, link_expires_at) VALUES (1, ?1, ?2, ?3)\n             ON CONFLICT (id) DO UPDATE SET url = ?1, link_secret_hash = ?2, link_expires_at = ?3,\n                 link_signer = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "bb14897eead04c30a707f3e594dd1e9572cc5c94ba8fcf9e62a516237907699b"
+}

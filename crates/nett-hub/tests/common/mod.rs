@@ -123,6 +123,11 @@ pub async fn hub(dir: &Path, url: &str) -> Arc<Hub> {
             .await
             .expect("set link")
     );
+    load(db, dir, url).await
+}
+
+/// The Hub on `db`, with its data in `dir`, as `nett-hub serve` starts it.
+pub async fn load(db: Db, dir: &Path, url: &str) -> Arc<Hub> {
     Hub::load(
         db,
         StaticSecret::from([200; 32]),
@@ -188,7 +193,7 @@ pub async fn send(
 pub fn link_body(secret: [u8; 32], state: &State) -> Vec<u8> {
     serde_json::to_vec(&nett_proto::api::LinkRequest {
         secret: nett_proto::token::Bytes32(secret),
-        trust_anchors: serde_json::to_value(&state.trust_anchors).expect("anchors"),
+        trust_anchors: Some(serde_json::to_value(&state.trust_anchors).expect("anchors")),
     })
     .expect("json")
 }
@@ -200,6 +205,30 @@ pub async fn push(app: &axum::Router, token: &str, state: &State) -> (StatusCode
         "/api/v1/site",
         Some(token),
         serde_json::to_vec(state).expect("json"),
+    )
+    .await
+}
+
+/// Pushes `state` as revision `revision`, signed with `key`, as a signing computer does.
+pub async fn push_signed(
+    app: &axum::Router,
+    token: &str,
+    state: &State,
+    revision: u64,
+    key: &impl nett_trust::signing::PayloadSigner,
+) -> (StatusCode, Vec<u8>) {
+    let bytes = nett_site::dir::site_bytes(state).expect("bytes");
+    let signature = nett_site::pushed::sign(&bytes, revision, key).expect("signed");
+    let body = nett_proto::api::PushRequest {
+        state: String::from_utf8(bytes).expect("UTF-8"),
+        signature: serde_json::to_value(&signature).expect("signature"),
+    };
+    call(
+        app,
+        "PUT",
+        "/api/v1/site",
+        Some(token),
+        serde_json::to_vec(&body).expect("json"),
     )
     .await
 }

@@ -18,7 +18,6 @@ use nett_node::upgrade_state::SETTLED;
 use nett_proto::token::{Bytes32, LinkCode};
 
 /// Validity period of the link code (auth.md section 4.1).
-const LINK_VALIDITY_SECS: i64 = 3600;
 const DEFAULT_DATA: &str = "/var/lib/nett-hub";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8480";
 const KEY_FILE: &str = "hub.key";
@@ -246,11 +245,12 @@ async fn restore(data: &Path, file: &Path) -> anyhow::Result<()> {
     PrivateKey::from_bytes(bundle.hub_key).save_new(&data.join(KEY_FILE))?;
     write_new(&data.join(DB_FILE), &bundle.db)?;
     let db = db::Db::open(&data.join(DB_FILE)).await?;
+    db.set_restored().await?;
     let url = db.hub().await?.map(|h| h.url).unwrap_or_default();
     let (generation, machines) = match db.site().await? {
-        Some((generation, json)) => (
-            generation,
-            nett_site::state::State::from_json(json.as_bytes())
+        Some(row) => (
+            row.generation,
+            nett_site::state::State::from_json(row.state.as_bytes())
                 .map(|s| s.machines.len())
                 .unwrap_or(0),
         ),
@@ -259,7 +259,7 @@ async fn restore(data: &Path, file: &Path) -> anyhow::Result<()> {
     outln!(
         "Restored the Hub for {url} from a backup made at {}: {machines} machines, generation {generation}.
          Start `nett-hub serve --data {}` and point {url} at this host; the machines connect on their own.
-         Then run any `nett site` command on the computer that holds the site: it pushes what changed since the backup.",
+         Then run any `nett site` command on a computer that signs the site: it pushes what changed since the backup.",
         nett_trust::encoding::Timestamp::from_unix_seconds(bundle.made_at),
         data.display()
     );
@@ -325,7 +325,7 @@ async fn init(data: &Path, url: &str, cert: Option<&Path>) -> anyhow::Result<()>
         .set_link(
             url.trim_end_matches('/'),
             &sha256(&secret),
-            now() + LINK_VALIDITY_SECS,
+            now() + nett_hub::LINK_VALIDITY_SECS,
         )
         .await?
     {
@@ -336,6 +336,7 @@ async fn init(data: &Path, url: &str, cert: Option<&Path>) -> anyhow::Result<()>
         hub_key: Bytes32(*key.public_key().as_bytes()),
         secret: Bytes32(secret),
         tls_fingerprint: cert.map(fingerprint).transpose()?.map(Bytes32),
+        anchors: None,
     };
     outln!(
         "Hub initialized. Link your site from the computer that holds it, within 1 hour:\n  nett site link {}",

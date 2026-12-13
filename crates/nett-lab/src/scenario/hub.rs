@@ -6,8 +6,9 @@
 //!
 //! - After a push the members apply it, the desired state the Hub composes is identical to what is
 //!   written in the site directory, file by file, and `nett site status` lists all machines;
-//! - When the Hub stops the mesh keeps working, and changes cannot be pushed; after the Hub
-//!   recovers the members reconnect and the next push catches up;
+//! - When the Hub stops the mesh keeps working, and a change waits for it, leaving the site on the
+//!   computer as it was; after the Hub recovers the members reconnect and the next change reaches
+//!   them;
 //! - Simulating a compromised Hub (editing its database directly): it delivers a member signed by
 //!   another site, and the members reject that member while the rest continue as usual; it delivers
 //!   an older version of the access rules, and the members reject that rule set, keep using the
@@ -158,10 +159,16 @@ impl<'a> HubLab<'a> {
     }
 
     pub(super) fn site_cmd(&self, args: &[&str]) -> anyhow::Result<String> {
+        self.site_cmd_at(&self.site, args)
+    }
+
+    /// `nett site` with the site directory `dir`: another computer that signs the site, in the
+    /// same namespace as the first.
+    pub(super) fn site_cmd_at(&self, dir: &Path, args: &[&str]) -> anyhow::Result<String> {
         let mut full: Vec<std::ffi::OsString> = vec!["site".into()];
         full.extend(args.iter().map(Into::into));
         full.push("--dir".into());
-        full.push(self.site.clone().into());
+        full.push(dir.into());
         run_in(&self.site_ns, &self.nett.display().to_string(), full)
     }
 
@@ -280,11 +287,11 @@ impl<'a> HubLab<'a> {
             .build()?;
         runtime.block_on(async {
             let db = nett_hub::db::Db::open(&path).await?;
-            let (generation, json) = db.site().await?.context("the Hub has no site")?;
-            let mut state = State::from_json(json.as_bytes())?;
+            let row = db.site().await?.context("the Hub has no site")?;
+            let mut state = State::from_json(row.state.as_bytes())?;
             change(&mut state);
             db.put_site(
-                generation + 1,
+                row.generation + 1,
                 &serde_json::to_string(&state)?,
                 nett_hub::now(),
             )
@@ -548,8 +555,8 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         report.record("memory:nett-hub", memory(hub.id()));
     }
 
-    // Hub stops: the mesh keeps working, and changes cannot be pushed (signing and saving still
-    // work)
+    // Hub stops: the mesh keeps working, and a change waits for the Hub: the site lives there
+    // (design/hub.md section 4), so nothing changes on the computer either
     h.stop_hub();
     let reachable = ping(&ns_a, &b.mesh_ipv4.to_string());
     report.check(
@@ -557,14 +564,19 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         reachable.is_ok(),
         reachable.unwrap_or_else(|e| format!("{e:#}")),
     );
+    let before = std::fs::read(site.join(nett_site::dir::STATE_FILE))?;
     let refused = h.site_cmd(&["allow", &b.name, &a.name, "80/tcp", "--yes"]);
+    let unchanged = std::fs::read(site.join(nett_site::dir::STATE_FILE))? == before;
     report.check(
-        "hub-down:push-fails",
-        refused.is_err(),
-        refused.map_or_else(|e| format!("{e:#}"), |o| format!("unexpected success: {o}")),
+        "hub-down:change-refused",
+        refused.is_err() && unchanged,
+        refused.map_or_else(
+            |e| format!("{e:#}; the site here unchanged: {unchanged}"),
+            |o| format!("unexpected success: {o}"),
+        ),
     );
 
-    // Hub recovers: members reconnect, and the next push delivers both changes together
+    // Hub recovers: members reconnect, and a change made now reaches them
     h.start_hub()?;
     let catch_up = h.site_cmd(&["allow", &b.name, &a.name, "81/tcp", "--yes"]);
     report.record(
@@ -591,7 +603,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         report.check(
             &format!("hub-back:{}:same-as-site", node.name),
             same,
-            "both changes made while the Hub was down arrived",
+            "the change made after the Hub came back arrived",
         );
     }
 

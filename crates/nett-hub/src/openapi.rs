@@ -5,7 +5,7 @@
 
 use nett_proto::api::{
     Event, LinkRequest, LinkResponse, LivePeer, LiveSample, LiveStatus, MachineStatus, Problem,
-    PushResponse, StatusResponse,
+    PushRequest, PushResponse, SignerLinkResponse, SiteResponse, StatusResponse,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -14,11 +14,13 @@ use utoipa::{Modify, OpenApi};
 #[openapi(
     info(
         title = "nett Hub API",
-        description = "The API the signing tool `nett site` uses to link a site to its Hub, push it and read the machines' status (design/hub.md section 4). Errors are application/problem+json.",
+        description = "The API the signing tool `nett site` uses to link a site to its Hub, fetch and push it and read the machines' status (design/hub.md section 4). Errors are application/problem+json.",
         license(name = "MIT OR Apache-2.0"),
     ),
     paths(
         crate::api::link,
+        crate::api::signer_link,
+        crate::api::site,
         crate::api::push,
         crate::api::status,
         crate::api::updates,
@@ -27,14 +29,15 @@ use utoipa::{Modify, OpenApi};
         crate::gateway::connect,
     ),
     components(schemas(
-        LinkRequest, LinkResponse, PushResponse, StatusResponse, MachineStatus, Event, Problem,
-        LiveStatus, LiveSample, LivePeer,
+        LinkRequest, LinkResponse, SignerLinkResponse, SiteResponse, PushRequest, PushResponse,
+        StatusResponse, MachineStatus, Event, Problem, LiveStatus, LiveSample, LivePeer,
     )),
     modifiers(&OwnerToken),
 )]
 pub struct ApiDoc;
 
-/// The site's owner token, `nett_tok_…`, sent as a bearer token (design/auth.md section 6).
+/// A site token, `nett_tok_…`, sent as a bearer token (design/auth.md section 6): each signing
+/// computer has its own.
 struct OwnerToken;
 
 impl Modify for OwnerToken {
@@ -45,7 +48,9 @@ impl Modify for OwnerToken {
             SecurityScheme::Http(
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Bearer)
-                    .description(Some("The site's owner token from `nett site link`"))
+                    .description(Some(
+                        "A signing computer's site token from `nett site link`",
+                    ))
                     .build(),
             ),
         );

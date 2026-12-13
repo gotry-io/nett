@@ -1,5 +1,6 @@
-//! Site directory (design/site.md section 8): the recovery key `recovery.pk8`, the site state
-//! `state.json`, and, without a Hub, each machine's desired state `nodes/<machine>/desired.json`.
+//! Site directory (design/site.md section 8): the recovery key `recovery.pk8`, this computer's
+//! signing key `signer.pk8`, the site state `state.json` (with a Hub, this computer's copy, signed
+//! as `state.sig`), and, without a Hub, each machine's desired state `nodes/<machine>/desired.json`.
 //! The directory is `0700` and files are `0600`, written to a temporary file first and then
 //! published; only one modifying command runs at a time.
 
@@ -13,13 +14,19 @@ use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_mesh::config::{DESIRED_FILE, DesiredMeshDoc, MAX_DESIRED_BYTES, MeshPrefixes};
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
-use nett_trust::signing::RecoveryKeyPair;
+use nett_trust::signed::SignedPayload;
+use nett_trust::signing::{RecoveryKeyPair, SignerKey, SignerKeyPair};
 
 use crate::SiteError;
+use crate::signers::{SiteKey, find_by_key};
 use crate::state::State;
 
 pub const STATE_FILE: &str = "state.json";
+/// The signature of the copy in `state.json`, as the Hub holds it (design/hub.md section 4).
+pub const STATE_SIG_FILE: &str = "state.sig";
 pub const RECOVERY_FILE: &str = "recovery.pk8";
+/// This computer's signing key (ADR 0036).
+pub const SIGNER_FILE: &str = "signer.pk8";
 /// The private key the Hub's backups are sealed to (design/hub.md section 8.2).
 pub const BACKUP_FILE: &str = "backup.key";
 pub const NODES_DIR: &str = "nodes";
@@ -75,6 +82,7 @@ impl SiteDir {
             rp_id: rp_id.to_owned(),
             origin: origin.to_owned(),
             passkeys: vec![],
+            signers: vec![],
             recovery_key: recovery.doc(),
         };
         TrustAnchors::from_doc(&trust_anchors)
@@ -93,7 +101,7 @@ impl SiteDir {
         write_file(
             path,
             STATE_FILE,
-            &to_json(&state)?,
+            &site_bytes(&state)?,
             WriteMode::CreatePrivate,
         )?;
         Ok(())
@@ -107,6 +115,24 @@ impl SiteDir {
                 path.display()
             )));
         }
+        Self::lock(path)
+    }
+
+    /// Opens, and creates when missing, the directory of a computer that is to sign a site it does
+    /// not hold yet (design/site.md section 3.1).
+    pub fn open_for_signer(path: &Path) -> Result<Self, SiteError> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| SiteError::io(format!("creating {}", path.display()), e))?;
+        // Tightened even if the directory already exists: it is to hold a signing key
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| SiteError::io(format!("setting permissions of {}", path.display()), e))?;
+        Self::lock(path)
+    }
+
+    fn lock(path: &Path) -> Result<Self, SiteError> {
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -155,26 +181,133 @@ impl SiteDir {
         State::from_json(&bytes)
     }
 
+    /// Saves the site state of a site without a Hub.
     pub fn save(&self, state: &State) -> Result<(), SiteError> {
-        write_file(
+        self.save_copy(&site_bytes(state)?, None)
+    }
+
+    /// The bytes of `state.json` and the signature of them, when it is a copy of what the Hub holds.
+    pub fn load_copy(&self) -> Result<(Vec<u8>, Option<SignedPayload>), SiteError> {
+        let path = self.path.join(STATE_FILE);
+        let bytes = read_bounded(&path, MAX_DESIRED_BYTES)
+            .map_err(|e| SiteError::io(format!("reading {}", path.display()), e))?
+            .ok_or_else(|| SiteError::invalid(format!("{} does not exist", path.display())))?;
+        let sig = self.path.join(STATE_SIG_FILE);
+        let signature = read_bounded(&sig, 64 * 1024)
+            .map_err(|e| SiteError::io(format!("reading {}", sig.display()), e))?
+            .map(|b| serde_json::from_slice(&b))
+            .transpose()
+            .map_err(|e| SiteError::invalid(format!("{} is not valid: {e}", sig.display())))?;
+        Ok((bytes, signature))
+    }
+
+    /// The revision of the copy: the one its signature names, 0 without one.
+    pub fn copy_revision(&self) -> Result<u64, SiteError> {
+        match self.load_copy()? {
+            (bytes, Some(signature)) => Ok(crate::pushed::verify(&bytes, &signature)?.revision),
+            (_, None) => Ok(0),
+        }
+    }
+
+    /// Saves `bytes` as `state.json` and their signature as `state.sig`, or removes `state.sig`
+    /// when there is none. The signature is written last: until it is, an older one does not match
+    /// the new bytes, and the copy only counts as one without a revision.
+    pub fn save_copy(
+        &self,
+        bytes: &[u8],
+        signature: Option<&SignedPayload>,
+    ) -> Result<(), SiteError> {
+        State::from_json(bytes)?;
+        write_file(&self.path, STATE_FILE, bytes, WriteMode::Replace(0o600))?;
+        match signature {
+            Some(signature) => write_file(
+                &self.path,
+                STATE_SIG_FILE,
+                &serde_json::to_vec(signature).map_err(|e| SiteError::invalid(e.to_string()))?,
+                WriteMode::Replace(0o600),
+            ),
+            None => nett_core::file::remove(&self.path.join(STATE_SIG_FILE))
+                .map_err(|e| SiteError::io("removing state.sig", e)),
+        }
+    }
+
+    /// This computer's signing key, when it has one.
+    pub fn signer_key(&self) -> Result<Option<SignerKeyPair>, SiteError> {
+        let path = self.path.join(SIGNER_FILE);
+        let Some(pkcs8) = read_bounded(&path, 4096)
+            .map_err(|e| SiteError::io(format!("reading {}", path.display()), e))?
+            .map(zeroize::Zeroizing::new)
+        else {
+            return Ok(None);
+        };
+        SignerKeyPair::from_pkcs8(&pkcs8)
+            .map(Some)
+            .map_err(|e| SiteError::invalid(format!("{}: {e}", path.display())))
+    }
+
+    /// Creates this computer's signing key when it has none; returns the key and whether it was
+    /// created. A second command creating it at the same moment reads the first one's key.
+    pub fn ensure_signer_key(&self) -> Result<(SignerKeyPair, bool), SiteError> {
+        if let Some(key) = self.signer_key()? {
+            return Ok((key, false));
+        }
+        let key = SignerKeyPair::generate().map_err(SiteError::sign)?;
+        match write_file(
             &self.path,
-            STATE_FILE,
-            &to_json(state)?,
-            WriteMode::Replace(0o600),
-        )
+            SIGNER_FILE,
+            key.pkcs8(),
+            WriteMode::CreatePrivate,
+        ) {
+            Ok(()) => Ok((key, true)),
+            Err(_) if self.path.join(SIGNER_FILE).exists() => {
+                let key = self.signer_key()?.ok_or_else(|| {
+                    SiteError::invalid(format!("{SIGNER_FILE} disappeared while it was created"))
+                })?;
+                Ok((key, false))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The key this computer signs with for a site whose trust anchors are `anchors`: its own when
+    /// they name it, otherwise the recovery key (design/site.md section 7).
+    pub fn key(&self, anchors: &TrustAnchorsDoc) -> Result<SiteKey, SiteError> {
+        if let Some(key) = self.signer_key()?
+            && let Some(doc) = find_by_key(anchors, &key.public_key())
+        {
+            return Ok(SiteKey::Signer(SignerKey {
+                id: doc.id.clone(),
+                key,
+            }));
+        }
+        if self.path.join(RECOVERY_FILE).exists() {
+            return self.recovery().map(SiteKey::Recovery);
+        }
+        Err(SiteError::invalid(format!(
+            "{} holds neither a signing key the site names nor its recovery key, so this computer \
+             cannot sign; `nett site signer key` starts adding it",
+            self.path.display()
+        )))
     }
 
     /// Recovery key: read only when signing, cleared from memory right after use.
     pub fn recovery(&self) -> Result<RecoveryKeyPair, SiteError> {
-        let path = self.path.join(RECOVERY_FILE);
-        let pkcs8 = zeroize::Zeroizing::new(
-            read_bounded(&path, 4096)
-                .map_err(|e| SiteError::io(format!("reading {}", path.display()), e))?
-                .ok_or_else(|| SiteError::invalid(format!("{} does not exist", path.display())))?,
-        );
-        RecoveryKeyPair::from_pkcs8(&pkcs8).map_err(SiteError::sign)
+        recovery_at(&self.path.join(RECOVERY_FILE))
     }
+}
 
+/// The recovery key in `path`: `recovery.pk8` of a site directory or an offline copy of it.
+pub fn recovery_at(path: &Path) -> Result<RecoveryKeyPair, SiteError> {
+    let pkcs8 = zeroize::Zeroizing::new(
+        read_bounded(path, 4096)
+            .map_err(|e| SiteError::io(format!("reading {}", path.display()), e))?
+            .ok_or_else(|| SiteError::invalid(format!("{} does not exist", path.display())))?,
+    );
+    RecoveryKeyPair::from_pkcs8(&pkcs8)
+        .map_err(|e| SiteError::invalid(format!("{}: {e}", path.display())))
+}
+
+impl SiteDir {
     /// Makes sure the site has a backup key (design/hub.md section 8.2): creates `backup.key` when there
     /// is none, and records its public key in the site state. Returns whether it was created.
     pub fn ensure_backup_key(&self, state: &mut State) -> Result<bool, SiteError> {
@@ -248,7 +381,8 @@ impl SiteDir {
     }
 }
 
-fn to_json(state: &State) -> Result<Vec<u8>, SiteError> {
+/// The bytes of the site state as `state.json` holds them and the Hub receives them.
+pub fn site_bytes(state: &State) -> Result<Vec<u8>, SiteError> {
     let mut bytes =
         serde_json::to_vec_pretty(state).map_err(|e| SiteError::invalid(e.to_string()))?;
     bytes.push(b'\n');
@@ -344,6 +478,11 @@ fn id_parts() -> Result<(u64, [u8; 10]), SiteError> {
 pub fn new_node_id() -> Result<nett_core::id::NodeId, SiteError> {
     let (ms, r) = id_parts()?;
     Ok(nett_core::id::NodeId::from_parts(ms, r))
+}
+
+pub fn new_signer_id() -> Result<nett_core::id::SignerId, SiteError> {
+    let (ms, r) = id_parts()?;
+    Ok(nett_core::id::SignerId::from_parts(ms, r))
 }
 
 /// IDs of a new device and its credential.

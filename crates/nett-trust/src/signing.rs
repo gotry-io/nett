@@ -1,9 +1,10 @@
-//! Generating signatures (`signing` feature): the signing tool signs with the recovery key, and a
+//! Generating signatures (`signing` feature): the signing tool signs with its signing key or the
+//! recovery key, and a
 //! new machine signs the admission proof at enrollment with the enrollment private key from the
 //! token; lab tools and tests use them to construct material. The mesh only verifies
 //! signatures.
 
-use nett_core::id::PasskeyId;
+use nett_core::id::{PasskeyId, SignerId};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair,
@@ -12,7 +13,7 @@ use ring::signature::{
 use zeroize::Zeroizing;
 
 use crate::admission::{AdmissionProof, AdmissionProofDoc};
-use crate::anchors::{PasskeyDoc, RecoveryKeyDoc};
+use crate::anchors::{PasskeyDoc, RecoveryKeyDoc, TrustAnchorsDoc};
 use crate::canonical::CanonicalError;
 use crate::encoding::{Sha256Digest, encode_b64};
 use crate::keys::{Algorithm, Ed25519PublicKey};
@@ -31,6 +32,44 @@ pub enum SigningError {
 impl From<ring::error::Unspecified> for SigningError {
     fn from(_: ring::error::Unspecified) -> Self {
         Self::Crypto
+    }
+}
+
+/// A key that signs artifacts on the user's computer: the recovery key or a signing computer's key
+/// (ADR 0036).
+pub trait PayloadSigner {
+    fn sign_payload(&self, payload: Vec<u8>) -> Result<SignedPayload, SigningError>;
+    /// Whether `anchors` names this key, so that nodes accept what it signs.
+    fn named_in(&self, anchors: &TrustAnchorsDoc) -> bool;
+}
+
+impl PayloadSigner for RecoveryKeyPair {
+    fn sign_payload(&self, payload: Vec<u8>) -> Result<SignedPayload, SigningError> {
+        self.sign(payload)
+    }
+
+    fn named_in(&self, anchors: &TrustAnchorsDoc) -> bool {
+        self.doc() == anchors.recovery_key
+    }
+}
+
+/// A signing computer's key together with its ID in the trust anchors.
+pub struct SignerKey {
+    pub id: SignerId,
+    pub key: SignerKeyPair,
+}
+
+impl PayloadSigner for SignerKey {
+    fn sign_payload(&self, payload: Vec<u8>) -> Result<SignedPayload, SigningError> {
+        self.key.sign(&self.id, payload)
+    }
+
+    fn named_in(&self, anchors: &TrustAnchorsDoc) -> bool {
+        let public_key = self.key.public_key();
+        anchors
+            .signers
+            .iter()
+            .any(|s| s.id == self.id && s.public_key == public_key)
     }
 }
 
@@ -84,6 +123,55 @@ impl RecoveryKeyPair {
 enum PasskeyInner {
     Es256(EcdsaKeyPair),
     EdDsa(Ed25519KeyPair),
+}
+
+/// A signing computer's key (ADR 0036): ECDSA P-256 like the recovery key, with the same
+/// signature format, created on that computer and kept there.
+pub struct SignerKeyPair {
+    pkcs8: Zeroizing<Vec<u8>>,
+    key: EcdsaKeyPair,
+}
+
+impl SignerKeyPair {
+    pub fn generate() -> Result<Self, SigningError> {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)?;
+        Self::from_pkcs8(pkcs8.as_ref())
+    }
+
+    pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, SigningError> {
+        let key = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8,
+            &SystemRandom::new(),
+        )
+        .map_err(|_| SigningError::KeyFormat)?;
+        Ok(Self {
+            pkcs8: Zeroizing::new(pkcs8.to_vec()),
+            key,
+        })
+    }
+
+    pub fn pkcs8(&self) -> &[u8] {
+        &self.pkcs8
+    }
+
+    /// The uncompressed SEC1 point, as the trust anchor list writes it.
+    pub fn public_key(&self) -> String {
+        encode_b64(self.key.public_key().as_ref())
+    }
+
+    pub fn sign(&self, id: &SignerId, payload: Vec<u8>) -> Result<SignedPayload, SigningError> {
+        let sig = self.key.sign(&SystemRandom::new(), &payload)?;
+        let signature: [u8; 64] = sig.as_ref().try_into().map_err(|_| SigningError::Crypto)?;
+        Ok(SignedPayload {
+            payload,
+            signature: PayloadSignature::Signer {
+                signer_id: id.clone(),
+                signature,
+            },
+        })
+    }
 }
 
 /// A simulated passkey: generates assertions in the WebAuthn format, used to test the verification

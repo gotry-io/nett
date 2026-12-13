@@ -1,27 +1,27 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT generation, state FROM site WHERE id = 1",
+  "query": "SELECT url, trust_anchors FROM hub WHERE id = 1",
   "describe": {
     "columns": [
       {
-        "name": "generation",
+        "name": "url",
         "ordinal": 0,
-        "type_info": "Integer",
+        "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "site",
-            "name": "generation"
+            "table": "hub",
+            "name": "url"
           }
         }
       },
       {
-        "name": "state",
+        "name": "trust_anchors",
         "ordinal": 1,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "site",
-            "name": "state"
+            "table": "hub",
+            "name": "trust_anchors"
           }
         }
       }
@@ -31,8 +31,8 @@
     },
     "nullable": [
       false,
-      false
+      true
     ]
   },
-  "hash": "05f7d256ad0d389af6aa00d5f2cbf194fef3f860232746a3b51206f57523d538"
+  "hash": "2018a6d3b3afc827ba6eeab03cc3cd9c7dc44ac4e121639a77844dde7bc951c6"
 }

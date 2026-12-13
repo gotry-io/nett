@@ -3,7 +3,8 @@
 //!
 //! - Revocations are applied first, then new admission material; revocation is permanent
 //!   (design/auth.md section 10.4);
-//! - Members are removed only by revocation; a member missing from the desired state is not treated as
+//! - Members are removed by revocation, or when no key in a new trust anchor list signed their node
+//!   policy (design/auth.md section 11.2); a member missing from the desired state is not treated as
 //!   revoked;
 //! - Versions only increase; material identical to what is in effect is idempotent; after a restart,
 //!   the version in the trust store is the baseline (design/mesh.md section 4.2);
@@ -17,6 +18,7 @@ use std::net::IpAddr;
 
 use nett_core::id::{CredentialId, NodeId};
 use nett_trust::admission::{AppliedMembers, AppliedRecord, Member, VersionCheck, admit};
+use nett_trust::anchors::TrustAnchors;
 use nett_trust::encoding::Timestamp;
 use nett_trust::revocation::{Revocation, Revocations};
 
@@ -186,6 +188,29 @@ impl MemberSet {
             });
             self.members.insert(member.node_id.clone(), member);
         }
+    }
+
+    /// After a trust anchor update: removes the members whose node policy no key in `anchors`
+    /// signed, and returns them. The same desired state then admits the ones signed again.
+    pub fn retain_trusted(
+        &mut self,
+        anchors: &TrustAnchors,
+        events: &mut impl EventSink,
+    ) -> Vec<NodeId> {
+        let dropped: Vec<NodeId> = self
+            .members
+            .values()
+            .filter(|m| !m.signer.named_in(anchors))
+            .map(|m| m.node_id.clone())
+            .collect();
+        for node_id in &dropped {
+            self.members.remove(node_id);
+            self.applied.remove(node_id);
+            events.emit(Event::MemberRemoved {
+                node_id: node_id.clone(),
+            });
+        }
+        dropped
     }
 
     fn conflict(&self, member: &Member) -> Option<&NodeId> {

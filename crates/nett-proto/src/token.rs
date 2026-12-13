@@ -2,7 +2,8 @@
 //! followed by base64url-encoded JSON.
 //!
 //! - Link code `nett_lnk_…`: the Hub address, the Hub identity public key, a one-time random
-//!   secret, and, when the Hub is self-signed, the certificate fingerprint;
+//!   secret, when the Hub is self-signed the certificate fingerprint, and for another signing
+//!   computer the fingerprint of the trust anchor list that names it;
 //! - Join token `nett_enr_…`: the Hub address, the Hub identity public key, the node ID, and the
 //!   fingerprint of the trust anchor list. The one used by a machine that is already a member holds
 //!   no secrets, and the machine connects to the Hub with its own identity key; the one used by a
@@ -91,6 +92,10 @@ pub struct LinkCode {
     pub secret: Bytes32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_fingerprint: Option<Bytes32>,
+    /// For another signing computer (design/hub.md section 3.1): the 128-bit fingerprint of the
+    /// trust anchor list that names it (auth.md section 10.5), base64url.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<String>,
 }
 
 impl fmt::Debug for LinkCode {
@@ -174,6 +179,7 @@ mod tests {
             hub_key: Bytes32([7; 32]),
             secret: Bytes32([9; 32]),
             tls_fingerprint: None,
+            anchors: Some("AAAAAAAAAAAAAAAAAAAAAA".into()),
         };
         let text = link.encode();
         assert!(text.starts_with("nett_lnk_"));
@@ -204,10 +210,11 @@ mod tests {
             hub_key: Bytes32([7; 32]),
             secret,
             tls_fingerprint: None,
+            anchors: None,
         };
         let request = LinkRequest {
             secret,
-            trust_anchors: serde_json::json!([]),
+            trust_anchors: Some(serde_json::json!([])),
         };
         let response = LinkResponse {
             token: "nett_tok_00_sample".into(),

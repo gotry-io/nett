@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE hub SET link_secret_hash = NULL, link_expires_at = NULL, trust_anchors = ?3\n             WHERE id = 1 AND link_secret_hash = ?1 AND link_expires_at > ?2\n                 AND trust_anchors IS NULL AND link_signer IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "b821778f64508743e5e259ed699bf03eb413e9020cd8004507ac9cd08a7d3a49"
+}

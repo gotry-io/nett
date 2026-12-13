@@ -9,24 +9,28 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_mesh::status::{
     CandidateStateDoc, PathKindDoc, PeerRole, PeerState, PeerStatus, StatusDoc,
 };
-use nett_node::http::{Target, call};
+use nett_node::http::{HttpError, Target, call};
 use nett_proto::api::{
     BackupStatus, EVENTS_PATH, Event, LINK_PATH, LinkRequest, LinkResponse, MachineStatus,
-    PushResponse, SITE_PATH, STATUS_PATH, StatusResponse, UPDATES_PATH,
+    PushRequest, PushResponse, SITE_PATH, STATUS_PATH, SignerLinkResponse, SiteResponse,
+    StatusResponse, UPDATES_PATH,
 };
 use nett_proto::token::{Bytes32, Enroll, JoinToken, LinkCode, Secret32};
 use nett_site::changes::path_kind;
 use nett_site::compose::connections;
-use nett_site::dir::SiteDir;
+use nett_site::dir::{SiteDir, site_bytes};
+use nett_site::pushed;
 use nett_site::state::State;
 use nett_site::updates::Updates;
 use nett_trust::encoding::Timestamp;
+use nett_trust::signed::SignedPayload;
+use nett_trust::signing::PayloadSigner;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{key_values, table};
@@ -52,8 +56,8 @@ pub struct SiteHub {
     pub hub_key: Bytes32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_fingerprint: Option<Bytes32>,
-    /// The site's owner token: can push signed artifacts, cannot approve any change that raises
-    /// privileges (hard rule 3).
+    /// This computer's site token: can push signed artifacts, cannot approve any change that
+    /// raises privileges (hard rule 3).
     pub token: String,
 }
 
@@ -112,9 +116,13 @@ pub(crate) fn rules_text(state: &State) -> String {
     )
 }
 
-/// `nett site link <link code>` (design/hub.md section 3.1).
+/// `nett site link <link code>` (design/hub.md section 3.1): links the site from the computer
+/// that holds it, or, with a code `nett site signer add` printed, another signing computer.
 pub fn link(dir: &Path, code: &str) -> anyhow::Result<()> {
     let code = LinkCode::decode(code)?;
+    if code.anchors.is_some() {
+        return link_signer(dir, code);
+    }
     let site = SiteDir::open(dir)?;
     let mut state = site.load()?;
     // The Hub seals its backups to this key; the private half stays in the site directory
@@ -137,7 +145,7 @@ pub fn link(dir: &Path, code: &str) -> anyhow::Result<()> {
     };
     let body = serde_json::to_vec(&LinkRequest {
         secret: code.secret,
-        trust_anchors: serde_json::to_value(&state.trust_anchors)?,
+        trust_anchors: Some(serde_json::to_value(&state.trust_anchors)?),
     })?;
     let reply: LinkResponse = request(&target, "POST", LINK_PATH, None, Some(body))?;
     let hub = SiteHub {
@@ -147,7 +155,9 @@ pub fn link(dir: &Path, code: &str) -> anyhow::Result<()> {
         token: reply.token,
     };
     hub.save(dir)?;
-    push(&hub, &state)?;
+    // A newly linked Hub holds no site: this one is its first revision
+    let key = site.key(&state.trust_anchors)?;
+    push_revision(&hub, &site, &state, &key, 1)?;
     outln!(
         "Linked to {}. Pushed {} machines, {}.\nConnect each existing machine with `nett site invite <name>`.",
         hub.url,
@@ -157,15 +167,225 @@ pub fn link(dir: &Path, code: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn push(hub: &SiteHub, state: &State) -> anyhow::Result<u64> {
-    let reply: PushResponse = request(
+/// `nett site link` on another signing computer (design/hub.md section 3.1): proves itself with
+/// the secret, fetches the site, and keeps it only when its trust anchor list has the fingerprint
+/// the code names, holds this computer's key, and a key in it signed the site state.
+fn link_signer(dir: &Path, code: LinkCode) -> anyhow::Result<()> {
+    let site = SiteDir::open_for_signer(dir)?;
+    let key = site.signer_key()?.with_context(|| {
+        format!(
+            "{} holds no signing key; this code is for the computer whose key `nett site signer \
+             add` added",
+            dir.display()
+        )
+    })?;
+    if dir.join(nett_site::dir::STATE_FILE).exists() {
+        bail!(
+            "{} already holds a site; link another signing computer from an empty site directory \
+             (--dir)",
+            dir.display()
+        );
+    }
+    let target = Target {
+        url: code.url.clone(),
+        tls_fingerprint: code.tls_fingerprint.map(|f| f.0),
+    };
+    let body = serde_json::to_vec(&LinkRequest {
+        secret: code.secret,
+        trust_anchors: None,
+    })?;
+    let reply: LinkResponse = request(&target, "POST", LINK_PATH, None, Some(body))?;
+    let hub = SiteHub {
+        url: code.url,
+        hub_key: code.hub_key,
+        tls_fingerprint: code.tls_fingerprint,
+        token: reply.token,
+    };
+    let fetched: SiteResponse = request(&hub.target(), "GET", SITE_PATH, Some(&hub.token), None)?;
+    let (Some(text), Some(signature)) = (fetched.state, fetched.signature) else {
+        bail!("the Hub holds no signed site yet");
+    };
+    let signature: SignedPayload =
+        serde_json::from_value(signature).context("the site's signature is not valid")?;
+    let verified = pushed::verify(text.as_bytes(), &signature)?;
+    let anchors = &verified.state.trust_anchors;
+    let fingerprint = anchors
+        .token_fingerprint()
+        .map_err(|e| anyhow::anyhow!("the site's trust anchors: {e}"))?;
+    ensure!(
+        code.anchors.as_deref() == Some(fingerprint.as_str()),
+        "the Hub's trust anchors are not the ones the link code names; ask for a new code with \
+         `nett site signer link <name>` on a computer that signs the site"
+    );
+    let me = nett_site::signers::find_by_key(anchors, &key.public_key())
+        .context("the site's trust anchors do not name this computer's key")?;
+    let name = me.name.clone();
+    site.save_copy(text.as_bytes(), Some(&signature))?;
+    hub.save(dir)?;
+    outln!(
+        "Linked to {} as signing computer {name}. The site has {} machines, {}.",
+        hub.url,
+        verified.state.machines.len(),
+        rules_text(&verified.state)
+    );
+    Ok(())
+}
+
+/// The push the Hub refused because another computer pushed since this one fetched the site.
+#[derive(Debug)]
+pub struct SiteChanged(String);
+
+impl std::fmt::Display for SiteChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another computer changed the site since this command fetched it, so nothing was \
+             changed; run the command again ({})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SiteChanged {}
+
+/// Brings this computer's copy of the site up to the one the Hub holds (design/hub.md section 4),
+/// taking only a site signed by a key in trust anchors that follow from the ones the copy holds.
+/// A Hub restored from a backup behind the copy keeps the copy; a Hub without a signed site (from a
+/// release before signatures, or none yet) gets the copy as its next push, revision 1.
+pub fn fetch_site(hub: &SiteHub, site: &SiteDir) -> anyhow::Result<()> {
+    let (bytes, signature) = site.load_copy()?;
+    let copy = State::from_json(&bytes)?;
+    let copy_revision = site.copy_revision()?;
+    let reply: SiteResponse = match request(&hub.target(), "GET", SITE_PATH, Some(&hub.token), None)
+    {
+        Ok(reply) => reply,
+        // A Hub of the release before signatures has no site to give
+        Err(e) if status_of(&e) == Some(405) => SiteResponse {
+            state: None,
+            signature: None,
+            revision: 0,
+            restored: false,
+        },
+        Err(e) => return Err(e),
+    };
+    let (Some(text), Some(theirs)) = (reply.state, reply.signature) else {
+        if signature.is_some() {
+            site.save_copy(&bytes, None)?;
+        }
+        return Ok(());
+    };
+    if reply.restored && copy_revision > reply.revision {
+        return Ok(());
+    }
+    if reply.revision < copy_revision {
+        bail!(
+            "the Hub holds revision {} of the site, behind the copy here at revision \
+             {copy_revision}; a Hub rebuilt from a backup is restored with `nett-hub restore`, \
+             which lets the copy go on",
+            reply.revision
+        );
+    }
+    if reply.revision == copy_revision && text.as_bytes() == bytes {
+        return Ok(());
+    }
+    let theirs: SignedPayload =
+        serde_json::from_value(theirs).context("the Hub's site signature is not valid")?;
+    let verified = pushed::verify(text.as_bytes(), &theirs).context("the site from the Hub")?;
+    ensure!(
+        verified.revision == reply.revision,
+        "the site from the Hub is signed as revision {}, not {}",
+        verified.revision,
+        reply.revision
+    );
+    pushed::follows(&copy.trust_anchors, &verified.state).context("the site from the Hub")?;
+    site.save_copy(text.as_bytes(), Some(&theirs))?;
+    Ok(())
+}
+
+/// The HTTP status of a failed Hub request.
+fn status_of(e: &anyhow::Error) -> Option<u16> {
+    match e.downcast_ref::<HttpError>() {
+        Some(HttpError::Status { status, .. }) => Some(*status),
+        _ => None,
+    }
+}
+
+/// Whether a request failed at the Hub or on the way to it, rather than in what it brought back.
+pub fn hub_failed(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<HttpError>().is_some()
+}
+
+/// Pushes `state` as the revision after this computer's copy, signed with `key`, and makes it the
+/// copy once the Hub takes it. Returns the generation.
+pub fn push(
+    hub: &SiteHub,
+    site: &SiteDir,
+    state: &State,
+    key: &(impl PayloadSigner + ?Sized),
+) -> anyhow::Result<u64> {
+    push_revision(hub, site, state, key, site.copy_revision()? + 1)
+}
+
+fn push_revision(
+    hub: &SiteHub,
+    site: &SiteDir,
+    state: &State,
+    key: &(impl PayloadSigner + ?Sized),
+    revision: u64,
+) -> anyhow::Result<u64> {
+    let bytes = site_bytes(state)?;
+    let signature = pushed::sign(&bytes, revision, key)?;
+    let body = PushRequest {
+        state: String::from_utf8(bytes.clone()).context("the site state is not UTF-8")?,
+        signature: serde_json::to_value(&signature)?,
+    };
+    let sent = request::<PushResponse>(
         &hub.target(),
         "PUT",
         SITE_PATH,
         Some(&hub.token),
-        Some(serde_json::to_vec(state)?),
-    )?;
+        Some(serde_json::to_vec(&body)?),
+    );
+    let reply = match sent {
+        Ok(reply) => reply,
+        Err(e) if status_of(&e) == Some(412) => {
+            return Err(SiteChanged(format!("{e:#}")).into());
+        }
+        // A Hub of the release before signatures takes the state alone, which it can only while
+        // the site has no signing computers
+        Err(e) if status_of(&e) == Some(400) && state.trust_anchors.signers.is_empty() => {
+            let reply: PushResponse = request(
+                &hub.target(),
+                "PUT",
+                SITE_PATH,
+                Some(&hub.token),
+                Some(serde_json::to_vec(state)?),
+            )?;
+            site.save_copy(&bytes, None)?;
+            return Ok(reply.generation);
+        }
+        Err(e) => return Err(e),
+    };
+    site.save_copy(&bytes, Some(&signature))?;
     Ok(reply.generation)
+}
+
+/// A link code for another signing computer (design/hub.md section 3.1).
+pub fn signer_link_code(hub: &SiteHub, state: &State, signer: &str) -> anyhow::Result<String> {
+    let path = nett_proto::api::signer_link_path(signer);
+    let reply: SignerLinkResponse = request(&hub.target(), "POST", &path, Some(&hub.token), None)?;
+    let anchors = state
+        .trust_anchors
+        .token_fingerprint()
+        .map_err(|e| anyhow::anyhow!("the site's trust anchors: {e}"))?;
+    Ok(LinkCode {
+        url: hub.url.clone(),
+        hub_key: hub.hub_key,
+        secret: reply.secret,
+        tls_fingerprint: hub.tls_fingerprint,
+        anchors: Some(anchors),
+    }
+    .encode())
 }
 
 /// What happened on the Hub side that the site has not fetched yet (design/hub.md section 4).
@@ -300,11 +520,15 @@ fn outcome(m: &MachineStatus, generation: u64) -> Outcome {
     }
 }
 
-/// After a push, waits for the machines to confirm, at most 10 seconds (design/hub.md section 3.2).
+/// After a push, waits for the machines to confirm generation `generation`, at most 10 seconds
+/// (design/hub.md section 3.2).
 /// Returns the Hub's status, and whether any machine rejected it or still has a problem after
 /// applying it.
-pub fn push_and_wait(hub: &SiteHub, state: &State) -> anyhow::Result<(StatusResponse, bool)> {
-    let generation = push(hub, state)?;
+pub fn wait(
+    hub: &SiteHub,
+    state: &State,
+    generation: u64,
+) -> anyhow::Result<(StatusResponse, bool)> {
     let deadline = Instant::now() + WAIT_APPLIED;
     let wanted = |s: &StatusResponse| {
         s.machines

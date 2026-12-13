@@ -21,3 +21,4 @@ pub mod revocation;
 pub mod signed;
 #[cfg(any(test, feature = "signing"))]
 pub mod signing;
+pub mod update;

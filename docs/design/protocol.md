@@ -138,7 +138,6 @@ A fatal error (such as a revoked node or a refused enrollment) is sent and then 
 | | Both | `PathSwitch` | When both sides are `dial-only` and the current tunnel is unavailable, relays "switch to a given relay" and its confirmation through the Hub, and a member that restarted tells its peers (`mesh.md` section 8.4): node → Hub names the peer it is for, Hub → node the peer it came from, and carries the mesh's message (at most 64 bytes), authenticated end to end with a key only the two members can derive. The Hub passes it on only between two members that the site connects (site.md section 6) and only to a node that is connected at the time; it is not queued, and the two meshes resend |
 | Upgrades | node → Hub | `ProgramFetch` | Asks for the program of a release, by version and target; sent when the `release` partition names a higher version for this machine's target (release.md section 7, ADR 0025) |
 | | Hub → node | `ProgramPart` | The program from start to end, in parts of at most 48 KiB, each with its offset and the program's size, sent in order as the connection takes them; `Error` with `NOT_FOUND` when the Hub does not hold that program. One fetch per session at a time; a node whose session breaks fetches the program again |
-| Recovery | node → Hub | `ArtifactSync` | After the Hub is restored from a backup, the node sends back the signed artifacts and revocations in effect (section 6.4) |
 
 ## 6. Desired state
 
@@ -173,14 +172,11 @@ The desired state is organized in partitions, each versioned independently:
 
 ### 6.4 After the Hub is restored from a backup
 
-A backup always lags behind the nodes: a node may already have applied a higher generation, higher-versioned signed artifacts, or received newer revocations. A restored Hub must not require nodes to go backwards. While the site directory on the user's computer holds the whole site (hub.md section 4), the push that follows a restore brings back everything signed since the backup (hub.md section 8.2); nodes accept artifacts by signature and version, never by generation, so the restored Hub's generations may start lower than before. Once the site state lives only on the Hub (H5 in hub.md section 9), the nodes send it back instead:
+A backup always lags behind the nodes: a node may already have applied a higher generation, higher-versioned signed artifacts, or received newer revocations. A restored Hub must not require nodes to go backwards:
 
-- The Hub first enters the **recovery state**: it only collects and does not deliver desired state;
-- When a node connects, it reports `applied_generation` in `Hello` and sends back the signed artifacts in effect, the trust anchor update chain, revocations, and local narrowing through `ArtifactSync`. Signed artifacts carry the user's signature, so the Hub verifies them and fills in the database without the user approving again; revocations and narrowing never needed a signature, so the Hub merges them directly (they can only make privileges smaller);
-- It completes in batches and does not wait indefinitely for all nodes: the console shows which nodes have not yet sent back their data, and the user can end the recovery state; nodes that connect afterwards first send back and reconcile, and then receive changes;
-- After reconciliation, the Hub advances each node's generation above the value it reported and then delivers a full snapshot; members remove a peer only because of a revocation, and a member missing from the snapshot is not removed;
-- For a node that enrolled after the backup was taken, the restored Hub does not know its identity key and the node must enroll again; before re-enrolling, remove the old identity in the console (delivering a revocation), otherwise the other members keep its admission;
-- Content without signatures (hostnames, etc.) follows the restored Hub;
+- The signing computers' copies of the site bring back everything signed since the backup (hub.md sections 4 and 8.2), and nodes accept artifacts by signature and version, never by generation, so the restored Hub's generations may start lower than before, and its first desired state for each node is a full snapshot;
+- Members remove a peer only because of a revocation: a member missing from the snapshot is not removed;
+- A node that enrolled after the backup was taken is not known to the restored Hub; `nett site invite` reconnects it (hub.md section 8.2);
 - When the Hub identity key is replaced, a backup is generated immediately (`auth.md` section 8.3): earlier backups contain the old key, and a Hub restored from them cannot handshake with nodes;
 - M1 acceptance uses a backup that lags behind the node state (roadmap.md).
 
@@ -270,7 +266,7 @@ Everything in this document is implemented in M1:
 |---|---|
 | Session: handshake, keepalive, reconnection, errors, version negotiation | M1 |
 | Enrollment (admission proof), `Leave` | M1 |
-| Backup pull (`BackupFetch`); reconciliation after restoring from a backup (`ArtifactSync`) | M1 |
+| Backup pull (`BackupFetch`) | M1 |
 | Desired state: `trust`, `policy`, `hub_endpoints`, `release`, `mesh` | M1 |
 | Inventory (platform, capabilities, addresses), module status, events | M1 |
 | Tasks (`node.*` actions, mesh actions); upgrades via the `release` partition | M1 |

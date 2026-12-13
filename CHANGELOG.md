@@ -8,6 +8,19 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   relay as the path, where it showed `direct (obfs)` with the relay's address.
 - `nett status` names the peers that measure and choose the path with this machine, whose RTT and
   LOSS it shows as `-`.
+- Several computers can sign a site that has a Hub, each with a key of its own (ADR 0036). On the
+  new computer `nett site signer key` prints its key line; on a computer that holds the recovery
+  key `nett site signer add <name> <key>` adds it and prints a link code, which
+  `nett site link <code>` takes on the new computer. `nett site signer remove <name>` ends that
+  key and its Hub token, and signs again with the recovery key what it signed; `nett site signers`
+  lists them. Only the recovery key changes the list, and `--recovery <file>` names a copy of it
+  kept elsewhere. Every machine needs this version before the first signing computer is added,
+  which `nett site signer add` checks.
+- With a Hub, the site lives on the Hub: a change is pushed before the computer writes it, so a
+  change made while the Hub is unreachable is refused and nothing changes on the computer. When
+  another computer changed the site meanwhile, the command starts again from the Hub's site and
+  asks again. Each push is signed and numbered, and the computer keeps a copy of the site, which
+  the Hub takes back after it is rebuilt from an older backup.
 
 ## [0.14.1] - 2026-12-13
 

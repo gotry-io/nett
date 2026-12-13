@@ -45,10 +45,44 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site status` | List all machines; with a Hub, adds each one's online status and the path between each pair of machines (hub.md section 3.4) |
 | `nett site top` | All machines and the links between them, live through the Hub: state, path, traffic rates, round-trip time and loss, every 2 seconds (top.md) |
 | `nett site link` | Link with the Hub (hub.md section 3.1) |
+| `nett site signer key` | On a computer that is to sign: create its signing key and print the line that adds it (section 3.1) |
+| `nett site signer add <name> [<key>]` | Add a signing computer, this one when no key is given; needs the recovery key (section 3.1) |
+| `nett site signer remove <name>` | Remove a signing computer; needs the recovery key (section 3.1) |
+| `nett site signer link <name>` | A new link code for a signing computer that has not linked yet (section 3.1) |
+| `nett site signers` | List the signing computers |
 
 - Run only on the computer that holds the site, as an ordinary user, without `sudo`; the site directory defaults to `$XDG_CONFIG_HOME/nett` (`~/.config/nett` when unset), and `--dir` can place it elsewhere;
-- Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `alias`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
-- Viewing commands (`rules`, `status`, `aliases`, `devices`) output the full content with `--json`.
+- Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `alias`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`, `signer add`, `signer remove`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
+- Viewing commands (`rules`, `status`, `aliases`, `devices`, `signers`) output the full content with `--json`.
+
+### 3.1 Signing computers
+
+With a Hub, more than one computer can sign the site, each with a key of its own (ADR 0036): one where the user works and a laptop, for example. Losing one is then a removal, and no machine leaves the network.
+
+```
+# On the new computer
+$ nett site signer key
+Created this computer's signing key in ~/.config/nett/signer.pk8.
+On a computer that holds the site's recovery key, run:
+  nett site signer add <name> nett_sgk_…
+
+# On the computer that holds the recovery key
+$ nett site signer add laptop nett_sgk_…
+Trust anchors v1 -> v2:
+  + signer laptop (sgn_01JF…)
+Sign with the recovery key and push? [y/N] y
+Pushed. 6 of 6 machines applied.
+On laptop, run within 1 hour (once):
+  nett site link nett_lnk_…
+```
+
+- `signer key` creates `signer.pk8` in the site directory when it has none, and prints the line again when it has. The key is an ES256 key that never leaves the computer; the line holds its public key;
+- `signer add <name> <key>` adds the computer the line belongs to; without a key it adds this computer, creating its key first, after which this computer signs with it and the recovery key is needed only to add or remove a computer, so it can move offline. The name follows the rules for machine names and is unique among signers, at most 16 of them; signers are not machines and do not share their names;
+- `signer remove <name>` removes a signing computer, this one included. The listing names every artifact it signed: they are signed again with the recovery key and a higher version and delivered with the update, every machine stops counting what only the removed key signed, and the Hub deletes the removed computer's token (auth.md section 11.2). A computer that removes itself keeps its token, as the one that holds the recovery key, and signs with that key again;
+- `signer link <name>` prints a new link code for a signing computer whose code expired before it linked; a signer that has linked gets no second one (hub.md section 3.1);
+- Both change the trust anchor list, so they sign with the recovery key: `recovery.pk8` in the site directory, or the file `--recovery` names, such as an offline copy. Before the first signer is added, the Hub and every machine run a release that knows signers (ADR 0036); `signer add` refuses otherwise and names the machines to upgrade;
+- `nett site signers` lists each signer's name, ID and whether it is this computer, and whether this computer holds the recovery key;
+- Signing computers need a Hub, which holds the site state they share (hub.md section 4); without one, the site has one computer (local-signing.md).
 
 ## 4. Machines
 
@@ -195,15 +229,16 @@ When the desired state is composed (with a Hub, the Hub composes it with the sam
 
 ## 7. Changing, signing and delivery
 
-Each modifying command: read the site state → compute the state after the change and validate → list the changes → confirm → sign → deliver → save the site state.
+Each modifying command: read the site state → compute the state after the change and validate → list the changes → confirm → sign → deliver → save the site state. With a Hub the site state is read from the Hub, verified against the signature of the computer that pushed it (hub.md section 4), and saved as this computer's copy after the push.
 
 - **What is listed is what is signed**: the addresses and ports after selector expansion, the artifact version changes, the connections and members added or removed, and what the Hub learned about a machine (its public addresses, WireGuard port, LAN addresses and relay certificate), which the other machines' candidates are built from; widened items are marked with `+`, narrowed ones with `-`, and other changes with `~`;
 - **Signing**: artifacts whose content changed get their version incremented by one and are re-signed; unchanged ones keep their original signature, which nodes treat as idempotent (auth.md section 10.2); a member's signed node policy less than 7 days from expiry is re-signed with a new version (local-signing.md section 5). The node policy of a machine waiting to join is signed again only when it changes: its token lasts 30 minutes, and `invite` signs a new policy for the new token's key (hub.md section 3.3). Tailscale likewise replaces an expired auth key with a new one and renews none (its auth keys page, as validated on 2026-06-30);
 - **Narrowing**: removing a machine generates an identity revocation (auth.md section 10.4); deleting a rule or removing an Edge or routes re-signs with a higher version. Nodes only increase versions (mesh.md section 4.2), and replaying an old signed artifact cannot restore narrowed permissions;
-- **Delivery**: with a Hub, push to the Hub and wait for the machines to apply it (hub.md section 3.2); without one, rewrite `nodes/<machine>/desired.json` for every machine whose desired state changed, and list these machines and how to apply it (local-signing.md section 5);
+- **Signing key**: a computer signs with its own key (`signer.pk8`, section 3.1) when it has one, and otherwise with the recovery key; trust anchor updates always with the recovery key;
+- **Delivery**: with a Hub, push to the Hub and wait for the machines to apply it (hub.md section 3.2); a push that another computer's push overtook is refused, and the command lists its changes again on the Hub's site and asks once more. Without a Hub, rewrite `nodes/<machine>/desired.json` for every machine whose desired state changed, and list these machines and how to apply it (local-signing.md section 5);
 - When validation fails, the whole command makes no change and says what is wrong;
-- The site directory is locked, and only one modifying command runs at a time;
-- The recovery key, the first state and the backup key are created only where no entry has their name, a link that leads nowhere included, and each appears whole; later writes of the state replace it whole (ADR 0035).
+- The site directory is locked, and only one modifying command runs at a time on a computer; with a Hub, the revision of the site keeps two computers from overwriting each other (hub.md section 4);
+- The recovery key, the signing key, the first state and the backup key are created only where no entry has their name, a link that leads nowhere included, and each appears whole; later writes of the state replace it whole (ADR 0035).
 
 ## 8. Site directory
 
@@ -223,12 +258,14 @@ Next, for each machine:
 ```
 
 - When `init` creates the directory, its mode is set to `0700`. The mesh prefixes are fixed at creation and cannot be changed later: IPv4 is `100.88.0.0/16`, and IPv6 is a randomly generated ULA `/48` (mesh.md section 3);
-- The directory contains: the recovery key `recovery.pk8` (`0600`, read only when signing); the site state `state.json`: the trust anchor list, mesh prefixes, the machines (node ID, name, reachability, address and port, public keys, Edge, routes, signed artifacts and versions), access rules (number, selectors, ports, note, plus the expanded signed rule set and version), revocations, assigned addresses, the relay key (32 random bytes, created with the first relay, from which the probe tokens and the obfuscation keys are derived, section 4.1), and the padding range of obfuscated UDP (design/obfuscation.md section 4); without a Hub there are also the generated desired states `nodes/<machine>/desired.json`;
-- Backing up this directory is enough, and the recovery key gets a separate offline backup (local-signing.md section 3). With a Hub, the Hub keeps a copy of the most recent push, and the admission proofs of machines that enrolled through the Hub are also fetched and stored here (hub.md section 4); the site state is whatever this directory holds.
+- The directory contains: the recovery key `recovery.pk8` (`0600`, read only when signing) on the computer that created the site, until the user moves it offline; this computer's signing key `signer.pk8` (`0600`, section 3.1) once it has one; with a Hub, `hub.json` (the Hub's address and this computer's token, `0600`); the site state `state.json`: the trust anchor list, mesh prefixes, the machines (node ID, name, reachability, address and port, public keys, Edge, routes, signed artifacts and versions), access rules (number, selectors, ports, note, plus the expanded signed rule set and version), revocations, assigned addresses, the relay key (32 random bytes, created with the first relay, from which the probe tokens and the obfuscation keys are derived, section 4.1), and the padding range of obfuscated UDP (design/obfuscation.md section 4); without a Hub there are also the generated desired states `nodes/<machine>/desired.json`;
+- Without a Hub the site state is whatever this directory holds; with one, the site state lives on the Hub and `state.json` is this computer's copy of the last site it pushed or fetched, with its revision and signature (hub.md section 4). The admission proofs of machines that enrolled through the Hub are recorded in it;
+- Backing up this directory is enough to restore this computer, and the recovery key gets a separate offline backup (local-signing.md section 3).
 
 ## 9. Verification
 
 | Level | Content |
 |---|---|
 | Unit tests | The change each modifying command makes to the site state and the listed changes; no change when validation fails; numbers are not reused; when a machine is removed or an Edge or routes are removed, the rules that reference it are cleaned up, and a new machine with the same name gets a new node ID and address and none of the old rules; an alias points only at a machine or inside its routes, shares names with machines and devices, and goes with its machine or with the routes that cover it; derivation of connections (every pair involved in a rule, `dial-only` to all `public`, candidate paths); the split between widening and narrowing; unchanged artifacts keep their original signature; no modification when not on a terminal and without `--yes`; the generated desired state is accepted by the mesh |
+| Unit tests (signers) | `signer add` and `signer remove` change the list with a recovery key signature and a version one higher; removal signs again every artifact the removed key signed; a computer with a signing key signs with it; a fetched site whose signature does not verify, or whose signer the list does not name, is refused; a refused push starts the command again from the Hub's site |
 | CI | The macOS install flow (release.md section 4) adds the local machine with `nett site add` |

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT link_signer FROM hub\n             WHERE id = 1 AND link_secret_hash = ?1 AND link_expires_at > ?2\n                 AND trust_anchors IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "link_signer",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hub",
+            "name": "link_signer"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "33f36ed47a116b5e51e1673c9180c863821bda3576bfdc059b753d411c92a2ee"
+}

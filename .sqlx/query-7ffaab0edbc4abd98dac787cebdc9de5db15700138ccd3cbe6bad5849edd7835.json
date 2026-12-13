@@ -1,16 +1,16 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT owner_token_id FROM hub WHERE id = 1",
+  "query": "SELECT link_signer FROM hub WHERE id = 1",
   "describe": {
     "columns": [
       {
-        "name": "owner_token_id",
+        "name": "link_signer",
         "ordinal": 0,
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "hub",
-            "name": "owner_token_id"
+            "name": "link_signer"
           }
         }
       }
@@ -22,5 +22,5 @@
       true
     ]
   },
-  "hash": "173879e42c2710ddbdf3f0273eeb075018452076587627bcde7d46b7624f1c30"
+  "hash": "7ffaab0edbc4abd98dac787cebdc9de5db15700138ccd3cbe6bad5849edd7835"
 }

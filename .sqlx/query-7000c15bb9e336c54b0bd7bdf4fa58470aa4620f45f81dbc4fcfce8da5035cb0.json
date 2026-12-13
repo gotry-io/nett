@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO site (id, generation, state, pushed_at, pushed, signature, revision, restored)\n                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 0)\n             ON CONFLICT (id) DO UPDATE SET generation = ?1, state = ?2, pushed_at = ?3,\n                 pushed = ?4, signature = ?5, revision = ?6, restored = 0",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "7000c15bb9e336c54b0bd7bdf4fa58470aa4620f45f81dbc4fcfce8da5035cb0"
+}

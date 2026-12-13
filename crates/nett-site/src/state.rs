@@ -44,6 +44,10 @@ pub const DEFAULT_RELAY_PROXIED_PORT: u16 = 41823;
 pub struct State {
     pub v: u32,
     pub trust_anchors: TrustAnchorsDoc,
+    /// The update that made `trust_anchors`, signed by the recovery key; absent while the list is
+    /// the site's first (design/auth.md section 11.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_update: Option<SignedPayload>,
     /// Mesh prefixes: fixed when the site is created, cannot change afterwards.
     pub prefixes: MeshPrefixes,
     /// Default WireGuard port of `public` machines.
@@ -545,6 +549,7 @@ impl State {
         Self {
             v: FORMAT_V1,
             trust_anchors,
+            trust_update: None,
             prefixes,
             listen_port: DEFAULT_LISTEN_PORT,
             next_host: 1,

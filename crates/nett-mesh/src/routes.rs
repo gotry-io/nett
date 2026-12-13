@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use nett_core::id::NodeId;
 use nett_core::prefix::IpPrefix;
 use nett_trust::admission::Member;
+use nett_trust::anchors::TrustAnchors;
 use nett_trust::encoding::Sha256Digest;
 use nett_trust::payload::Role;
+use nett_trust::signed::Signer;
 
 use crate::config::DesiredMesh;
 use crate::event::{Event, EventSink};
@@ -22,6 +24,7 @@ struct Applied {
     version: u64,
     hash: Sha256Digest,
     routes: Vec<IpPrefix>,
+    signer: Signer,
 }
 
 /// The advertisements of each member currently in effect. A member's advertisement missing from the
@@ -53,6 +56,19 @@ impl Routes {
         }));
         out.retain(|id, _| !revoked.contains(id));
         out
+    }
+
+    /// After a trust anchor update: stops applying the advertisements no key in `anchors` signed,
+    /// and returns their members.
+    pub fn retain_trusted(&mut self, anchors: &TrustAnchors) -> Vec<NodeId> {
+        let dropped: Vec<NodeId> = self
+            .applied
+            .iter()
+            .filter(|(_, a)| !a.signer.named_in(anchors))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.applied.retain(|id, _| !dropped.contains(id));
+        dropped
     }
 
     /// Prefixes advertised by a member.
@@ -152,6 +168,7 @@ impl Routes {
                         version: routes.version,
                         hash: *hash,
                         routes: routes.routes.clone(),
+                        signer: verified.signer.clone(),
                     },
                 );
             }

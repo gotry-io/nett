@@ -225,8 +225,10 @@ impl Mesh {
                 rp_id: "hub.example.com".into(),
                 origin: "https://hub.example.com".into(),
                 passkeys: vec![],
+                signers: vec![],
                 recovery_key: self.recovery.doc(),
             },
+            trust_update: None,
             members,
             revocations: vec![],
             paths: self

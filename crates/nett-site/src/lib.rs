@@ -8,8 +8,11 @@ pub mod compose;
 pub mod dir;
 pub mod ops;
 mod policy;
+pub mod pushed;
 #[cfg(any(test, feature = "signing"))]
 pub mod sign;
+#[cfg(any(test, feature = "signing"))]
+pub mod signers;
 pub mod state;
 pub mod updates;
 

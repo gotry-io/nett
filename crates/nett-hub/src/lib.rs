@@ -15,6 +15,9 @@ pub mod tls;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How long a link code stays valid (design/hub.md section 3.1).
+pub const LINK_VALIDITY_SECS: i64 = 3600;
+
 /// How long a stopping Hub waits for the requests it is answering to finish, and then for the
 /// node sessions to record their end (design/hub.md section 8).
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);

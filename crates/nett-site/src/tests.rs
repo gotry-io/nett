@@ -2450,3 +2450,281 @@ fn served_ports_are_signed_listed_with_who_reaches_them_and_bounded() {
             .is_empty()
     );
 }
+
+mod signing_computers {
+    use nett_trust::signed::Signer;
+    use nett_trust::signing::{RecoveryKeyPair, SignerKey, SignerKeyPair};
+
+    use super::*;
+    use crate::dir::new_signer_id;
+    use crate::pushed;
+    use crate::signers::{self, SiteKey};
+
+    fn policy_signer(state: &State, n: &str) -> (u64, Signer) {
+        let p = state
+            .machine(&name(n))
+            .expect("machine")
+            .policy
+            .as_ref()
+            .expect("signed");
+        (p.version, p.material.policy.named_signer())
+    }
+
+    /// A site whose second computer, `laptop`, signs with its own key.
+    fn with_laptop(dir: &Path) -> (SiteDir, State, SiteKey) {
+        let (site, mut state) = site(dir);
+        signed(&site, &mut state);
+        let key = SignerKeyPair::generate().expect("key");
+        let public = signers::parse_key_line(&signers::key_line(&key.public_key())).expect("line");
+        let id = new_signer_id().expect("id");
+        signers::add(
+            &mut state,
+            &site.recovery().expect("recovery"),
+            id.clone(),
+            name("laptop"),
+            public,
+        )
+        .expect("added");
+        (site, state, SiteKey::Signer(SignerKey { id, key }))
+    }
+
+    #[test]
+    fn a_second_computer_signs_with_its_own_key() {
+        let (_tmp, dir) = temp_dir("signer-add");
+        let (site, mut state, laptop) = with_laptop(&dir);
+        assert_eq!(state.trust_anchors.version, 2);
+        assert!(state.trust_update.is_some());
+        let old = state.clone();
+        state
+            .add(
+                name("pi"),
+                MachineOptions {
+                    keys: Some(keys(4)),
+                    ..MachineOptions::default()
+                },
+                new_node_id().expect("id"),
+            )
+            .expect("add pi");
+        sign(&mut state, &laptop, Timestamp::now(), &[]).expect("laptop signs");
+        let SiteKey::Signer(k) = &laptop else {
+            unreachable!()
+        };
+        assert_eq!(
+            policy_signer(&state, "pi").1,
+            Signer::SigningKey(k.id.clone())
+        );
+        // What the recovery key signed before stays
+        assert_eq!(policy_signer(&state, "mac").1, Signer::RecoveryKey);
+        assert_eq!(admitted(&state, "mac").members().len(), 4);
+        assert!(describe(&old, &state).iter().any(|l| l.starts_with("+ pi")));
+
+        // The site directory signs with the key the anchors name
+        assert!(matches!(
+            site.key(&state.trust_anchors).expect("key"),
+            SiteKey::Recovery(_)
+        ));
+        let mut old_anchors = old.clone();
+        old_anchors.trust_anchors = site.load().expect("load").trust_anchors;
+        old_anchors.trust_update = None;
+        assert_eq!(
+            describe(&old_anchors, &old)[..2],
+            [
+                "~ trust anchors v1 -> v2, signed by the recovery key".to_owned(),
+                "+ signing computer laptop: its key signs this site".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_computer_the_anchors_do_not_name_cannot_sign() {
+        let (_tmp, dir) = temp_dir("signer-unnamed");
+        let (_site, mut state) = site(&dir);
+        let stranger = SignerKey {
+            id: new_signer_id().expect("id"),
+            key: SignerKeyPair::generate().expect("key"),
+        };
+        assert!(sign(&mut state, &stranger, Timestamp::now(), &[]).is_err());
+        let other_recovery = RecoveryKeyPair::generate().expect("key");
+        assert!(
+            signers::add(
+                &mut state,
+                &other_recovery,
+                new_signer_id().expect("id"),
+                name("laptop"),
+                stranger.key.public_key(),
+            )
+            .is_err()
+        );
+        assert_eq!(state.trust_anchors.version, 1);
+        assert!(signers::parse_key_line("nett_sgk_AAAA").is_err());
+        assert!(signers::parse_key_line(&stranger.key.public_key()).is_err());
+    }
+
+    #[test]
+    fn a_name_or_key_signs_once() {
+        let (_tmp, dir) = temp_dir("signer-unique");
+        let (site, mut state, laptop) = with_laptop(&dir);
+        let SiteKey::Signer(k) = &laptop else {
+            unreachable!()
+        };
+        let recovery = site.recovery().expect("recovery");
+        let other = SignerKeyPair::generate().expect("key");
+        assert!(
+            signers::add(
+                &mut state,
+                &recovery,
+                new_signer_id().expect("id"),
+                name("laptop"),
+                other.public_key(),
+            )
+            .is_err()
+        );
+        assert!(
+            signers::add(
+                &mut state,
+                &recovery,
+                new_signer_id().expect("id"),
+                name("desk"),
+                k.key.public_key(),
+            )
+            .is_err()
+        );
+        assert_eq!(state.trust_anchors.signers.len(), 1);
+    }
+
+    #[test]
+    fn removing_a_computer_signs_what_it_signed_again() {
+        let (_tmp, dir) = temp_dir("signer-remove");
+        let (site, mut state, laptop) = with_laptop(&dir);
+        state
+            .add(
+                name("pi"),
+                MachineOptions {
+                    keys: Some(keys(4)),
+                    ..MachineOptions::default()
+                },
+                new_node_id().expect("id"),
+            )
+            .expect("add pi");
+        sign(&mut state, &laptop, Timestamp::now(), &[]).expect("laptop signs");
+        let (pi_version, _) = policy_signer(&state, "pi");
+        let mac_before = policy_signer(&state, "mac");
+        let old = state.clone();
+
+        let removed = signers::remove(
+            &mut state,
+            &site.recovery().expect("recovery"),
+            &name("laptop"),
+            Timestamp::now(),
+        )
+        .expect("removed");
+        assert_eq!(removed.name, name("laptop"));
+        assert_eq!(state.trust_anchors.version, 3);
+        assert!(state.trust_anchors.signers.is_empty());
+        let (version, signer) = policy_signer(&state, "pi");
+        assert_eq!(signer, Signer::RecoveryKey);
+        assert!(version > pi_version);
+        // What the recovery key signed is not signed again
+        assert_eq!(policy_signer(&state, "mac"), mac_before);
+        assert_eq!(admitted(&state, "mac").members().len(), 4);
+        let lines = describe(&old, &state);
+        assert!(lines.contains(
+            &"- signing computer laptop: its key stops signing; what it signed is signed again \
+              with the recovery key"
+                .to_owned()
+        ));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("~ pi: node policy") && l.ends_with("with the recovery key")),
+            "{lines:?}"
+        );
+        assert!(
+            signers::remove(
+                &mut state,
+                &site.recovery().expect("recovery"),
+                &name("laptop"),
+                Timestamp::now(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pushed_state_carries_its_revision_and_follows_the_held_anchors() {
+        let (_tmp, dir) = temp_dir("signer-pushed");
+        let (site, state, laptop) = with_laptop(&dir);
+        let bytes = crate::dir::site_bytes(&state).expect("bytes");
+        let signature = pushed::sign(&bytes, 7, &laptop).expect("signed");
+        let verified = pushed::verify(&bytes, &signature).expect("verified");
+        assert_eq!(verified.revision, 7);
+        assert!(matches!(verified.signer, Signer::SigningKey(_)));
+
+        let mut changed = bytes.clone();
+        changed.insert(1, b' ');
+        assert!(pushed::verify(&changed, &signature).is_err());
+
+        // The anchors held before the update follow to the new ones through it
+        let held = site.load().expect("load").trust_anchors;
+        pushed::follows(&held, &state).expect("follows");
+        pushed::follows(&state.trust_anchors, &state).expect("same list");
+        let mut without = state.clone();
+        without.trust_update = None;
+        assert!(pushed::follows(&held, &without).is_err());
+
+        // A list the site's recovery key did not sign does not follow, even signed consistently
+        let mut forged = state.clone();
+        let other = RecoveryKeyPair::generate().expect("key");
+        forged.trust_anchors = held.clone();
+        forged.trust_anchors.recovery_key = other.doc();
+        forged.trust_update = None;
+        signers::add(
+            &mut forged,
+            &other,
+            new_signer_id().expect("id"),
+            name("intruder"),
+            SignerKeyPair::generate().expect("key").public_key(),
+        )
+        .expect("consistent");
+        assert!(pushed::follows(&held, &forged).is_err());
+        let forged_bytes = crate::dir::site_bytes(&forged).expect("bytes");
+        let forged_sig = pushed::sign(&forged_bytes, 8, &other).expect("signed");
+        // Its signature is consistent with its own anchors; only `follows` refuses it
+        assert!(pushed::verify(&forged_bytes, &forged_sig).is_ok());
+    }
+
+    #[test]
+    fn the_copy_keeps_its_signature_beside_it() {
+        let (_tmp, dir) = temp_dir("signer-copy");
+        let (site, state, laptop) = with_laptop(&dir);
+        let bytes = crate::dir::site_bytes(&state).expect("bytes");
+        let signature = pushed::sign(&bytes, 1, &laptop).expect("signed");
+        site.save_copy(&bytes, Some(&signature)).expect("saved");
+        let (read, sig) = site.load_copy().expect("loaded");
+        assert_eq!(read, bytes);
+        assert_eq!(sig.as_ref(), Some(&signature));
+        site.save(&state).expect("saved without a Hub");
+        assert_eq!(site.load_copy().expect("loaded").1, None);
+    }
+
+    #[test]
+    fn the_signing_key_is_made_once() {
+        let (_tmp, dir) = temp_dir("signer-key");
+        let computer = SiteDir::open_for_signer(&dir).expect("open");
+        assert!(computer.signer_key().expect("read").is_none());
+        let (key, created) = computer.ensure_signer_key().expect("made");
+        assert!(created);
+        let (again, created) = computer.ensure_signer_key().expect("read");
+        assert!(!created);
+        assert_eq!(key.public_key(), again.public_key());
+        let mode = std::fs::metadata(dir.join(crate::dir::SIGNER_FILE))
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A directory with neither a key the anchors name nor the recovery key cannot sign
+        let (_other_tmp, other) = temp_dir("signer-key-site");
+        let (_site, state) = site(&other);
+        assert!(computer.key(&state.trust_anchors).is_err());
+    }
+}

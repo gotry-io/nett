@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::token::Bytes32;
 
 pub const LINK_PATH: &str = "/api/v1/link";
+/// A link code for a signing computer the trust anchor list names (design/hub.md section 3.1).
+pub const SIGNER_LINK_PATH: &str = "/api/v1/signers/{id}/link";
+/// The site state as a signing computer last pushed it (`GET`, [`SiteResponse`]), and a push
+/// (`PUT`, [`PushRequest`]).
 pub const SITE_PATH: &str = "/api/v1/site";
 pub const STATUS_PATH: &str = "/api/v1/site/status";
 /// Hub-side enrollment, leave and learned addresses (design/hub.md section 4); the reply is
@@ -18,8 +22,14 @@ pub const CONNECT_PATH: &str = "/node/v1/connect";
 /// `sample` ([`LiveSample`]) and `resync`.
 pub const LINKS_STREAM_PATH: &str = "/api/v1/streams/links";
 
-/// `POST /api/v1/link`: the random secret in the link code, plus the site's trust anchor list (JSON
-/// as is).
+/// The path of [`SIGNER_LINK_PATH`] for one signer.
+pub fn signer_link_path(signer_id: &str) -> String {
+    SIGNER_LINK_PATH.replace("{id}", signer_id)
+}
+
+/// `POST /api/v1/link`: the random secret in the link code and, from the computer that links the
+/// site, the site's trust anchor list (JSON as is). Another signing computer sends no list: the
+/// Hub has one, which names it.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -27,7 +37,57 @@ pub struct LinkRequest {
     /// The one-time secret from the link code, base64url.
     #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub secret: Bytes32,
-    pub trust_anchors: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_anchors: Option<serde_json::Value>,
+}
+
+/// Reply of `POST /api/v1/signers/{id}/link`: the one-time secret of the signer's link code, and
+/// when it expires (Unix seconds).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SignerLinkResponse {
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
+    pub secret: Bytes32,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for SignerLinkResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignerLinkResponse(..)")
+    }
+}
+
+/// Reply of `GET /api/v1/site` (design/hub.md section 4): the site state as a signing computer
+/// pushed it, its signature and the revision it made. Without a signed push yet, the revision is
+/// 0 and the other two are absent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SiteResponse {
+    /// The bytes of the state, which the signature covers, as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The `site_state` signed payload (auth.md section 10.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
+    pub signature: Option<serde_json::Value>,
+    pub revision: u64,
+    /// The Hub was restored from a backup and has taken no push since: it takes a computer's copy
+    /// of a higher revision (design/hub.md section 8.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
+}
+
+/// `PUT /api/v1/site`: the bytes of the site state, as text, and the `site_state` signed payload
+/// over them and the revision they make.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PushRequest {
+    pub state: String,
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
+    pub signature: serde_json::Value,
 }
 
 impl std::fmt::Debug for LinkRequest {

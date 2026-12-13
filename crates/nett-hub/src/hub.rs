@@ -1,7 +1,7 @@
 //! The Hub core (design/hub.md section 4): stores the pushed site, composes each machine's desired
 //! state using the same nett-site logic, and notifies node connections when the site changes. The
-//! Hub has no key that can sign: each pushed signed artifact is verified against the trust anchor
-//! pinned at link time.
+//! Hub has no key that can sign: each push, and each signed artifact in it, is verified against the
+//! trust anchors pinned at link time, which change only by an update the recovery key signed.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use nett_site::updates::{LearnedFor, Updates};
 use nett_trust::admission::{AdmissionMaterial, AdmissionProof, AdmissionProofDoc};
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
 use nett_trust::revocation::{Revocation, Revocations};
+use nett_trust::signed::{SignedPayload, Signer};
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 use x25519_dalek::StaticSecret;
 
@@ -23,8 +24,31 @@ pub enum PushError {
     NotLinked,
     #[error("{0}")]
     Rejected(String),
+    /// The push did not start from the Hub's current revision.
+    #[error("the site changed since this computer fetched it: the Hub holds revision {revision}")]
+    Stale { revision: u64 },
     #[error(transparent)]
     Db(#[from] DbError),
+}
+
+/// What a signing computer pushes (design/hub.md section 4).
+pub enum Push {
+    /// The bytes of the site state and the `site_state` signature over them.
+    Signed {
+        bytes: Vec<u8>,
+        signature: SignedPayload,
+    },
+    /// A site state from a release before signatures: taken only while the trust anchors name no
+    /// signer.
+    Unsigned(Box<State>),
+}
+
+/// A verified signed push, to store as it arrived.
+struct SignedPush {
+    text: String,
+    signature: String,
+    revision: u64,
+    signer: Signer,
 }
 
 /// The current site: generation, site state, and the composed desired state of each machine (the
@@ -181,10 +205,10 @@ impl Hub {
         upgrade: Option<nett_node::launch::Staged>,
     ) -> Result<Arc<Self>, String> {
         let site = match db.site().await.map_err(|e| e.to_string())? {
-            Some((generation, json)) => {
-                let state = State::from_json(json.as_bytes()).map_err(|e| e.to_string())?;
+            Some(row) => {
+                let state = State::from_json(row.state.as_bytes()).map_err(|e| e.to_string())?;
                 Some(Arc::new(Site::build(
-                    generation.try_into().unwrap_or(0),
+                    row.generation.try_into().unwrap_or(0),
                     state,
                 )?))
             }
@@ -553,14 +577,61 @@ impl Hub {
         Ok(updates)
     }
 
-    /// Accepts a pushed site state (design/hub.md section 4): the trust anchor must be the one
-    /// pinned at link time; first apply what happened on the Hub
-    /// side, then verify the signed artifacts one by one; a version lower than the stored one, or the
-    /// same version as the stored one with different content, is rejected as a whole; a revoked machine
-    /// cannot be restored.
-    pub async fn push(&self, pushed: State, now: i64) -> Result<u64, PushError> {
-        let anchors = self.anchors().await?;
+    /// Accepts a pushed site state (design/hub.md section 4): a key in its trust anchors signed it
+    /// as the revision after the Hub's, and those anchors are the Hub's or follow from them by an
+    /// update; then apply what happened on the Hub side, and verify the signed artifacts one by
+    /// one: a version lower than the stored one, or the same version as the stored one with
+    /// different content, is rejected as a whole; a revoked machine cannot be restored. Returns
+    /// the generation.
+    pub async fn push(&self, push: Push, token_id: &str, now: i64) -> Result<u64, PushError> {
+        let held = self.anchors().await?;
         let mut current = self.site.write().await;
+        let row = self.db.site().await?;
+        let (pushed, signed) = match push {
+            Push::Signed { bytes, signature } => {
+                let verified = nett_site::pushed::verify(&bytes, &signature)
+                    .and_then(|v| nett_site::pushed::follows(&held, &v.state).map(|()| v))
+                    .map_err(|e| PushError::Rejected(e.to_string()))?;
+                let revision = row
+                    .as_ref()
+                    .and_then(|r| r.revision)
+                    .map_or(0, |r| u64::try_from(r).unwrap_or(0));
+                // The same push again, after its reply was lost
+                if let (Some(row), Some(site)) = (&row, current.as_ref())
+                    && verified.revision == revision
+                    && row.pushed.as_deref().map(str::as_bytes) == Some(&bytes[..])
+                {
+                    return Ok(site.generation);
+                }
+                let restored = row.as_ref().is_some_and(|r| r.restored);
+                if verified.revision != revision + 1 && !(restored && verified.revision > revision)
+                {
+                    return Err(PushError::Stale { revision });
+                }
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| PushError::Rejected("the site state is not UTF-8".into()))?;
+                let signature = serde_json::to_string(&signature)
+                    .map_err(|e| PushError::Rejected(e.to_string()))?;
+                let signed = SignedPush {
+                    text,
+                    signature,
+                    revision: verified.revision,
+                    signer: verified.signer,
+                };
+                (verified.state, Some(signed))
+            }
+            Push::Unsigned(state) => {
+                let state = *state;
+                if !held.signers.is_empty() {
+                    return Err(PushError::Rejected(
+                        "this site has signing computers, so each push carries its signature: \
+                         upgrade nett on this computer"
+                            .into(),
+                    ));
+                }
+                (state, None)
+            }
+        };
         // Events already contained in the pushed state are no longer kept
         for row in self.db.updates().await? {
             let machine = row
@@ -589,17 +660,28 @@ impl Hub {
             .await?
             .apply(&mut state)
             .map_err(|e| PushError::Rejected(e.to_string()))?;
-        // The same site pushed again (for example no reply was received after the last push): the
-        // generation does not change and machines do not need to apply again
-        if let Some(site) = current.as_ref()
+        // The same site pushed again by a release before signatures (for example no reply was
+        // received after the last push): the generation does not change and machines do not need
+        // to apply again
+        if signed.is_none()
+            && let Some(site) = current.as_ref()
             && site.state == state
         {
             return Ok(site.generation);
         }
-        verify(&anchors, current.as_ref().map(|s| &s.state), &state)
-            .map_err(PushError::Rejected)?;
-        let generation = self.commit(&mut current, state, now).await?;
+        verify(&held, current.as_ref().map(|s| &s.state), &state).map_err(PushError::Rejected)?;
+        let generation = self
+            .commit_push(&mut current, state, signed.as_ref(), &held, token_id, now)
+            .await?;
         drop(current);
+        // The token issued at link time belongs to the signer whose key signs a push made with it
+        if let Some(SignedPush {
+            signer: Signer::SigningKey(id),
+            ..
+        }) = &signed
+        {
+            self.db.bind_token(token_id, id.as_str()).await?;
+        }
         // The push may approve the Hub's upgrade (ADR 0027)
         if let Some(reason) = self.consider_upgrade().await {
             tracing::warn!(%reason, "readying the Hub's upgrade; trying again with the next check of the release");
@@ -608,6 +690,77 @@ impl Hub {
     }
 
     /// Saves with a new generation and distributes it.
+    /// Stores a push: the generation goes up only when the state the machines get changed.
+    async fn commit_push(
+        &self,
+        current: &mut Option<Arc<Site>>,
+        state: State,
+        signed: Option<&SignedPush>,
+        held: &TrustAnchorsDoc,
+        token_id: &str,
+        now: i64,
+    ) -> Result<u64, PushError> {
+        let unchanged = current
+            .as_ref()
+            .filter(|s| s.state == state)
+            .map(|s| s.generation);
+        let generation =
+            unchanged.unwrap_or_else(|| current.as_ref().map_or(0, |s| s.generation) + 1);
+        let json = serde_json::to_string(&state).map_err(|e| PushError::Rejected(e.to_string()))?;
+        let anchors = if state.trust_anchors == *held {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&state.trust_anchors)
+                    .map_err(|e| PushError::Rejected(e.to_string()))?,
+            )
+        };
+        let signers: Vec<String> = state
+            .trust_anchors
+            .signers
+            .iter()
+            .map(|s| s.id.to_string())
+            .collect();
+        let revision = signed.map(|s| i64::try_from(s.revision).unwrap_or(i64::MAX));
+        let push = signed
+            .zip(revision)
+            .map(|(s, revision)| crate::db::PushRow {
+                pushed: &s.text,
+                signature: &s.signature,
+                revision,
+            });
+        let site = match unchanged {
+            Some(_) => None,
+            None => Some(Site::build(generation, state).map_err(PushError::Rejected)?),
+        };
+        self.db
+            .put_push(
+                i64::try_from(generation).unwrap_or(i64::MAX),
+                &json,
+                now,
+                push.as_ref(),
+                anchors.as_deref().map(|a| (a, &signers[..])),
+                token_id,
+            )
+            .await?;
+        if anchors.is_some() {
+            tracing::info!(signers = signers.len(), "trust anchors updated");
+        }
+        let Some(site) = site else {
+            return Ok(generation);
+        };
+        let keep: Vec<String> = site
+            .state
+            .machines
+            .values()
+            .map(|m| m.node_id.to_string())
+            .collect();
+        self.db.prune(&keep).await?;
+        *current = Some(Arc::new(site));
+        self.changes.send_replace(generation);
+        Ok(generation)
+    }
+
     async fn commit(
         &self,
         current: &mut Option<Arc<Site>>,
@@ -831,13 +984,13 @@ fn proof_keys(material: &AdmissionMaterial) -> Option<NodeKeys> {
     })
 }
 
-/// Whether a pushed site state can be accepted.
+/// Whether a pushed site state can be accepted: its trust anchors are the ones the Hub holds, or
+/// the update in it makes them from those (design/auth.md section 11.2), and every signed artifact
+/// in it verifies against them.
 pub fn verify(anchors: &TrustAnchorsDoc, old: Option<&State>, new: &State) -> Result<(), String> {
-    if new.trust_anchors != *anchors {
-        return Err("the site's trust anchors differ from the ones linked to this Hub".into());
-    }
+    nett_site::pushed::follows(anchors, new).map_err(|e| e.to_string())?;
     new.check().map_err(|e| e.to_string())?;
-    let trusted = TrustAnchors::from_doc(anchors).map_err(|e| e.to_string())?;
+    let trusted = TrustAnchors::from_doc(&new.trust_anchors).map_err(|e| e.to_string())?;
     let mut revocations = Revocations::default();
     for r in &new.revoked {
         revocations.apply(&Revocation::Node {

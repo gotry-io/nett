@@ -132,8 +132,12 @@ async fn a_machine_keeps_the_backup_and_the_hub_is_rebuilt_from_it() {
     let db = nett_hub::db::Db::open(&rebuilt.join("hub.db"))
         .await
         .expect("database");
-    let (_, json) = db.site().await.expect("read").expect("a site");
-    let restored = nett_site::state::State::from_json(json.as_bytes()).expect("site");
+    let row = db.site().await.expect("read").expect("a site");
+    assert!(
+        row.restored,
+        "the next push may come from a copy ahead of the backup"
+    );
+    let restored = nett_site::state::State::from_json(row.state.as_bytes()).expect("site");
     assert_eq!(restored.machines.len(), state.machines.len());
     assert_eq!(restored.backup_key, state.backup_key);
 

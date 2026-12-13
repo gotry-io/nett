@@ -109,6 +109,11 @@ prefixed_id!(
     "pk"
 );
 prefixed_id!(
+    /// ID of a signing computer in the trust anchor list (ADR 0036).
+    SignerId,
+    "sgn"
+);
+prefixed_id!(
     /// Change set ID.
     ChangeId,
     "chg"

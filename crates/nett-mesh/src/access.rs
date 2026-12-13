@@ -11,7 +11,7 @@ use nett_trust::admission::Member;
 use nett_trust::anchors::TrustAnchors;
 use nett_trust::encoding::Sha256Digest;
 use nett_trust::payload::{AccessRuleSet, MeshAddresses, PortRange, Protocol, RuleAction};
-use nett_trust::signed::SignedPayload;
+use nett_trust::signed::{SignedPayload, Signer};
 
 use crate::config::DesiredMesh;
 use crate::event::{Event, EventSink};
@@ -126,6 +126,7 @@ struct Applied {
     version: u64,
     hash: Sha256Digest,
     rules: AccessRuleSet,
+    signer: Signer,
 }
 
 /// The access rule set in effect. Versions only increase; after a restart the version in the trust store
@@ -211,7 +212,15 @@ impl AccessRules {
             version: rules.version,
             hash: *hash,
             rules: rules.clone(),
+            signer: verified.signer,
         }))
+    }
+
+    /// After a trust anchor update: stops applying a rule set no key in `anchors` signed, which
+    /// leaves nothing allowed until the one signed again applies. Returns its version.
+    pub fn retain_trusted(&mut self, anchors: &TrustAnchors) -> Option<u64> {
+        let dropped = self.applied.take_if(|a| !a.signer.named_in(anchors))?;
+        Some(dropped.version)
     }
 
     /// Whether an allow rule in the rule set in effect names one of `sources` and an address in

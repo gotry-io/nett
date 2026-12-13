@@ -29,7 +29,33 @@ pub struct Db {
 pub struct HubRow {
     pub url: String,
     pub trust_anchors: Option<String>,
-    pub owner_token_hash: Option<Vec<u8>>,
+}
+
+/// The site as stored: the state the Hub composes from (the last push with the Hub-side events
+/// applied), and the push itself as it arrived (design/hub.md section 4).
+#[derive(Debug, Clone)]
+pub struct SiteRow {
+    pub generation: i64,
+    pub state: String,
+    pub pushed: Option<String>,
+    pub signature: Option<String>,
+    pub revision: Option<i64>,
+    pub restored: bool,
+}
+
+/// A signed push to store with the state it made.
+#[derive(Debug, Clone)]
+pub struct PushRow<'a> {
+    pub pushed: &'a str,
+    pub signature: &'a str,
+    pub revision: i64,
+}
+
+/// A token: its hash, and the signer it belongs to.
+#[derive(Debug, Clone)]
+pub struct TokenRow {
+    pub hash: Vec<u8>,
+    pub signer_id: Option<String>,
 }
 
 /// Events that happen on the Hub side and that the site has not yet fetched.
@@ -99,17 +125,18 @@ impl Db {
         secret_hash: &[u8],
         expires_at: i64,
     ) -> Result<bool, DbError> {
-        let linked = sqlx::query!("SELECT owner_token_id FROM hub WHERE id = 1")
+        let linked = sqlx::query!("SELECT trust_anchors FROM hub WHERE id = 1")
             .fetch_optional(&self.pool)
             .await?
-            .and_then(|r| r.owner_token_id)
+            .and_then(|r| r.trust_anchors)
             .is_some();
         if linked {
             return Ok(false);
         }
         sqlx::query!(
             "INSERT INTO hub (id, url, link_secret_hash, link_expires_at) VALUES (1, ?1, ?2, ?3)
-             ON CONFLICT (id) DO UPDATE SET url = ?1, link_secret_hash = ?2, link_expires_at = ?3",
+             ON CONFLICT (id) DO UPDATE SET url = ?1, link_secret_hash = ?2, link_expires_at = ?3,
+                 link_signer = NULL",
             url,
             secret_hash,
             expires_at
@@ -119,18 +146,46 @@ impl Db {
         Ok(true)
     }
 
-    pub async fn hub(&self) -> Result<Option<HubRow>, DbError> {
-        Ok(sqlx::query_as!(
-            HubRow,
-            "SELECT url, trust_anchors, owner_token_hash FROM hub WHERE id = 1"
+    /// A link code for a signing computer of a linked site that has no token yet (design/hub.md
+    /// section 3.1); it replaces any link code not yet used.
+    pub async fn set_signer_link(
+        &self,
+        secret_hash: &[u8],
+        expires_at: i64,
+        signer_id: &str,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query!(
+            "UPDATE hub SET link_secret_hash = ?1, link_expires_at = ?2, link_signer = ?3
+             WHERE id = 1 AND trust_anchors IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM tokens WHERE signer_id = ?3)",
+            secret_hash,
+            expires_at,
+            signer_id
         )
-        .fetch_optional(&self.pool)
-        .await?)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    pub async fn hub(&self) -> Result<Option<HubRow>, DbError> {
+        Ok(
+            sqlx::query_as!(HubRow, "SELECT url, trust_anchors FROM hub WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// The signer the current link code is for, if there is one.
+    pub async fn link_signer(&self) -> Result<Option<String>, DbError> {
+        Ok(sqlx::query!("SELECT link_signer FROM hub WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await?
+            .and_then(|r| r.link_signer))
     }
 
     /// Link: when the random secret in the link code matches, has not expired and has not been
-    /// used, pins the trust anchor and saves the hash of the owner token. The link code
-    /// can be used only once: it is cleared in the same statement.
+    /// used, pins the trust anchor and saves the hash of the site's first token. The link code
+    /// can be used only once: it is cleared in the same transaction.
     pub async fn link(
         &self,
         secret_hash: &[u8],
@@ -139,30 +194,122 @@ impl Db {
         token_id: &str,
         token_hash: &[u8],
     ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
         let done = sqlx::query!(
-            "UPDATE hub SET link_secret_hash = NULL, link_expires_at = NULL, trust_anchors = ?3,
-                 owner_token_id = ?4, owner_token_hash = ?5
-             WHERE id = 1 AND link_secret_hash = ?1 AND link_expires_at > ?2 AND owner_token_id IS NULL",
+            "UPDATE hub SET link_secret_hash = NULL, link_expires_at = NULL, trust_anchors = ?3
+             WHERE id = 1 AND link_secret_hash = ?1 AND link_expires_at > ?2
+                 AND trust_anchors IS NULL AND link_signer IS NULL",
             secret_hash,
             now,
-            trust_anchors,
+            trust_anchors
+        )
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        sqlx::query!(
+            "INSERT INTO tokens (id, hash) VALUES (?1, ?2)",
             token_id,
             token_hash
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        tx.commit().await?;
+        Ok(true)
     }
 
-    pub async fn site(&self) -> Result<Option<(i64, String)>, DbError> {
-        Ok(
-            sqlx::query!("SELECT generation, state FROM site WHERE id = 1")
-                .fetch_optional(&self.pool)
-                .await?
-                .map(|r| (r.generation, r.state)),
+    /// Links a signing computer with its link code: saves the hash of its token, the signer's only
+    /// one. Returns the signer, or `None` when the code is wrong, expired or used.
+    pub async fn link_signer_token(
+        &self,
+        secret_hash: &[u8],
+        now: i64,
+        token_id: &str,
+        token_hash: &[u8],
+    ) -> Result<Option<String>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let Some(signer) = sqlx::query!(
+            "SELECT link_signer FROM hub
+             WHERE id = 1 AND link_secret_hash = ?1 AND link_expires_at > ?2
+                 AND trust_anchors IS NOT NULL",
+            secret_hash,
+            now
         )
+        .fetch_optional(&mut *tx)
+        .await?
+        .and_then(|r| r.link_signer) else {
+            return Ok(None);
+        };
+        sqlx::query!(
+            "UPDATE hub SET link_secret_hash = NULL, link_expires_at = NULL, link_signer = NULL
+             WHERE id = 1"
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            "INSERT INTO tokens (id, hash, signer_id) VALUES (?1, ?2, ?3)",
+            token_id,
+            token_hash,
+            signer
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(signer))
     }
 
+    pub async fn token(&self, id: &str) -> Result<Option<TokenRow>, DbError> {
+        Ok(sqlx::query_as!(
+            TokenRow,
+            "SELECT hash, signer_id FROM tokens WHERE id = ?1",
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// The token issued at link time belongs to the signer that signs a push made with it; that
+    /// signer keeps no other token.
+    pub async fn bind_token(&self, id: &str, signer_id: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let done = sqlx::query!(
+            "UPDATE tokens SET signer_id = ?2 WHERE id = ?1 AND signer_id IS NULL",
+            id,
+            signer_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 1 {
+            sqlx::query!(
+                "DELETE FROM tokens WHERE signer_id = ?2 AND id != ?1",
+                id,
+                signer_id
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn site(&self) -> Result<Option<SiteRow>, DbError> {
+        Ok(sqlx::query!(
+            "SELECT generation, state, pushed, signature, revision, restored FROM site WHERE id = 1"
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|r| SiteRow {
+            generation: r.generation,
+            state: r.state,
+            pushed: r.pushed,
+            signature: r.signature,
+            revision: r.revision,
+            restored: r.restored != 0,
+        }))
+    }
+
+    /// Stores the state a Hub-side event made; the push it started from stays.
     pub async fn put_site(&self, generation: i64, state: &str, now: i64) -> Result<(), DbError> {
         sqlx::query!(
             "INSERT INTO site (id, generation, state, pushed_at) VALUES (1, ?1, ?2, ?3)
@@ -173,6 +320,86 @@ impl Db {
         )
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Stores a push and the state it made at once: the push as it arrived (none from a release
+    /// before signatures), the trust anchors when they changed, and with them the end of the
+    /// tokens and the link code of the signers they no longer name. The token `pushed_with` made
+    /// the push, which only the holder of the recovery key can make when it removes a signer: it
+    /// stays, belonging to no signer.
+    pub async fn put_push(
+        &self,
+        generation: i64,
+        state: &str,
+        now: i64,
+        push: Option<&PushRow<'_>>,
+        anchors: Option<(&str, &[String])>,
+        pushed_with: &str,
+    ) -> Result<(), DbError> {
+        let (pushed, signature, revision) = match push {
+            Some(p) => (Some(p.pushed), Some(p.signature), Some(p.revision)),
+            None => (None, None, None),
+        };
+        let mut tx = self.pool.begin().await?;
+        sqlx::query!(
+            "INSERT INTO site (id, generation, state, pushed_at, pushed, signature, revision, restored)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 0)
+             ON CONFLICT (id) DO UPDATE SET generation = ?1, state = ?2, pushed_at = ?3,
+                 pushed = ?4, signature = ?5, revision = ?6, restored = 0",
+            generation,
+            state,
+            now,
+            pushed,
+            signature,
+            revision
+        )
+        .execute(&mut *tx)
+        .await?;
+        if let Some((anchors, signers)) = anchors {
+            sqlx::query!("UPDATE hub SET trust_anchors = ?1 WHERE id = 1", anchors)
+                .execute(&mut *tx)
+                .await?;
+            let held = sqlx::query!("SELECT id, signer_id FROM tokens WHERE signer_id IS NOT NULL")
+                .fetch_all(&mut *tx)
+                .await?;
+            for t in held {
+                if t.signer_id.is_none_or(|s| signers.contains(&s)) {
+                    continue;
+                }
+                if t.id == pushed_with {
+                    sqlx::query!("UPDATE tokens SET signer_id = NULL WHERE id = ?1", t.id)
+                        .execute(&mut *tx)
+                        .await?;
+                } else {
+                    sqlx::query!("DELETE FROM tokens WHERE id = ?1", t.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            let link = sqlx::query!("SELECT link_signer FROM hub WHERE id = 1")
+                .fetch_optional(&mut *tx)
+                .await?
+                .and_then(|r| r.link_signer);
+            if link.is_some_and(|s| !signers.contains(&s)) {
+                sqlx::query!(
+                    "UPDATE hub SET link_secret_hash = NULL, link_expires_at = NULL,
+                         link_signer = NULL WHERE id = 1"
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// After `nett-hub restore`: the next push may come from a computer's copy of a higher
+    /// revision than the backup holds (design/hub.md section 8.2).
+    pub async fn set_restored(&self) -> Result<(), DbError> {
+        sqlx::query!("UPDATE site SET restored = 1 WHERE id = 1")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -444,9 +671,10 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         sqlx::query!("DELETE FROM events").execute(&mut *tx).await?;
+        sqlx::query!("DELETE FROM tokens").execute(&mut *tx).await?;
         sqlx::query!(
             "UPDATE hub SET link_secret_hash = NULL, link_expires_at = NULL, trust_anchors = NULL,
-                 owner_token_id = NULL, owner_token_hash = NULL"
+                 link_signer = NULL"
         )
         .execute(&mut *tx)
         .await?;

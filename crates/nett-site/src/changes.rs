@@ -16,7 +16,7 @@ use crate::state::{Learned, Machine, Part, Rule, Selector, State};
 
 /// The changes between two site states, one line per item; empty when nothing changed.
 pub fn describe(old: &State, new: &State) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut lines = trust_lines(old, new);
     if old.hub_upgrade_to != new.hub_upgrade_to
         && let Some(v) = new.hub_upgrade_to
     {
@@ -116,8 +116,13 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
                     && a.version != b.version
                     && a.input == b.input
                 {
+                    let why = if signed_by_removed(&a.material.policy, new) {
+                        "signed again with the recovery key"
+                    } else {
+                        "signed again before it expires"
+                    };
                     lines.push(format!(
-                        "~ {name}: node policy v{} -> v{}, signed again before it expires",
+                        "~ {name}: node policy v{} -> v{}, {why}",
                         a.version, b.version
                     ));
                 }
@@ -323,6 +328,47 @@ pub fn reached_by(state: &State, m: &Machine, port: ServedPort) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// The trust anchor list's changes: the signing computers added or removed (design/site.md section
+/// 3.1).
+fn trust_lines(old: &State, new: &State) -> Vec<String> {
+    let (a, b) = (&old.trust_anchors, &new.trust_anchors);
+    if a == b {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "~ trust anchors v{} -> v{}, signed by the recovery key",
+        a.version, b.version
+    )];
+    for s in &b.signers {
+        if !a.signers.iter().any(|o| o.id == s.id) {
+            lines.push(format!(
+                "+ signing computer {}: its key signs this site",
+                s.name
+            ));
+        }
+    }
+    for s in &a.signers {
+        if !b.signers.iter().any(|n| n.id == s.id) {
+            lines.push(format!(
+                "- signing computer {}: its key stops signing; what it signed is signed again \
+                 with the recovery key",
+                s.name
+            ));
+        }
+    }
+    lines
+}
+
+/// Whether `signed` carries the signature of a signing computer the trust anchors of `new` no
+/// longer name.
+fn signed_by_removed(signed: &nett_trust::signed::SignedPayload, new: &State) -> bool {
+    matches!(
+        signed.named_signer(),
+        nett_trust::signed::Signer::SigningKey(id)
+            if !new.trust_anchors.signers.iter().any(|s| s.id == id)
+    )
 }
 
 fn reach(state: &State, m: &Machine) -> String {

@@ -1,6 +1,7 @@
 //! Trust anchor list (design/auth.md section 11.1).
 
-use nett_core::id::PasskeyId;
+use nett_core::id::{PasskeyId, SignerId};
+use nett_core::name::NodeName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,6 +12,9 @@ use crate::keys::{Algorithm, AnchorKey, KeyError};
 /// Version of the list format.
 const FORMAT_V1: u64 = 1;
 
+/// Upper limit on the signing computers in one list (design/auth.md section 11.1).
+pub const MAX_SIGNERS: usize = 16;
+
 /// The document form of the trust anchor list, with fields matching design/auth.md section 11.1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +24,21 @@ pub struct TrustAnchorsDoc {
     pub rp_id: String,
     pub origin: String,
     pub passkeys: Vec<PasskeyDoc>,
+    /// Signing computers (ADR 0036); left out when there are none, so a list without them keeps
+    /// its form and fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<SignerDoc>,
     pub recovery_key: RecoveryKeyDoc,
+}
+
+/// A signing computer: its key is ES256 like the recovery key's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignerDoc {
+    pub id: SignerId,
+    pub name: NodeName,
+    pub alg: Algorithm,
+    pub public_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +72,12 @@ pub enum AnchorsError {
     PasskeyKey { id: PasskeyId, source: KeyError },
     #[error("trust anchors: recovery key: {0}")]
     RecoveryKey(KeyError),
+    #[error("trust anchors: more than {MAX_SIGNERS} signers")]
+    TooManySigners,
+    #[error("trust anchors: signer {0} appears twice")]
+    DuplicateSigner(String),
+    #[error("trust anchors: signer {id}: {source}")]
+    SignerKey { id: SignerId, source: KeyError },
 }
 
 /// A validated trust anchor list.
@@ -63,6 +87,7 @@ pub struct TrustAnchors {
     origin: String,
     rp_id_hash: Sha256Digest,
     passkeys: Vec<(PasskeyId, AnchorKey)>,
+    signers: Vec<(SignerId, AnchorKey)>,
     recovery_key: AnchorKey,
     fingerprint: [u8; 16],
 }
@@ -97,6 +122,31 @@ impl TrustAnchors {
                 Err(source) => return Err(AnchorsError::PasskeyKey { id: pk.id, source }),
             }
         }
+        if doc.signers.len() > MAX_SIGNERS {
+            return Err(AnchorsError::TooManySigners);
+        }
+        let mut signers: Vec<(SignerId, AnchorKey)> = Vec::with_capacity(doc.signers.len());
+        for (i, signer) in doc.signers.iter().enumerate() {
+            if doc.signers[..i].iter().any(|o| o.id == signer.id) {
+                return Err(AnchorsError::DuplicateSigner(signer.id.to_string()));
+            }
+            if doc.signers[..i].iter().any(|o| o.name == signer.name) {
+                return Err(AnchorsError::DuplicateSigner(signer.name.to_string()));
+            }
+            if signer.alg != Algorithm::Es256 {
+                return Err(AnchorsError::SignerKey {
+                    id: signer.id.clone(),
+                    source: KeyError::SignerAlgorithm,
+                });
+            }
+            let key = AnchorKey::from_b64(signer.alg, &signer.public_key).map_err(|source| {
+                AnchorsError::SignerKey {
+                    id: signer.id.clone(),
+                    source,
+                }
+            })?;
+            signers.push((signer.id.clone(), key));
+        }
         if doc.recovery_key.alg != Algorithm::Es256 {
             return Err(AnchorsError::RecoveryKey(KeyError::RecoveryAlgorithm));
         }
@@ -109,6 +159,7 @@ impl TrustAnchors {
             origin: doc.origin,
             rp_id_hash: Sha256Digest::of(doc.rp_id.as_bytes()),
             passkeys,
+            signers,
             recovery_key,
             fingerprint,
         })
@@ -146,6 +197,13 @@ impl TrustAnchors {
 
     pub(crate) fn recovery_key(&self) -> &AnchorKey {
         &self.recovery_key
+    }
+
+    pub(crate) fn signer(&self, id: &SignerId) -> Option<&AnchorKey> {
+        self.signers
+            .iter()
+            .find(|(sid, _)| sid == id)
+            .map(|(_, k)| k)
     }
 }
 
@@ -264,6 +322,126 @@ mod tests {
             ("https://HUB.example.com", "hub.example.com", false),
         ] {
             assert_eq!(origin_matches_rp_id(origin, rp_id), ok, "{origin} {rp_id}");
+        }
+    }
+
+    mod signers {
+        use super::super::*;
+        use crate::signing::{RecoveryKeyPair, SignerKeyPair};
+
+        fn list(
+            recovery: &RecoveryKeyPair,
+            version: u64,
+            signers: &[(&str, &SignerKeyPair)],
+        ) -> TrustAnchorsDoc {
+            TrustAnchorsDoc {
+                v: 1,
+                version,
+                rp_id: "nett.invalid".into(),
+                origin: "https://nett.invalid".into(),
+                passkeys: vec![],
+                signers: signers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, key))| SignerDoc {
+                        id: format!("sgn_01J9Z3K8Q2T7V4X6Y8A0B2C4D{i}")
+                            .parse()
+                            .expect("id"),
+                        name: name.parse().expect("name"),
+                        alg: Algorithm::Es256,
+                        public_key: key.public_key(),
+                    })
+                    .collect(),
+                recovery_key: recovery.doc(),
+            }
+        }
+
+        #[test]
+        fn a_list_without_signers_keeps_its_form() {
+            let recovery = RecoveryKeyPair::generate().expect("key");
+            let value = serde_json::to_value(list(&recovery, 1, &[])).expect("json");
+            assert!(value.get("signers").is_none());
+        }
+
+        #[test]
+        fn signers_are_es256_unique_and_bounded() {
+            let recovery = RecoveryKeyPair::generate().expect("key");
+            let a = SignerKeyPair::generate().expect("key");
+            let b = SignerKeyPair::generate().expect("key");
+            assert!(
+                TrustAnchors::from_doc(&list(&recovery, 2, &[("mac", &a), ("laptop", &b)])).is_ok()
+            );
+            let same_name = list(&recovery, 2, &[("mac", &a), ("mac", &b)]);
+            assert!(matches!(
+                TrustAnchors::from_doc(&same_name),
+                Err(AnchorsError::DuplicateSigner(_))
+            ));
+            let mut same_id = list(&recovery, 2, &[("mac", &a), ("laptop", &b)]);
+            same_id.signers[1].id = same_id.signers[0].id.clone();
+            assert!(matches!(
+                TrustAnchors::from_doc(&same_id),
+                Err(AnchorsError::DuplicateSigner(_))
+            ));
+            let mut eddsa = list(&recovery, 2, &[("mac", &a)]);
+            eddsa.signers[0].alg = Algorithm::EdDsa;
+            eddsa.signers[0].public_key = crate::encoding::encode_b64(&[1u8; 32]);
+            assert!(matches!(
+                TrustAnchors::from_doc(&eddsa),
+                Err(AnchorsError::SignerKey { .. })
+            ));
+            let keys: Vec<SignerKeyPair> = (0..=MAX_SIGNERS)
+                .map(|_| SignerKeyPair::generate().expect("key"))
+                .collect();
+            let names: Vec<String> = (0..=MAX_SIGNERS).map(|i| format!("pc{i}")).collect();
+            let mut many = list(&recovery, 2, &[]);
+            for (i, (key, name)) in keys.iter().zip(&names).enumerate() {
+                many.signers.push(SignerDoc {
+                    id: format!("sgn_01J9Z3K8Q2T7V4X6Y8A0B2C{i:03}")
+                        .parse()
+                        .expect("id"),
+                    name: name.parse().expect("name"),
+                    alg: Algorithm::Es256,
+                    public_key: key.public_key(),
+                });
+            }
+            assert_eq!(
+                TrustAnchors::from_doc(&many).err(),
+                Some(AnchorsError::TooManySigners)
+            );
+        }
+
+        #[test]
+        fn a_signer_in_the_list_signs_and_one_outside_it_does_not() {
+            let recovery = RecoveryKeyPair::generate().expect("key");
+            let mac = SignerKeyPair::generate().expect("key");
+            let doc = list(&recovery, 2, &[("mac", &mac)]);
+            let anchors = TrustAnchors::from_doc(&doc).expect("anchors");
+            let id = doc.signers[0].id.clone();
+            let payload = crate::payload::PayloadDoc::SiteState {
+                v: 1,
+                revision: 3,
+                state: Sha256Digest::of(b"state"),
+            }
+            .to_canonical()
+            .expect("canonical");
+            let signed = mac.sign(&id, payload.clone()).expect("sign");
+            let verified = signed.verify(&anchors).expect("verified");
+            assert_eq!(
+                verified.signer,
+                crate::signed::Signer::SigningKey(id.clone())
+            );
+            assert!(verified.signer.named_in(&anchors));
+
+            let without = TrustAnchors::from_doc(&list(&recovery, 3, &[])).expect("anchors");
+            assert!(matches!(
+                signed.verify(&without),
+                Err(crate::signed::SignatureError::UnknownSigner(_))
+            ));
+            let other = SignerKeyPair::generate().expect("key");
+            assert!(matches!(
+                other.sign(&id, payload).expect("sign").verify(&anchors),
+                Err(crate::signed::SignatureError::BadSignature)
+            ));
         }
     }
 }

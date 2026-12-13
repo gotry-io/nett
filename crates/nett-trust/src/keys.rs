@@ -36,9 +36,11 @@ pub enum KeyError {
     NotUncompressed,
     #[error("the recovery key must use ES256")]
     RecoveryAlgorithm,
+    #[error("a signer's key must use ES256")]
+    SignerAlgorithm,
 }
 
-/// A public key in the trust anchors: a passkey or a recovery key.
+/// A public key in the trust anchors: a passkey, a signer or the recovery key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AnchorKey {
     alg: Algorithm,
@@ -87,9 +89,9 @@ impl AnchorKey {
             .is_ok()
     }
 
-    /// Verifies a recovery key's signature: ECDSA P-256 with SHA-256, 64-byte `r ‖ s` (the
-    /// WebCrypto output).
-    pub(crate) fn verify_recovery(&self, message: &[u8], signature: &[u8; 64]) -> bool {
+    /// Verifies a recovery key's or a signer's signature: ECDSA P-256 with SHA-256, 64-byte
+    /// `r ‖ s` (the WebCrypto output).
+    pub(crate) fn verify_fixed(&self, message: &[u8], signature: &[u8; 64]) -> bool {
         self.alg == Algorithm::Es256
             && UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &self.bytes)
                 .verify(message, signature)

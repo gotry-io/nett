@@ -155,7 +155,10 @@ pub fn admit(
             node_id: node_id.clone(),
             source,
         })?;
-    let Some((policy_hash, policy)) = verified.payload.node_policy(&node_id) else {
+    let (Some(policy_expires_at), Some((policy_hash, policy))) = (
+        verified.payload.expires_at(),
+        verified.payload.node_policy(&node_id),
+    ) else {
         return Err(AdmissionError::NoPolicy(node_id));
     };
     if !policy.has_module(Module::Mesh) {
@@ -188,7 +191,7 @@ pub fn admit(
         signer: verified.signer,
         policy_hash: *policy_hash,
         proof_hash: Sha256Digest::of(&material.proof.payload),
-        policy_expires_at: verified.payload.expires_at(),
+        policy_expires_at,
         node_id,
     })
 }
@@ -334,6 +337,7 @@ mod tests {
             rp_id: RP_ID.into(),
             origin: ORIGIN.into(),
             passkeys: vec![passkey_es.doc(), passkey_ed.doc()],
+            signers: vec![],
             recovery_key: recovery.doc(),
         })
         .expect("anchors");

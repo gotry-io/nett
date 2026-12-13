@@ -6,6 +6,7 @@
 //! a narrowed permission.
 
 use nett_core::id::NodeId;
+use nett_core::id::SignerId;
 use nett_core::prefix::IpPrefix;
 use nett_trust::admission::{AdmissionMaterial, AdmissionProofDoc, AdmissionProofKind};
 use nett_trust::encoding::Timestamp;
@@ -15,7 +16,8 @@ use nett_trust::payload::{
     MAX_RULE_PREFIXES, MeshAddresses, Module, NodeAddresses, NodePolicy, Payload, PayloadDoc, Role,
     RuleAction, ServedPort,
 };
-use nett_trust::signing::{EnrollmentKeyPair, RecoveryKeyPair};
+use nett_trust::signed::{SignedPayload, Signer};
+use nett_trust::signing::{EnrollmentKeyPair, PayloadSigner};
 use serde::Serialize;
 
 use crate::SiteError;
@@ -47,11 +49,24 @@ struct PendingInput {
 /// (`nett site invite`: the copy that had already expired before it was copied over).
 pub fn sign(
     state: &mut State,
-    recovery: &RecoveryKeyPair,
+    key: &(impl PayloadSigner + ?Sized),
     now: Timestamp,
     force: &[NodeId],
 ) -> Result<(), SiteError> {
-    sign_with(state, recovery, now, force, Some(RESIGN_BEFORE_SECS))
+    sign_with(state, key, now, force, Some(RESIGN_BEFORE_SECS), &|_| false)
+}
+
+/// Signs again, with `key` and a higher version, every artifact the signer `removed` signed, as
+/// removing it from the trust anchors needs (design/auth.md section 11.2), together with what a
+/// modifying command signs.
+pub fn sign_again(
+    state: &mut State,
+    key: &(impl PayloadSigner + ?Sized),
+    now: Timestamp,
+    removed: &SignerId,
+) -> Result<(), SiteError> {
+    let by_removed = |s: &SignedPayload| s.named_signer() == Signer::SigningKey(removed.clone());
+    sign_with(state, key, now, &[], Some(RESIGN_BEFORE_SECS), &by_removed)
 }
 
 /// Signs only the artifacts in the site that changed: what recording the Hub's events needs
@@ -60,24 +75,26 @@ pub fn sign(
 /// version is for a modifying command to list.
 pub fn sign_changed(
     state: &mut State,
-    recovery: &RecoveryKeyPair,
+    key: &(impl PayloadSigner + ?Sized),
     now: Timestamp,
 ) -> Result<(), SiteError> {
-    sign_with(state, recovery, now, &[], None)
+    sign_with(state, key, now, &[], None, &|_| false)
 }
 
 /// `renew_within`: a member's unchanged node policy closer to expiry than this many seconds gets a
-/// new version; `None` keeps every unchanged one.
+/// new version; `None` keeps every unchanged one. `again`: an unchanged artifact whose signature
+/// it picks is signed again with a new version.
 fn sign_with(
     state: &mut State,
-    recovery: &RecoveryKeyPair,
+    key: &(impl PayloadSigner + ?Sized),
     now: Timestamp,
     force: &[NodeId],
     renew_within: Option<i64>,
+    again: &dyn Fn(&SignedPayload) -> bool,
 ) -> Result<(), SiteError> {
-    if recovery.doc() != state.trust_anchors.recovery_key {
+    if !key.named_in(&state.trust_anchors) {
         return Err(SiteError::invalid(
-            "recovery.pk8 does not match the trust anchors of this site",
+            "this computer's key is not in the trust anchors of this site",
         ));
     }
     let expires_at = Timestamp::from_unix_seconds(now.unix_seconds() + PAYLOAD_VALIDITY_SECS);
@@ -91,13 +108,14 @@ fn sign_with(
                 p.input == hash
                     && !force.contains(&m.node_id)
                     && !renew_within.is_some_and(|within| expiring(&p.material, now, within))
+                    && !again(&p.material.policy)
             });
             if !keep {
                 let version = m.policy.as_ref().map_or(1, |p| p.version + 1);
                 m.policy = Some(SignedPolicy {
                     version,
                     input: hash,
-                    material: sign_node(recovery, &m.node_id, version, input, expires_at)?,
+                    material: sign_node(key, &m.node_id, version, input, expires_at)?,
                 });
             }
         } else if let Some(e) = &m.enrollment {
@@ -116,11 +134,14 @@ fn sign_with(
                 serve: m.serve.clone(),
             };
             let hash = hash_of(&input)?;
-            let keep = e.policy.as_ref().is_some_and(|p| p.input == hash);
+            let keep = e
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.input == hash && !again(&p.signed));
             if !keep {
                 let version = e.policy.as_ref().map_or(1, |p| p.version + 1);
-                let signed = recovery
-                    .sign(node_policy_payload(
+                let signed = key
+                    .sign_payload(node_policy_payload(
                         &m.node_id,
                         version,
                         input.roles,
@@ -142,18 +163,19 @@ fn sign_with(
             }
         }
         m.routes_signed = sign_routes(
-            recovery,
+            key,
             &m.node_id,
             &m.routes,
-            m.routes_signed.take(),
+            m.routes_signed.take().filter(|o| !again(&o.signed)),
             &mut m.routes_version,
             expires_at,
         )?;
     }
 
-    // A credential is signed once, when the device is added (design/devices.md section 4)
+    // A credential is signed once, when the device is added (design/devices.md section 4), and
+    // again only when the key that signed it leaves the trust anchors
     for d in state.devices.values_mut() {
-        if d.credential.signed.is_none() {
+        if d.credential.signed.as_ref().is_none_or(again) {
             let payload = PayloadDoc::EnrollmentPolicy {
                 v: 1,
                 artifacts: vec![Artifact::DeviceCredential(DeviceCredential {
@@ -166,13 +188,16 @@ fn sign_with(
             }
             .to_canonical()
             .map_err(SiteError::sign)?;
-            d.credential.signed = Some(recovery.sign(payload).map_err(SiteError::sign)?);
+            d.credential.signed = Some(key.sign_payload(payload).map_err(SiteError::sign)?);
         }
     }
 
     let rules = expand_rules(state)?;
     let input = hash_of(&rules)?;
-    let changed = state.access_rules.as_ref().is_none_or(|r| r.input != input);
+    let changed = state
+        .access_rules
+        .as_ref()
+        .is_none_or(|r| r.input != input || again(&r.signed));
     if changed && !(rules.is_empty() && state.access_rules.is_none()) {
         let version = state.access_rules.as_ref().map_or(1, |r| r.version + 1);
         let payload = PayloadDoc::EnrollmentPolicy {
@@ -185,7 +210,7 @@ fn sign_with(
         state.access_rules = Some(SignedVersion {
             version,
             input,
-            signed: recovery.sign(payload).map_err(SiteError::sign)?,
+            signed: key.sign_payload(payload).map_err(SiteError::sign)?,
         });
     }
     Ok(())
@@ -248,10 +273,10 @@ fn node_policy_payload(
     .map_err(SiteError::sign)
 }
 
-/// Signs the node policy with the recovery key and the admission proof with an enrollment key used
-/// only once (design/local-signing.md section 3).
+/// Signs the node policy with `key` and the admission proof with an enrollment key used only once
+/// (design/local-signing.md section 3).
 fn sign_node(
-    recovery: &RecoveryKeyPair,
+    key: &(impl PayloadSigner + ?Sized),
     node_id: &NodeId,
     version: u64,
     input: PolicyInput,
@@ -270,7 +295,7 @@ fn sign_node(
         expires_at,
     )?;
     Ok(AdmissionMaterial {
-        policy: recovery.sign(payload).map_err(SiteError::sign)?,
+        policy: key.sign_payload(payload).map_err(SiteError::sign)?,
         proof: enrollment
             .sign_proof(&AdmissionProofDoc {
                 v: 1,
@@ -286,7 +311,8 @@ fn sign_node(
 /// The signed node policy expires within `within` seconds (or its expiry time cannot be read).
 fn expiring(material: &AdmissionMaterial, now: Timestamp, within: i64) -> bool {
     Payload::parse(&material.policy.payload).map_or(true, |p| {
-        p.expires_at().unix_seconds() < now.unix_seconds() + within
+        p.expires_at()
+            .is_none_or(|at| at.unix_seconds() < now.unix_seconds() + within)
     })
 }
 
@@ -294,7 +320,7 @@ fn expiring(material: &AdmissionMaterial, now: Timestamp, within: i64) -> bool {
 /// routes (the node policy drops the `subnet_router` role at the same time, and members invalidate
 /// the advertisement that had taken effect).
 fn sign_routes(
-    recovery: &RecoveryKeyPair,
+    key: &(impl PayloadSigner + ?Sized),
     node_id: &NodeId,
     routes: &[IpPrefix],
     old: Option<SignedVersion>,
@@ -325,7 +351,7 @@ fn sign_routes(
     Ok(Some(SignedVersion {
         version,
         input,
-        signed: recovery.sign(payload).map_err(SiteError::sign)?,
+        signed: key.sign_payload(payload).map_err(SiteError::sign)?,
     }))
 }
 

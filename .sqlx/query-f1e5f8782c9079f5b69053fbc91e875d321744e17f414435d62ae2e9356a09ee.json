@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tokens SET signer_id = ?2 WHERE id = ?1 AND signer_id IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f1e5f8782c9079f5b69053fbc91e875d321744e17f414435d62ae2e9356a09ee"
+}

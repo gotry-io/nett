@@ -18,6 +18,7 @@ use nett_core::transport::{CertFingerprint, TransportConfig};
 use nett_trust::admission::Member;
 use nett_trust::encoding::Timestamp;
 use nett_trust::keys::X25519PublicKey;
+use nett_trust::update::accept_update;
 
 use crate::access::{AccessRules, EdgeSpec, FilterSpec, IngressSpec};
 use crate::config::{Candidate, DesiredMesh, Reachability};
@@ -452,29 +453,47 @@ impl<D: DataPlane> Engine<D> {
         if let Some(problem) = self.trust.take_problem() {
             events.emit(Event::TrustStoreFailed { reason: problem });
         }
+        let mut anchors_updated = false;
         let rejected = if desired.node_id != self.node_id {
             Some(format!(
                 "desired state is for {}, this node is {}",
                 desired.node_id, self.node_id
             ))
         } else {
-            self.trust
-                .saved()
-                .filter(|saved| saved.trust_anchors != desired.trust_anchors)
-                .map(|saved| {
-                    format!(
-                        "its trust anchors (version {}) differ from the ones this node pinned (version {}); \
-                         trust anchors change only through an update signed by the pinned ones, or after \
-                         this node leaves the network",
-                        desired.trust_anchors.version, saved.trust_anchors.version
-                    )
-                })
+            match self.trust.saved().map(|saved| &saved.trust_anchors) {
+                Some(held) if *held != desired.trust_anchors => {
+                    let accepted = desired
+                        .trust_update
+                        .as_ref()
+                        .ok_or_else(|| "it carries no update for them".to_owned())
+                        .and_then(|update| {
+                            accept_update(held, &desired.trust_anchors, update)
+                                .map_err(|e| e.to_string())
+                        });
+                    match accepted {
+                        Ok(_) => {
+                            anchors_updated = true;
+                            None
+                        }
+                        Err(why) => Some(format!(
+                            "its trust anchors (version {}) do not replace the ones this node holds \
+                             (version {}): {why}; trust anchors change only through an update the \
+                             recovery key signed, or after this node leaves the network",
+                            desired.trust_anchors.version, held.version
+                        )),
+                    }
+                }
+                _ => None,
+            }
         };
         if let Some(reason) = rejected {
             events.emit(Event::ConfigRejected {
                 reason: reason.clone(),
             });
             return Err(reason);
+        }
+        if anchors_updated {
+            self.drop_untrusted(desired, events);
         }
         // When the trust store has just been created (the first desired state), the expiry of this machine's
         // node policy is not checked (design/mesh.md section 4.2)
@@ -557,6 +576,32 @@ impl<D: DataPlane> Engine<D> {
                 false
             }
         }
+    }
+
+    /// After a trust anchor update, what only a removed key signed stops counting before the
+    /// desired state applies its artifacts, those signed again among them (design/auth.md section
+    /// 11.2). Device credentials need nothing here: each application verifies them all again.
+    fn drop_untrusted(&mut self, desired: &DesiredMesh, events: &mut impl EventSink) {
+        let anchors = &desired.anchors;
+        let mut dropped: Vec<String> = self
+            .members
+            .retain_trusted(anchors, events)
+            .into_iter()
+            .map(|id| format!("member {id}"))
+            .collect();
+        if let Some(version) = self.access.retain_trusted(anchors) {
+            dropped.push(format!("access rules v{version}"));
+        }
+        dropped.extend(
+            self.routes
+                .retain_trusted(anchors)
+                .into_iter()
+                .map(|id| format!("routes of {id}")),
+        );
+        events.emit(Event::TrustAnchorsUpdated {
+            version: desired.trust_anchors.version,
+            dropped,
+        });
     }
 
     fn save_trust(&mut self, desired: &DesiredMesh, events: &mut impl EventSink) {
@@ -3415,13 +3460,171 @@ mod tests {
         let reason = e
             .apply(&validated(forged.clone()), &mut VecSink::default())
             .expect_err("other trust anchors");
-        assert!(reason.contains("pinned"), "{reason}");
+        assert!(reason.contains("carries no update"), "{reason}");
         assert_eq!(peer_keys(&e), vec![2]);
         assert_eq!(version_of(&e, 2), Some(1));
         // Also rejected after a restart
         engine_with(1, &backend)
             .apply(&validated(forged), &mut VecSink::default())
             .expect_err("still pinned after a restart");
+    }
+
+    mod signers {
+        use super::*;
+        use crate::config::DesiredMeshDoc;
+        use nett_trust::admission::AdmissionMaterial;
+        use nett_trust::anchors::{SignerDoc, TrustAnchorsDoc};
+        use nett_trust::keys::Algorithm;
+        use nett_trust::payload::PayloadDoc;
+        use nett_trust::signed::SignedPayload;
+        use nett_trust::signing::SignerKeyPair;
+
+        fn signer_id() -> nett_core::id::SignerId {
+            "sgn_01J9Z3K8Q2T7V4X6Y8A0B2C4D6".parse().expect("id")
+        }
+
+        fn anchors(mesh: &Mesh, version: u64, signer: Option<&SignerKeyPair>) -> TrustAnchorsDoc {
+            TrustAnchorsDoc {
+                version,
+                signers: signer
+                    .map(|key| SignerDoc {
+                        id: signer_id(),
+                        name: "laptop".parse().expect("name"),
+                        alg: Algorithm::Es256,
+                        public_key: key.public_key(),
+                    })
+                    .into_iter()
+                    .collect(),
+                ..mesh.desired(1, vec![]).trust_anchors
+            }
+        }
+
+        /// A desired state with `list`, carrying the update for it signed by `by`.
+        fn with_list(
+            mut doc: DesiredMeshDoc,
+            list: TrustAnchorsDoc,
+            by: impl Fn(Vec<u8>) -> SignedPayload,
+        ) -> DesiredMeshDoc {
+            let update = PayloadDoc::TrustUpdate {
+                v: 1,
+                anchors: list.clone(),
+            };
+            doc.trust_update = Some(by(update.to_canonical().expect("canonical")));
+            doc.trust_anchors = list;
+            doc
+        }
+
+        fn by_signer(key: &SignerKeyPair, material: AdmissionMaterial) -> AdmissionMaterial {
+            AdmissionMaterial {
+                policy: key
+                    .sign(&signer_id(), material.policy.payload)
+                    .expect("sign"),
+                proof: material.proof,
+            }
+        }
+
+        #[test]
+        fn removing_a_signer_drops_what_only_it_signed() {
+            let mesh = Mesh::new(&[1, 2, 3]);
+            let laptop = SignerKeyPair::generate().expect("key");
+            let backend = MemoryBackend::default();
+            let mut e = engine_with(1, &backend);
+            e.apply(
+                &validated(mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)])),
+                &mut VecSink::default(),
+            )
+            .expect("first list");
+
+            // The laptop joins the list, then signs member 3 and the access rules
+            let rules =
+                |version| mesh.rules_doc(version, vec![allow("100.88.0.2/32", "100.88.0.1/32")]);
+            let mut added = mesh.desired(
+                1,
+                vec![
+                    mesh.material(1, 1),
+                    mesh.material(2, 1),
+                    by_signer(&laptop, mesh.material(3, 1)),
+                ],
+            );
+            added.access_rules = Some(
+                laptop
+                    .sign(&signer_id(), rules(1).to_canonical().expect("canonical"))
+                    .expect("sign"),
+            );
+            let added = with_list(added, anchors(&mesh, 2, Some(&laptop)), |p| {
+                mesh.recovery.sign(p).expect("sign")
+            });
+            e.apply(&validated(added.clone()), &mut VecSink::default())
+                .expect("the laptop's list");
+            assert_eq!(peer_keys(&e), vec![2, 3]);
+            assert_eq!(e.access.version(), Some(1));
+
+            // The laptop leaves the list: the access rules are signed again, member 3 is not
+            let mut removed = mesh.desired(
+                1,
+                vec![
+                    mesh.material(1, 1),
+                    mesh.material(2, 1),
+                    by_signer(&laptop, mesh.material(3, 1)),
+                ],
+            );
+            removed.access_rules = Some(mesh.sign(&rules(2)));
+            let removed = with_list(removed, anchors(&mesh, 3, None), |p| {
+                mesh.recovery.sign(p).expect("sign")
+            });
+            let mut events = VecSink::default();
+            e.apply(&validated(removed), &mut events)
+                .expect("the list without the laptop");
+            assert!(events.0.contains(&Event::TrustAnchorsUpdated {
+                version: 3,
+                dropped: vec![format!("member {}", node_id(3)), "access rules v1".into()],
+            }));
+            assert_eq!(peer_keys(&e), vec![2]);
+            assert_eq!(e.access.version(), Some(2));
+
+            // The list with the laptop is older now, also after a restart
+            let reason = engine_with(1, &backend)
+                .apply(&validated(added), &mut VecSink::default())
+                .expect_err("an older list");
+            assert!(reason.contains("not higher"), "{reason}");
+        }
+
+        #[test]
+        fn only_the_recovery_key_changes_the_list() {
+            let mesh = Mesh::new(&[1, 2]);
+            let laptop = SignerKeyPair::generate().expect("key");
+            let mut e = engine(1);
+            let members = || vec![mesh.material(1, 1), mesh.material(2, 1)];
+            e.apply(
+                &validated(with_list(
+                    mesh.desired(1, members()),
+                    anchors(&mesh, 2, Some(&laptop)),
+                    |p| mesh.recovery.sign(p).expect("sign"),
+                )),
+                &mut VecSink::default(),
+            )
+            .expect("the first list may come with its update");
+            let thief = SignerKeyPair::generate().expect("key");
+            let mut list = anchors(&mesh, 3, Some(&laptop));
+            list.signers.push(SignerDoc {
+                id: "sgn_01J9Z3K8Q2T7V4X6Y8A0B2C4D7".parse().expect("id"),
+                name: "thief".parse().expect("name"),
+                alg: Algorithm::Es256,
+                public_key: thief.public_key(),
+            });
+            let reason = e
+                .apply(
+                    &validated(with_list(mesh.desired(1, members()), list, |p| {
+                        laptop.sign(&signer_id(), p).expect("sign")
+                    })),
+                    &mut VecSink::default(),
+                )
+                .expect_err("a signer cannot change the list");
+            assert!(
+                reason.contains("not signed by the recovery key"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

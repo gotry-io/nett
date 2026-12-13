@@ -136,6 +136,7 @@ For example `POST /api/v1/nodes/node_…/actions/remove`. Actions are also subje
 |---|---|---|---|---|
 | Identity and access | `owner` | M1 | User | Hub |
 | | `trust` (trust anchor list) | M1 | User (signed) | Hub |
+| | `signers` (signing computers) | M1 | User (signed, in `trust`) | Hub |
 | | `passkeys` | M1 | User | Hub |
 | | `sessions` | M1 | — | Hub |
 | | `api-tokens` | M1 | User | Hub |
@@ -166,7 +167,9 @@ For example `POST /api/v1/nodes/node_…/actions/remove`. Actions are also subje
 | `status.recovery_key` | Fingerprint and creation time of the recovery key |
 | `status.backup_key` | Fingerprint and creation time of the backup public key |
 
-**`trust`** (singleton): the trust anchor list currently in effect (format in `auth.md` section 11) and its version. Read-only; when a passkey is added or removed or the recovery key is replaced, the Hub generates a new version, which takes effect once signed.
+**`trust`** (singleton): the trust anchor list currently in effect (format in `auth.md` section 11) and its version. Changed only by a trust anchor update the recovery key signed, which arrives with a push of the `site` (hub.md section 4).
+
+**`signers`**: the signing computers the trust anchor list names (ADR 0036). `POST /api/v1/signers/{id}/link` returns a one-time link code for one of them (hub.md section 3.1); each signer's owner tokens are deleted when an update removes it.
 
 **`passkeys`**: registered passkeys. See `auth.md` for registration and signing flows.
 
@@ -388,7 +391,7 @@ The number of connections is capped; idle connections periodically send comment 
 
 | Phase | Resources |
 |---|---|
-| M1 | `owner`, `trust`, `nodes`, `enrollment-tokens`, `node-policies`, `events`, `hub`, `releases`, `backups`; site: `site` (the pushed site model, hub.md section 4); mesh: `links`, `devices`, `device-credentials`, `access-rules`, `hostnames` (node names and aliases), `whois` |
+| M1 | `owner`, `trust`, `signers`, `nodes`, `enrollment-tokens`, `node-policies`, `events`, `hub`, `releases`, `backups`; site: `site` (the site model, with its revision and the signature of the computer that pushed it, hub.md section 4); mesh: `links`, `devices`, `device-credentials`, `access-rules`, `hostnames` (node names and aliases), `whois` |
 | Added with the web console (ADR 0024) | `passkeys`, `sessions`, `api-tokens` (`script`), `changes`, `action-types` |
 
 ## 9. Open questions

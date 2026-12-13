@@ -1,9 +1,10 @@
 //! `nett site`: the signing tool on the user's own computer (design/site.md). The site directory
-//! (default `~/.config/nett`) holds the recovery key `recovery.pk8` (permissions `0600`, read only
-//! when signing) and the site state `state.json`; every modifying command lists what will be
-//! signed, signs after confirmation, and rewrites `nodes/<machine>/desired.json` for machines whose
-//! desired state changed. The site model, signing and composition live in `nett-site`; this module
-//! is only the command line.
+//! (default `~/.config/nett`) holds the recovery key `recovery.pk8` and this computer's signing key
+//! `signer.pk8` (permissions `0600`, read only when signing) and the site state `state.json`, with
+//! a Hub a copy of the one the Hub holds; every modifying command lists what will be signed, signs
+//! after confirmation, and rewrites `nodes/<machine>/desired.json` for machines whose desired state
+//! changed. The site model, signing and composition live in `nett-site`; this module is only the
+//! command line.
 
 use std::ffi::OsString;
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -31,10 +32,12 @@ use nett_site::state::{
 use nett_site::updates::{Applied, Updates};
 use nett_trust::encoding::Timestamp;
 use nett_trust::payload::{PortRange, ServedPort};
-use nett_trust::signing::EnrollmentKeyPair;
+use nett_trust::signing::{EnrollmentKeyPair, PayloadSigner, RecoveryKeyPair};
 
 use crate::hub::SiteHub;
 use crate::layout::{key_values, table};
+
+mod signer;
 
 /// The first release that knows obfuscated UDP through relays (design/obfuscation.md section 5).
 const OBFS_SINCE: &str = "0.10.0";
@@ -50,7 +53,20 @@ const DEFAULT_ORIGIN: &str = "https://nett.invalid";
 pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
 
   init [--origin https://<host>]       create a site: recovery key and mesh prefixes
-  link <link code>                     link the site to a Hub; printed by `nett-hub init`
+  link <link code>                     link the site to a Hub; printed by `nett-hub init`, or
+                                       by `nett site signer add` for another signing computer
+  signer key                           create this computer's signing key and print the line
+                                       that adds it
+  signer add <name> [<key>] [--recovery <file>]
+                                       let another computer sign the site, or this one when no
+                                       key is given; prints the link code for the other computer.
+                                       Needs a Hub and the recovery key
+  signer remove <name> [--recovery <file>]
+                                       stop a computer signing: what it signed is signed again
+                                       with the recovery key, and its site token ends
+  signer link <name>                   a new link code for a signing computer that has not
+                                       linked yet
+  signers [--json]                     list the signing computers
   add <name> [--keys \"<mesh key> <identity key>\"] [--public] [--ipv4 <address>]
              [--ipv6 <address>] [--port <port>]
                                        add a machine. With a Hub it prints the one line that
@@ -118,8 +134,9 @@ Changes are listed before they are signed; --yes signs without asking (needed wh
 With a Hub, signed changes are pushed to it and reach the machines from there.
 The site directory defaults to $XDG_CONFIG_HOME/nett, or ~/.config/nett when it is not set.";
 
-/// One modification: made on a copy of the site state.
-type Change = Box<dyn FnOnce(&mut State) -> anyhow::Result<()>>;
+/// One modification: made on a copy of the site state, and made again on the Hub's site when
+/// another computer pushed first.
+type Change<'a> = Box<dyn Fn(&mut State) -> anyhow::Result<()> + 'a>;
 /// What to do once the change is saved, or after a successful push (print the one line to run on the
 /// new machine).
 type After<'a> = &'a dyn Fn(&State) -> anyhow::Result<()>;
@@ -139,6 +156,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let (mut limited, mut gateway, mut out) = (false, None::<String>, None::<PathBuf>);
     let mut dns = false;
     let mut hub_only = false;
+    let mut recovery = None::<PathBuf>;
     while let Some(arg) = parser.next()? {
         match arg {
             lexopt::Arg::Value(v) => words.push(v.string()?),
@@ -168,6 +186,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             lexopt::Arg::Long("gateway") => gateway = Some(parser.value()?.string()?),
             lexopt::Arg::Long("out") => out = Some(PathBuf::from(parser.value()?)),
             lexopt::Arg::Long("hub") => hub_only = true,
+            lexopt::Arg::Long("recovery") => recovery = Some(PathBuf::from(parser.value()?)),
             other => return Err(other.unexpected().into()),
         }
     }
@@ -179,14 +198,27 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let machine = |s: &str| -> anyhow::Result<NodeName> { Ok(s.parse()?) };
     // When linked to a Hub, every command first fetches what happened on the Hub side
     // (design/hub.md section 4)
-    if !matches!(words.as_slice(), ["init"] | ["link", _])
+    if !matches!(words.as_slice(), ["init"] | ["link", _] | ["signer", "key"])
         && let Some(hub) = SiteHub::load(&dir)?
     {
         sync(&dir, &hub, json)?;
     }
+    let recovery = recovery.as_deref();
     let change: Change = match words.as_slice() {
         ["init"] => return init(&dir, origin.as_deref().unwrap_or(DEFAULT_ORIGIN)),
         ["link", code] => return crate::hub::link(&dir, code),
+        ["signer", "key"] => return signer::key(&dir),
+        ["signer", "add", name] => {
+            return signer::add(&dir, machine(name)?, None, recovery, yes);
+        }
+        ["signer", "add", name, key] => {
+            return signer::add(&dir, machine(name)?, Some(key), recovery, yes);
+        }
+        ["signer", "remove", name] => {
+            return signer::remove(&dir, machine(name)?, recovery, yes);
+        }
+        ["signer", "link", name] => return signer::link(&dir, &machine(name)?),
+        ["signers"] => return signer::list(&dir, json),
         ["status"] => return status(&dir, None, json),
         ["status", name] => return status(&dir, Some(&machine(name)?), json),
         ["top"] => return crate::top::site(&dir),
@@ -218,7 +250,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             if to.is_some() {
                 require_release(&dir, NAMES_SINCE, "an alias is added")?;
             }
-            Box::new(move |s| Ok(s.set_alias(name, to)?))
+            Box::new(move |s| Ok(s.set_alias(name.clone(), to.clone())?))
         }
         ["device", "remove", name] => {
             let name = machine(name)?;
@@ -270,10 +302,10 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     &hub,
                     yes,
                     &name.clone(),
-                    Box::new(move |s| Ok(s.add(name, opts, id)?)),
+                    Box::new(move |s| Ok(s.add(name.clone(), opts.clone(), id.clone())?)),
                 );
             }
-            Box::new(move |s| Ok(s.add(name, opts, id)?))
+            Box::new(move |s| Ok(s.add(name.clone(), opts.clone(), id.clone())?))
         }
         ["set", name] => {
             let name = machine(name)?;
@@ -320,7 +352,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 if no_obfs {
                     s.set_obfs(&name, None, key, padding)?;
                 }
-                s.set(&name, change)?;
+                s.set(&name, change.clone())?;
                 if enabling_obfs {
                     let machine = s.machine(&name)?;
                     let port = match obfs_port.or(machine.obfs_port) {
@@ -431,7 +463,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     } else {
                         now.and_then(|r| r.obfs_port)
                     };
-                    let proxy = match (domain, now.and_then(|r| r.proxy.as_ref())) {
+                    let proxy = match (domain.clone(), now.and_then(|r| r.proxy.as_ref())) {
                         (Some(None), _) => None,
                         (Some(Some(domain)), current) => Some(RelayProxy {
                             domain,
@@ -475,7 +507,15 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 }
                 Ok(())
             };
-            return modify(&dir, yes, &[], change, Some(&show), None);
+            return modify(
+                &dir,
+                yes,
+                change,
+                Steps {
+                    saved: Some(&show),
+                    ..Steps::default()
+                },
+            );
         }
         ["remove", name] => {
             let name = machine(name)?;
@@ -484,24 +524,24 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         ["edge", name, prefixes @ ..] => {
             let name = machine(name)?;
             let containers = list_or_none(prefixes, none, "edge")?;
-            Box::new(move |s| Ok(s.set_edge(&name, containers)?))
+            Box::new(move |s| Ok(s.set_edge(&name, containers.clone())?))
         }
         ["routes", name, prefixes @ ..] => {
             let name = machine(name)?;
             let routes = list_or_none(prefixes, none, "routes")?.unwrap_or_default();
-            Box::new(move |s| Ok(s.set_routes(&name, routes)?))
+            Box::new(move |s| Ok(s.set_routes(&name, routes.clone())?))
         }
         ["serve", name, ports @ ..] => {
             let name = machine(name)?;
             let ports = served_ports(ports, none)?;
-            Box::new(move |s| Ok(s.set_serve(&name, ports)?))
+            Box::new(move |s| Ok(s.set_serve(&name, ports.clone())?))
         }
         ["allow", from, to, rest @ ..] if rest.len() <= 1 => {
             let split = |s: &str| s.split(',').map(str::to_owned).collect::<Vec<_>>();
             let (from, to) = (split(from), split(to));
             let ports = rest.first().map_or(Ok(Vec::new()), |p| parse_ports(p))?;
             Box::new(move |s| {
-                s.allow(&from, &to, ports, note)?;
+                s.allow(&from, &to, ports.clone(), note.clone())?;
                 Ok(())
             })
         }
@@ -511,7 +551,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         }
         _ => bail!(USAGE),
     };
-    modify(&dir, yes, &[], change, None, None)
+    modify(&dir, yes, change, Steps::default())
 }
 
 /// The site block the reverse proxy in front of a machine's relay needs (design/site.md section
@@ -530,9 +570,19 @@ fn proxy_block(state: &State, name: &NodeName) -> Option<String> {
 /// With a Hub, stops unless the Hub and every machine run `since` or later: a release that does not
 /// know a candidate kind rejects the whole desired state that carries one (design/obfuscation.md
 /// section 5). Without a Hub, every machine is upgraded first.
-fn require_release(dir: &Path, since: &str, what: &str) -> anyhow::Result<()> {
+pub(crate) fn require_release(dir: &Path, since: &str, what: &str) -> anyhow::Result<()> {
     let Some(hub) = SiteHub::load(dir)? else {
         return Ok(());
+    };
+    // A machine that runs the signing tool's own release knows what the tool knows: a development
+    // build carries the version of the release before it, as the machines built with it do
+    let own = env!("CARGO_PKG_VERSION");
+    let since = match (
+        since.parse::<nett_trust::release::Version>(),
+        own.parse::<nett_trust::release::Version>(),
+    ) {
+        (Ok(a), Ok(b)) if b < a => own,
+        _ => since,
     };
     let older = crate::hub::older_than(&hub, since)?;
     if !older.is_empty() {
@@ -592,11 +642,10 @@ fn upgrade(dir: &Path, names: Vec<NodeName>, hub_only: bool, yes: bool) -> anyho
     }
     outln!("Release notes: https://github.com/gotry-io/nett/releases/tag/v{release}");
     confirm(yes, "Approve and push?")?;
-    save_with_outputs(&site, &old, &new, &outputs(&new)?)?;
-    crate::hub::push(&hub, &new).with_context(|| {
-        "the approval is saved, but pushing it to the Hub failed; the next nett site command \
-         pushes it again"
-    })?;
+    let key = site.key(&new.trust_anchors)?;
+    crate::hub::push(&hub, &site, &new, &key)
+        .context("the Hub did not take the approval, so nothing was approved")?;
+    write_files(&site, &old, &new, &outputs(&new)?)?;
     if hub_too {
         outln!(
             "Pushed. The Hub upgrades to {release} now, then the machines approved with it; \
@@ -653,13 +702,14 @@ fn device_add(
     modify(
         dir,
         yes,
-        &[],
         Box::new(move |s| {
-            s.add_device(target, new)?;
+            s.add_device(target.clone(), new.clone())?;
             Ok(())
         }),
-        Some(&saved),
-        None,
+        Steps {
+            saved: Some(&saved),
+            ..Steps::default()
+        },
     )
 }
 
@@ -744,13 +794,17 @@ fn aliases(dir: &Path, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fetches what happened on the Hub side and records it in the site directory (design/hub.md
-/// section 4): machines that joined have their public keys and admission material recorded,
-/// machines that left are removed, their rules are cleaned up and re-signed with a new version
-/// (narrowing), and learned public addresses are recorded. These are only recording and narrowing,
-/// so no confirmation is needed. Skipped when the Hub is unreachable: the push after the command
-/// reports it.
+/// Brings the site up to the one the Hub holds, then fetches what happened on the Hub side and
+/// records it (design/hub.md section 4): machines that joined have their public keys and admission
+/// material recorded, machines that left are removed, their rules are cleaned up and re-signed with
+/// a new version (narrowing), and learned public addresses are recorded. These are only recording
+/// and narrowing, so no confirmation is needed. Skipped when the Hub is away: commands that read
+/// the site read this computer's copy, and a change reports that it needs the Hub.
 fn sync(dir: &Path, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
+    sync_with(&SiteDir::open(dir)?, hub, json)
+}
+
+fn sync_with(site: &SiteDir, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
     // With --json the report goes to standard error, so that standard output stays JSON
     let say = |line: String| {
         if json {
@@ -759,12 +813,24 @@ fn sync(dir: &Path, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
             outln!("{line}");
         }
     };
+    match crate::hub::fetch_site(hub, site) {
+        Ok(()) => {}
+        Err(e) if crate::hub::hub_failed(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    }
     let Ok(updates) = crate::hub::fetch_updates(hub) else {
         return Ok(());
     };
-    let site = SiteDir::open(dir)?;
     let stored = site.load()?;
-    let Some((next, applied)) = record(&site, &stored, &updates, Timestamp::now())? else {
+    let Some((next, applied)) = record(site, &stored, &updates, Timestamp::now())? else {
+        // A site the Hub holds from a release before signatures, or none: this copy becomes its
+        // revision 1 (design/hub.md section 4)
+        if site.copy_revision()? == 0 {
+            let key = site.key(&stored.trust_anchors)?;
+            if let Err(e) = crate::hub::push(hub, site, &stored, &key) {
+                say(format!("(pushing the site to the Hub failed: {e:#})"));
+            }
+        }
         return Ok(());
     };
     say("From the Hub:".to_owned());
@@ -779,10 +845,13 @@ fn sync(dir: &Path, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
     for line in describe(&stored, &next) {
         say(format!("  {line}"));
     }
-    save_with_outputs(&site, &stored, &next, &outputs(&next)?)?;
-    // If it cannot be delivered, the next command pushes again
-    if let Err(e) = crate::hub::push(hub, &next) {
-        say(format!("  (pushing this to the Hub failed: {e:#})"));
+    let key = site.key(&next.trust_anchors)?;
+    // Until the Hub takes it, the Hub keeps the events, and the next command records them again
+    match crate::hub::push(hub, site, &next, &key) {
+        Ok(_) => {
+            write_files(site, &stored, &next, &outputs(&next)?)?;
+        }
+        Err(e) => say(format!("  (pushing this to the Hub failed: {e:#})")),
     }
     say(String::new());
     Ok(())
@@ -805,7 +874,7 @@ fn record(
     if next == *stored {
         return Ok(None);
     }
-    sign_changed(&mut next, &site.recovery()?, now)?;
+    sign_changed(&mut next, &site.key(&stored.trust_anchors)?, now)?;
     Ok(Some((next, applied)))
 }
 
@@ -821,9 +890,22 @@ fn outputs(state: &State) -> anyhow::Result<Vec<(NodeName, DesiredMeshDoc)>> {
     Ok(outputs)
 }
 
-/// Saves the site state, rewrites each machine's desired state file and deletes the files of
-/// removed machines. Returns the machines whose files were written.
+/// Saves the site state of a site without a Hub and writes its machines' files as
+/// [`write_files`] does.
 fn save_with_outputs(
+    site: &SiteDir,
+    old: &State,
+    new: &State,
+    outputs: &[(NodeName, DesiredMeshDoc)],
+) -> anyhow::Result<Vec<NodeName>> {
+    let written = write_files(site, old, new, outputs)?;
+    site.save(new)?;
+    Ok(written)
+}
+
+/// Rewrites each machine's desired state file and deletes the files of removed machines. Returns
+/// the machines whose files were written.
+fn write_files(
     site: &SiteDir,
     old: &State,
     new: &State,
@@ -837,7 +919,6 @@ fn save_with_outputs(
     {
         site.remove_desired(name)?;
     }
-    site.save(new)?;
     Ok(written)
 }
 
@@ -849,7 +930,7 @@ fn enroll(
     hub: &SiteHub,
     yes: bool,
     name: &NodeName,
-    change: Change,
+    change: Change<'_>,
 ) -> anyhow::Result<()> {
     let key = EnrollmentKeyPair::generate().map_err(|e| anyhow::anyhow!("{e}"))?;
     let public_key = key.public_key();
@@ -863,13 +944,14 @@ fn enroll(
     modify(
         dir,
         yes,
-        &[],
         Box::new(move |s| {
             change(s)?;
             Ok(s.await_enrollment(&target, public_key, expires_at)?)
         }),
-        None,
-        Some(&after),
+        Steps {
+            after: Some(&after),
+            ..Steps::default()
+        },
     )
 }
 
@@ -886,45 +968,89 @@ fn list_or_none(items: &[&str], none: bool, what: &str) -> anyhow::Result<Option
     }
 }
 
-/// One modifying command (design/site.md section 7): modify, sign, list the changes, confirm, write
-/// the desired state, save the site state. Machines in `force` get their node policy re-signed even
-/// if nothing changed (`invite`). `saved` runs once the change is saved; when linked to a Hub,
-/// `after` runs after a successful push.
-fn modify(
+/// What a modifying command does besides its change.
+#[derive(Default)]
+pub(crate) struct Steps<'a> {
+    /// Machines whose node policy is signed again even if nothing changed (`invite`).
+    pub force: &'a [NodeId],
+    /// Runs once the change is saved; with a Hub, once the Hub took it.
+    pub saved: Option<After<'a>>,
+    /// With a Hub, runs after the machines confirmed.
+    pub after: Option<After<'a>>,
+    /// Signs with the recovery key, as a change of the trust anchor list does (design/auth.md
+    /// section 11.2).
+    pub recovery: Option<&'a RecoveryKeyPair>,
+}
+
+/// How often a command starts again from the Hub's site when another computer pushed first.
+const RESTARTS: usize = 3;
+
+/// One modifying command (design/site.md section 7): modify, sign, list the changes, confirm,
+/// then, with a Hub, push and wait for the machines, and without one save the site state; write the
+/// desired state files. A push the Hub refuses because another computer pushed first starts the
+/// command again from the site the Hub holds (design/hub.md section 4).
+pub(crate) fn modify(
     dir: &Path,
     yes: bool,
-    force: &[NodeId],
-    change: Change,
-    saved: Option<After<'_>>,
-    after: Option<After<'_>>,
+    change: Change<'_>,
+    steps: Steps<'_>,
 ) -> anyhow::Result<()> {
     let site = SiteDir::open(dir)?;
+    let hub = SiteHub::load(dir)?;
+    let mut restarts = 0;
+    loop {
+        match modify_once(&site, hub.as_ref(), yes, &change, &steps) {
+            Err(e)
+                if restarts < RESTARTS
+                    && e.downcast_ref::<crate::hub::SiteChanged>().is_some()
+                    && let Some(hub) = &hub =>
+            {
+                restarts += 1;
+                outln!(
+                    "Another computer changed the site meanwhile; starting again from the Hub's."
+                );
+                sync_with(&site, hub, false)?;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn modify_once(
+    site: &SiteDir,
+    hub: Option<&SiteHub>,
+    yes: bool,
+    change: &Change<'_>,
+    steps: &Steps<'_>,
+) -> anyhow::Result<()> {
     let old = site.load()?;
     let mut new = old.clone();
     change(&mut new)?;
-    let hub = SiteHub::load(dir)?;
     // Without a Hub, nobody can tell the site a public address (design/site.md section 4)
     if hub.is_none()
         && let Some(name) = new.unknown_public_addresses().first()
     {
         bail!("public machine `{name}` needs --ipv4 or --ipv6: other members dial it there");
     }
-    sign(&mut new, &site.recovery()?, Timestamp::now(), force)?;
+    let own;
+    let key: &dyn PayloadSigner = match steps.recovery {
+        Some(recovery) => recovery,
+        None => {
+            own = site.key(&old.trust_anchors)?;
+            &own
+        }
+    };
+    sign(&mut new, key, Timestamp::now(), steps.force)?;
     let lines = describe(&old, &new);
     let outputs = outputs(&new)?;
     if lines.is_empty() {
-        // Nothing to sign: only fill in missing or inconsistent desired state files; when linked to
-        // a Hub, push once more (the last push may not have been delivered; the Hub does not change
-        // the generation when the content is the same)
-        let written = write_outputs(&site, &outputs)?;
+        // Nothing to sign: only fill in missing or inconsistent desired state files
+        let written = write_outputs(site, &outputs)?;
         if written.is_empty() {
             outln!("Nothing changed.");
         }
-        match &hub {
-            Some(hub) => {
-                crate::hub::push(hub, &new)?;
-            }
-            None => print_written(&site, &written),
+        if hub.is_none() {
+            print_written(site, &written);
         }
         return Ok(());
     }
@@ -933,24 +1059,35 @@ fn modify(
     }
     confirm(
         yes,
-        if hub.is_some() {
-            "Sign and push?"
-        } else {
-            "Sign?"
+        match (hub.is_some(), steps.recovery.is_some()) {
+            (true, true) => "Sign with the recovery key and push?",
+            (true, false) => "Sign and push?",
+            (false, _) => "Sign?",
         },
     )?;
-    let written = save_with_outputs(&site, &old, &new, &outputs)?;
-    if let Some(saved) = saved {
-        saved(&new)?;
-    }
     let Some(hub) = hub else {
-        print_written(&site, &written);
+        let written = save_with_outputs(site, &old, &new, &outputs)?;
+        if let Some(saved) = steps.saved {
+            saved(&new)?;
+        }
+        print_written(site, &written);
         return Ok(());
     };
-    let (status, failed) = crate::hub::push_and_wait(&hub, &new).with_context(|| {
-        "the change is signed and saved, but pushing it to the Hub failed; the next nett site \
-         command pushes it again"
-    })?;
+    // With a Hub, a change is made once the Hub takes it (design/hub.md section 3.2)
+    let generation = match crate::hub::push(hub, site, &new, key) {
+        Ok(generation) => generation,
+        Err(e) if e.downcast_ref::<crate::hub::SiteChanged>().is_some() => return Err(e),
+        Err(e) => {
+            return Err(e.context(
+                "the Hub did not take the change, so nothing was changed; a change needs the Hub",
+            ));
+        }
+    };
+    let written = write_files(site, &old, &new, &outputs)?;
+    if let Some(saved) = steps.saved {
+        saved(&new)?;
+    }
+    let (status, failed) = crate::hub::wait(hub, &new, generation)?;
     // Machines that have not connected to the Hub yet are still applied from files
     let offline: Vec<NodeName> = written
         .into_iter()
@@ -961,8 +1098,8 @@ fn modify(
                 .any(|m| m.name == n.as_str() && m.last_seen.is_none())
         })
         .collect();
-    print_written(&site, &offline);
-    if let Some(after) = after {
+    print_written(site, &offline);
+    if let Some(after) = steps.after {
         after(&new)?;
     }
     ensure!(!failed, "some machines did not apply the change cleanly");
@@ -1049,7 +1186,6 @@ fn invite(dir: &Path, name: &NodeName, yes: bool) -> anyhow::Result<()> {
         }
         // A machine that is already a member connects to the Hub with its own identity key and
         // receives its desired state from there (design/hub.md section 3.5)
-        crate::hub::push(&hub, &state)?;
         let token = crate::hub::join_token(&hub, &state, name)?;
         outln!("{name} is already a member. On {name}, run:\n  sudo nett install {token}");
         return Ok(());
@@ -1058,7 +1194,15 @@ fn invite(dir: &Path, name: &NodeName, yes: bool) -> anyhow::Result<()> {
         let site = SiteDir::open(dir)?;
         site.load()?.machine(name)?.node_id.clone()
     };
-    modify(dir, yes, &[node], Box::new(|_| Ok(())), None, None)
+    modify(
+        dir,
+        yes,
+        Box::new(|_| Ok(())),
+        Steps {
+            force: &[node],
+            ..Steps::default()
+        },
+    )
 }
 
 fn status(dir: &Path, machine: Option<&NodeName>, json: bool) -> anyhow::Result<()> {

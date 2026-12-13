@@ -50,9 +50,16 @@ pub enum Event {
     DeviceRemoved {
         credential_id: CredentialId,
     },
-    /// A member was removed because of a revocation.
+    /// A member was removed because of a revocation, or because no key in a new trust anchor list
+    /// signed its node policy.
     MemberRemoved {
         node_id: NodeId,
+    },
+    /// A trust anchor update was accepted (design/auth.md section 11.2); `dropped` names what only a
+    /// removed key signed, which stopped counting.
+    TrustAnchorsUpdated {
+        version: u64,
+        dropped: Vec<String>,
     },
     /// WireGuard peers now match the admitted members.
     PeersApplied {
@@ -219,6 +226,9 @@ pub fn log_event(event: &Event) {
             None => tracing::warn!(%reason, "member rejected"),
         },
         Event::MemberRemoved { node_id } => tracing::info!(%node_id, "member removed"),
+        Event::TrustAnchorsUpdated { version, dropped } => {
+            tracing::info!(version, dropped = %dropped.join(", "), "trust anchors updated")
+        }
         Event::DeviceAdded {
             credential_id,
             gateway,

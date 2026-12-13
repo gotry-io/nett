@@ -16,15 +16,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use nett_mesh::config::MAX_DESIRED_BYTES;
 use nett_proto::api::{
     BackupStatus, CONNECT_PATH, EVENTS_PATH, Event, LINK_PATH, LINKS_STREAM_PATH, LinkRequest,
-    LinkResponse, MachineStatus, Problem, PushResponse, SITE_PATH, STATUS_PATH, StatusResponse,
-    UPDATES_PATH,
+    LinkResponse, MachineStatus, Problem, PushRequest, PushResponse, SIGNER_LINK_PATH, SITE_PATH,
+    STATUS_PATH, SignerLinkResponse, SiteResponse, StatusResponse, UPDATES_PATH,
 };
-use nett_proto::token::OWNER_PREFIX;
+use nett_proto::token::{Bytes32, OWNER_PREFIX};
 use nett_site::state::State;
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
 
-use crate::hub::{Hub, MAX_LINK_REQUESTS, PushError};
-use crate::{now, random, sha256};
+use crate::hub::{Hub, MAX_LINK_REQUESTS, Push, PushError};
+use crate::{LINK_VALIDITY_SECS, now, random, sha256};
 
 /// The largest link request. It holds the one-time secret and the trust anchor list, and a signed
 /// payload, the one that updates the list among them, is no larger than this.
@@ -41,10 +41,12 @@ pub fn router(hub: Arc<Hub>) -> Router {
             LINK_PATH,
             post(link).layer(DefaultBodyLimit::max(MAX_LINK_BYTES)),
         )
+        .route(SITE_PATH, get(site))
         .route(
             SITE_PATH,
             put(push).layer(DefaultBodyLimit::max(site_bytes)),
         )
+        .route(SIGNER_LINK_PATH, post(signer_link))
         .route(STATUS_PATH, get(status))
         .route(UPDATES_PATH, get(updates))
         .route(EVENTS_PATH, get(events))
@@ -80,10 +82,12 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The site's owner: a handler that takes this runs only for a request with the site's owner
-/// token. The token is in the headers, so a request without it is refused before the Hub reads
-/// its body.
-pub(crate) struct Owner;
+/// A token of the site (design/hub.md section 4): a handler that takes this runs only for a
+/// request with one. The token is in the headers, so a request without it is refused before the
+/// Hub reads its body.
+pub(crate) struct Owner {
+    token_id: String,
+}
 
 impl FromRequestParts<Arc<Hub>> for Owner {
     type Rejection = Response;
@@ -101,23 +105,41 @@ impl FromRequestParts<Arc<Hub>> for Owner {
                 "a site token is needed",
             ));
         };
-        let stored = match hub.db.hub().await {
-            Ok(row) => row.and_then(|h| h.owner_token_hash),
-            Err(e) => return Err(internal(e)),
-        };
-        match stored {
-            Some(hash) if same(&hash, &sha256(token.as_bytes())) => Ok(Self),
-            _ => Err(problem(
+        let not_valid = || {
+            problem(
                 StatusCode::UNAUTHORIZED,
                 "Unauthorized",
                 "the site token is not valid",
-            )),
+            )
+        };
+        // The ID is hex, so the first `_` after the prefix ends it
+        let Some((id, _)) = token
+            .strip_prefix(OWNER_PREFIX)
+            .and_then(|rest| rest.split_once('_'))
+        else {
+            return Err(not_valid());
+        };
+        match hub.db.token(id).await {
+            Ok(Some(row)) if same(&row.hash, &sha256(token.as_bytes())) => Ok(Self {
+                token_id: id.to_owned(),
+            }),
+            Ok(_) => Err(not_valid()),
+            Err(e) => Err(internal(e)),
         }
     }
 }
 
+/// A new token: an ID and a random secret; the Hub keeps only its hash.
+fn new_token() -> Option<(String, String)> {
+    let (id, secret) = (random::<13>().ok()?, random::<32>().ok()?);
+    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let token = format!("{OWNER_PREFIX}{id}_{}", URL_SAFE_NO_PAD.encode(secret));
+    Some((id, token))
+}
+
 /// Links the site to this Hub with the one-time secret from the link code, and pins the site's
-/// trust anchor list (design/hub.md section 3.1). Returns the site's owner token, once.
+/// trust anchor list (design/hub.md section 3.1); or links another signing computer with the code
+/// made for it, without a list. Returns the computer's token, once.
 ///
 /// The Hub reads this request before it knows who sent it, so it reads few at a time, takes no
 /// more than a link request holds and waits for it only so long (design/hub.md section 4).
@@ -162,72 +184,207 @@ pub(crate) async fn link(AxumState(hub): AxumState<Arc<Hub>>, request: Request) 
         Err(e) => return problem(StatusCode::BAD_REQUEST, "Bad link request", e.to_string()),
     };
     drop(body);
-    let anchors: TrustAnchorsDoc = match serde_json::from_value(req.trust_anchors) {
-        Ok(a) => a,
-        Err(e) => return problem(StatusCode::BAD_REQUEST, "Bad trust anchors", e.to_string()),
+    let anchors_json = match req.trust_anchors {
+        None => None,
+        Some(value) => {
+            let anchors: TrustAnchorsDoc = match serde_json::from_value(value) {
+                Ok(a) => a,
+                Err(e) => {
+                    return problem(StatusCode::BAD_REQUEST, "Bad trust anchors", e.to_string());
+                }
+            };
+            if let Err(e) = TrustAnchors::from_doc(&anchors) {
+                return problem(StatusCode::BAD_REQUEST, "Bad trust anchors", e.to_string());
+            }
+            match serde_json::to_string(&anchors) {
+                Ok(j) => Some(j),
+                Err(e) => return internal(e),
+            }
+        }
     };
-    if let Err(e) = TrustAnchors::from_doc(&anchors) {
-        return problem(StatusCode::BAD_REQUEST, "Bad trust anchors", e.to_string());
-    }
-    let (id, secret) = match (random::<13>(), random::<32>()) {
-        (Ok(id), Ok(secret)) => (id, secret),
-        _ => return internal("the system random number generator failed"),
+    let Some((id, token)) = new_token() else {
+        return internal("the system random number generator failed");
     };
-    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    let token = format!("{OWNER_PREFIX}{id}_{}", URL_SAFE_NO_PAD.encode(secret));
-    let anchors_json = match serde_json::to_string(&anchors) {
-        Ok(j) => j,
-        Err(e) => return internal(e),
+    let secret_hash = sha256(&req.secret.0);
+    let token_hash = sha256(token.as_bytes());
+    let linked = match &anchors_json {
+        Some(anchors) => hub
+            .db
+            .link(&secret_hash, now(), anchors, &id, &token_hash)
+            .await
+            .map(|done| done.then_some(None)),
+        None => hub
+            .db
+            .link_signer_token(&secret_hash, now(), &id, &token_hash)
+            .await
+            .map(|signer| signer.map(Some)),
     };
-    match hub
-        .db
-        .link(
-            &sha256(&req.secret.0),
-            now(),
-            &anchors_json,
-            &id,
-            &sha256(token.as_bytes()),
-        )
-        .await
-    {
-        Ok(true) => {
+    match linked {
+        Ok(Some(None)) => {
             tracing::info!(token_id = %id, "site linked");
             Json(LinkResponse { token }).into_response()
         }
-        Ok(false) => problem(
+        Ok(Some(Some(signer))) => {
+            tracing::info!(token_id = %id, signer_id = %signer, "signing computer linked");
+            Json(LinkResponse { token }).into_response()
+        }
+        Ok(None) => problem(
             StatusCode::FORBIDDEN,
             "Link code not accepted",
-            "the link code is wrong, expired or used; run `nett-hub init` on the Hub for a new one",
+            "the link code is wrong, expired or used; run `nett-hub init` on the Hub, or `nett \
+             site signer link <name>` for another signing computer, for a new one",
         ),
         Err(e) => internal(e),
     }
 }
 
-/// Pushes the whole site state (design/site.md section 8). Every signed artifact in it is verified
-/// against the pinned trust anchors; older versions, changed content under the same version and a
-/// revoked machine coming back are refused (design/hub.md section 4). Returns the generation.
+/// A link code for another signing computer (design/hub.md section 3.1): the one-time secret, for
+/// a signer the Hub's trust anchors name that has no token yet. It replaces a code not yet used. A
+/// signer gets one token only, so no token can make another for a signer that has linked.
+#[utoipa::path(
+    post, path = SIGNER_LINK_PATH, tag = "site",
+    params(("id" = String, Path, description = "The signer's ID, `sgn_…`")),
+    responses(
+        (status = 200, description = "The secret of the link code", body = SignerLinkResponse),
+        (status = 401, description = "No or a wrong site token", body = Problem),
+        (status = 404, description = "The trust anchors name no such signer", body = Problem),
+        (status = 409, description = "The signer has linked already", body = Problem),
+    ),
+    security(("owner_token" = [])),
+    extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("high"))),
+)]
+pub(crate) async fn signer_link(
+    _: Owner,
+    AxumState(hub): AxumState<Arc<Hub>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let anchors = match hub.db.hub().await {
+        Ok(row) => row
+            .and_then(|h| h.trust_anchors)
+            .and_then(|a| serde_json::from_str::<TrustAnchorsDoc>(&a).ok()),
+        Err(e) => return internal(e),
+    };
+    if !anchors.is_some_and(|a| a.signers.iter().any(|s| s.id.as_str() == id)) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "No such signer",
+            format!("the site's trust anchors name no signing computer {id}"),
+        );
+    }
+    let Ok(secret) = random::<32>() else {
+        return internal("the system random number generator failed");
+    };
+    let expires_at = now() + LINK_VALIDITY_SECS;
+    match hub
+        .db
+        .set_signer_link(&sha256(&secret), expires_at, &id)
+        .await
+    {
+        Ok(true) => {
+            tracing::info!(signer_id = %id, "link code made for a signing computer");
+            Json(SignerLinkResponse {
+                secret: Bytes32(secret),
+                expires_at,
+            })
+            .into_response()
+        }
+        Ok(false) => problem(
+            StatusCode::CONFLICT,
+            "Signer linked",
+            format!(
+                "signing computer {id} has linked already; one that lost its token is removed and \
+                 added again"
+            ),
+        ),
+        Err(e) => internal(e),
+    }
+}
+
+/// The site state as a signing computer last pushed it, its signature and revision (design/hub.md
+/// section 4); each `nett site` command starts from it.
+#[utoipa::path(
+    get, path = SITE_PATH, tag = "site",
+    responses(
+        (status = 200, description = "The site state as pushed", body = SiteResponse),
+        (status = 401, description = "No or a wrong site token", body = Problem),
+    ),
+    security(("owner_token" = [])),
+    extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),
+)]
+pub(crate) async fn site(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Response {
+    let row = match hub.db.site().await {
+        Ok(row) => row,
+        Err(e) => return internal(e),
+    };
+    let signature = match row.as_ref().and_then(|r| r.signature.as_deref()) {
+        Some(s) => match serde_json::from_str(s) {
+            Ok(v) => Some(v),
+            Err(e) => return internal(format!("the stored signature: {e}")),
+        },
+        None => None,
+    };
+    Json(SiteResponse {
+        state: row.as_ref().and_then(|r| r.pushed.clone()),
+        signature,
+        revision: row
+            .as_ref()
+            .and_then(|r| r.revision)
+            .and_then(|r| u64::try_from(r).ok())
+            .unwrap_or(0),
+        restored: row.is_some_and(|r| r.restored),
+    })
+    .into_response()
+}
+
+/// Pushes the whole site state (design/hub.md section 4), signed by the computer that pushes it as
+/// the revision after the Hub's. Every signed artifact in it is verified against the trust anchors;
+/// older versions, changed content under the same version and a revoked machine coming back are
+/// refused. A release before signatures pushes the state alone, which the Hub takes only while the
+/// trust anchors name no signer. Returns the generation.
 #[utoipa::path(
     put, path = SITE_PATH, tag = "site",
-    request_body(content = Object, description = "The site state, as `state.json` in the site directory"),
+    request_body = PushRequest,
     responses(
         (status = 200, description = "Accepted", body = PushResponse),
         (status = 400, description = "Not a site state", body = Problem),
-        (status = 401, description = "No or a wrong owner token", body = Problem),
+        (status = 401, description = "No or a wrong site token", body = Problem),
         (status = 409, description = "Not accepted, with the reason", body = Problem),
+        (status = 412, description = "The site changed since the computer fetched it", body = Problem),
     ),
     security(("owner_token" = [])),
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("medium"))),
 )]
-pub(crate) async fn push(_: Owner, AxumState(hub): AxumState<Arc<Hub>>, body: Bytes) -> Response {
-    let state = match State::from_json(&body) {
-        Ok(s) => s,
-        Err(e) => return problem(StatusCode::BAD_REQUEST, "Site not accepted", e.to_string()),
+pub(crate) async fn push(
+    owner: Owner,
+    AxumState(hub): AxumState<Arc<Hub>>,
+    body: Bytes,
+) -> Response {
+    let push = match serde_json::from_slice::<PushRequest>(&body) {
+        Ok(req) => match serde_json::from_value(req.signature) {
+            Ok(signature) => Push::Signed {
+                bytes: req.state.into_bytes(),
+                signature,
+            },
+            Err(e) => {
+                return problem(StatusCode::BAD_REQUEST, "Site not accepted", e.to_string());
+            }
+        },
+        Err(_) => match State::from_json(&body) {
+            Ok(s) => Push::Unsigned(Box::new(s)),
+            Err(e) => return problem(StatusCode::BAD_REQUEST, "Site not accepted", e.to_string()),
+        },
     };
-    match hub.push(state, now()).await {
+    drop(body);
+    match hub.push(push, &owner.token_id, now()).await {
         Ok(generation) => {
             tracing::info!(generation, "site pushed");
             Json(PushResponse { generation }).into_response()
         }
+        Err(e @ PushError::Stale { .. }) => problem(
+            StatusCode::PRECONDITION_FAILED,
+            "Site changed",
+            e.to_string(),
+        ),
         Err(PushError::Rejected(reason)) => {
             tracing::warn!(%reason, "site push rejected");
             problem(StatusCode::CONFLICT, "Site not accepted", reason)
@@ -249,7 +406,7 @@ pub(crate) async fn push(_: Owner, AxumState(hub): AxumState<Arc<Hub>>, body: By
     get, path = UPDATES_PATH, tag = "site",
     responses(
         (status = 200, description = "The updates (nett_site::updates::Updates)", body = Object),
-        (status = 401, description = "No or a wrong owner token", body = Problem),
+        (status = 401, description = "No or a wrong site token", body = Problem),
     ),
     security(("owner_token" = [])),
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),
@@ -270,7 +427,7 @@ pub(crate) async fn updates(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Re
         (status = 200, description = "Server-sent events: `status` (a `LiveStatus`), `sample` \
             (a `LiveSample`), and `resync` when messages were dropped and the status is to be \
             read again", content_type = "text/event-stream", body = String),
-        (status = 401, description = "No or a wrong owner token", body = Problem),
+        (status = 401, description = "No or a wrong site token", body = Problem),
         (status = 503, description = "As many live views as the Hub serves are open", body = Problem),
     ),
     security(("owner_token" = [])),
@@ -309,7 +466,7 @@ pub(crate) async fn links_stream(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) 
     responses(
         (status = 200, description = "Newest first", body = Vec<Event>),
         (status = 400, description = "`node` is not a node ID", body = Problem),
-        (status = 401, description = "No or a wrong owner token", body = Problem),
+        (status = 401, description = "No or a wrong site token", body = Problem),
     ),
     security(("owner_token" = [])),
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),
@@ -358,7 +515,7 @@ pub(crate) async fn events(
     get, path = STATUS_PATH, tag = "machines",
     responses(
         (status = 200, description = "The status of every machine", body = StatusResponse),
-        (status = 401, description = "No or a wrong owner token", body = Problem),
+        (status = 401, description = "No or a wrong site token", body = Problem),
     ),
     security(("owner_token" = [])),
     extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),

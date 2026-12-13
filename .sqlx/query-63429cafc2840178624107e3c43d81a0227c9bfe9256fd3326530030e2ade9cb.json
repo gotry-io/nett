@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM tokens WHERE signer_id = ?2 AND id != ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "63429cafc2840178624107e3c43d81a0227c9bfe9256fd3326530030e2ade9cb"
+}

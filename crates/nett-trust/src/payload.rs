@@ -2,6 +2,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::anchors::TrustAnchorsDoc;
 use crate::canonical::{CanonicalError, parse_canonical, to_canonical};
 use crate::encoding::{Sha256Digest, Timestamp};
 use crate::keys::{Ed25519PublicKey, X25519PublicKey};
@@ -40,6 +41,15 @@ pub enum PayloadDoc {
         v: u64,
         artifacts: Vec<Artifact>,
         expires_at: Timestamp,
+    },
+    /// The whole new trust anchor list, signed by the recovery key (design/auth.md section 11.2).
+    TrustUpdate { v: u64, anchors: TrustAnchorsDoc },
+    /// A site state pushed to the Hub: the revision it creates and the SHA-256 of its bytes
+    /// (design/hub.md section 4). Only signing computers and the Hub verify it.
+    SiteState {
+        v: u64,
+        revision: u64,
+        state: Sha256Digest,
     },
 }
 
@@ -334,7 +344,10 @@ impl Payload {
         }
         let artifacts = doc.artifacts();
         let version = match &doc {
-            PayloadDoc::ChangeApproval { v, .. } | PayloadDoc::EnrollmentPolicy { v, .. } => *v,
+            PayloadDoc::ChangeApproval { v, .. }
+            | PayloadDoc::EnrollmentPolicy { v, .. }
+            | PayloadDoc::TrustUpdate { v, .. }
+            | PayloadDoc::SiteState { v, .. } => *v,
         };
         if version != PAYLOAD_V1 {
             return Err(PayloadError::Format(version));
@@ -403,10 +416,12 @@ impl Payload {
         &self.hash
     }
 
-    pub fn expires_at(&self) -> Timestamp {
+    /// When the approval expires; a trust anchor update and a site state do not.
+    pub fn expires_at(&self) -> Option<Timestamp> {
         match &self.doc {
             PayloadDoc::ChangeApproval { expires_at, .. }
-            | PayloadDoc::EnrollmentPolicy { expires_at, .. } => *expires_at,
+            | PayloadDoc::EnrollmentPolicy { expires_at, .. } => Some(*expires_at),
+            PayloadDoc::TrustUpdate { .. } | PayloadDoc::SiteState { .. } => None,
         }
     }
 
@@ -456,6 +471,7 @@ impl PayloadDoc {
         match self {
             PayloadDoc::ChangeApproval { artifacts, .. }
             | PayloadDoc::EnrollmentPolicy { artifacts, .. } => artifacts,
+            PayloadDoc::TrustUpdate { .. } | PayloadDoc::SiteState { .. } => &[],
         }
     }
 
@@ -641,7 +657,7 @@ pub(crate) mod tests {
         let mut unknown_role = policy_value();
         unknown_role["roles"] = json!(["router"]);
         let mut unknown_kind = payload_value(vec![policy_value()]);
-        unknown_kind["kind"] = json!("trust_update");
+        unknown_kind["kind"] = json!("group_update");
         for v in [
             extra,
             payload_value(vec![extra_in_policy]),

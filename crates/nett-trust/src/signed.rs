@@ -1,7 +1,7 @@
 //! Signed artifacts: the bytes of a signed payload plus a signature, verified against the trust
 //! anchors (design/auth.md sections 10.2, 10.3, 10.5).
 
-use nett_core::id::PasskeyId;
+use nett_core::id::{PasskeyId, SignerId};
 use serde::{Deserialize, Serialize};
 
 use crate::anchors::TrustAnchors;
@@ -39,6 +39,12 @@ pub enum PayloadSignature {
         #[serde(with = "b64")]
         signature: Vec<u8>,
     },
+    /// A signing computer's key (ADR 0036).
+    Signer {
+        signer_id: SignerId,
+        #[serde(with = "b64_fixed")]
+        signature: [u8; 64],
+    },
     Recovery {
         #[serde(with = "b64_fixed")]
         signature: [u8; 64],
@@ -46,10 +52,22 @@ pub enum PayloadSignature {
 }
 
 /// The signer: which key in the trust anchors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Signer {
     Passkey(PasskeyId),
+    SigningKey(SignerId),
     RecoveryKey,
+}
+
+impl Signer {
+    /// Whether `anchors` name this signer: the recovery key always is.
+    pub fn named_in(&self, anchors: &TrustAnchors) -> bool {
+        match self {
+            Self::RecoveryKey => true,
+            Self::Passkey(id) => anchors.passkey(id).is_some(),
+            Self::SigningKey(id) => anchors.signer(id).is_some(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -58,6 +76,8 @@ pub enum SignatureError {
     TooLarge { len: usize },
     #[error("passkey {0} is not in the trust anchors")]
     UnknownPasskey(PasskeyId),
+    #[error("signer {0} is not in the trust anchors")]
+    UnknownSigner(SignerId),
     #[error("webauthn: {0}")]
     WebAuthn(&'static str),
     #[error("signature does not verify against the trust anchors")]
@@ -74,6 +94,16 @@ pub struct VerifiedPayload {
 }
 
 impl SignedPayload {
+    /// The key the signature names, before it is verified: for choosing what to sign again when
+    /// a signer leaves the trust anchors (design/auth.md section 11.2).
+    pub fn named_signer(&self) -> Signer {
+        match &self.signature {
+            PayloadSignature::Webauthn { passkey_id, .. } => Signer::Passkey(passkey_id.clone()),
+            PayloadSignature::Signer { signer_id, .. } => Signer::SigningKey(signer_id.clone()),
+            PayloadSignature::Recovery { .. } => Signer::RecoveryKey,
+        }
+    }
+
     /// Verifies the signature first, then parses the payload: before the signature only a length
     /// check is done, and untrusted content is not parsed.
     pub fn verify(&self, anchors: &TrustAnchors) -> Result<VerifiedPayload, SignatureError> {
@@ -100,10 +130,22 @@ impl SignedPayload {
                 )?;
                 Signer::Passkey(passkey_id.clone())
             }
+            PayloadSignature::Signer {
+                signer_id,
+                signature,
+            } => {
+                let key = anchors
+                    .signer(signer_id)
+                    .ok_or_else(|| SignatureError::UnknownSigner(signer_id.clone()))?;
+                if !key.verify_fixed(&self.payload, signature) {
+                    return Err(SignatureError::BadSignature);
+                }
+                Signer::SigningKey(signer_id.clone())
+            }
             PayloadSignature::Recovery { signature } => {
                 if !anchors
                     .recovery_key()
-                    .verify_recovery(&self.payload, signature)
+                    .verify_fixed(&self.payload, signature)
                 {
                     return Err(SignatureError::BadSignature);
                 }

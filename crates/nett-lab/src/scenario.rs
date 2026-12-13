@@ -28,6 +28,7 @@ mod port_block;
 mod port_change;
 mod relay_proxy;
 mod serve;
+mod signers;
 mod throughput;
 mod wireguard_block;
 pub use devices::devices;
@@ -43,6 +44,7 @@ pub use port_block::relay_port_block;
 pub use port_change::port_change;
 pub use relay_proxy::relay_proxy;
 pub use serve::serve;
+pub use signers::signers;
 pub use throughput::throughput;
 pub use wireguard_block::wireguard_block;
 
