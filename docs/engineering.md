@@ -90,6 +90,7 @@ open item, compare the behavior of every caller before sharing an implementation
 
 ### Authorization and protocol
 
+- [x] `SiteHub` and `HubConfig` each own a private `hub.json` in a different directory. The site holds an owner credential and the node pins its Hub. Both readers reject the other format and mixed records. Both writers use mode `0600`.
 - [x] `proto::api` paths drive clients, routing and OpenAPI. `published_owner_operations_require_authentication` checks methods and permissions against the running router.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
 - [x] The lab redacts protocol tokens at the command error and report boundaries. A test checks join tokens, link codes and owner tokens in arguments, standard error and report details.
@@ -99,6 +100,7 @@ open item, compare the behavior of every caller before sharing an implementation
 
 ### Mesh and forwarding
 
+- [x] Desired state accepts up to 256 members. The relay separately bounds handshake checks at 1024 assigned members. Tests cover each limit and one above it. The resolved assignment keeps `ProbeToken` redacted through the relay service.
 - [x] `path` owns pair roles and probe timing. `both_ends_agree_on_who_decides_and_whether_to_coordinate` covers both directions of each pair. The probe driver is private.
 - [x] `dataplane` owns the backend kind, `forward` the redirect table and limits, and `sys` the platform calls. Status serialization, forwarding under load and peer identity tests protect these boundaries.
 - [x] `linux::nft` encodes appended inet rules, metadata and verdicts. The host firewall prepends rules with its own interface encoding. Netlink tests check byte order. Linux lab scenarios cover access, gateway forwarding and devices.
@@ -132,8 +134,5 @@ open item, compare the behavior of every caller before sharing an implementation
 - Splitting release installation and HTTPS out of the node crate would change the package
   boundary shared with the Hub. Keep that edge until a separate design weighs build cost
   against reuse.
-- Keep the site's owner credentials and the node's Hub pin separate even though both files
-  are called `hub.json`. Keep the relay assignment ceiling separate from the site's member
-  ceiling. Changing these formats or capacities needs a compatibility or resource decision.
 - Preserve distinct certificate lifetimes, sender-specific protocol timestamps, and
   create-only, atomic replacement and mode-preserving file writes. Their contracts differ.

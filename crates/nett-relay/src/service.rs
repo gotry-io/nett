@@ -412,7 +412,7 @@ fn convert(a: &RelayAssignment) -> Assignment {
                     public_key: m.public_key,
                     address: port.as_ref().map(|p| p.0).or(m.address),
                     obfs: port.is_some(),
-                    token: m.token.0,
+                    token: m.token.clone(),
                 }
             })
             .collect(),

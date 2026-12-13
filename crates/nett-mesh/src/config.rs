@@ -790,6 +790,36 @@ mod tests {
     use crate::testutil::{Mesh, node_id};
 
     #[test]
+    fn a_desired_relay_list_stops_at_the_site_member_limit() {
+        let mesh = Mesh::new(&[1]);
+        let prefixes = mesh.desired(1, vec![]).prefixes;
+        let mut relay = RelayDoc {
+            port: 41822,
+            tls_port: None,
+            proxied: None,
+            members: (0..=256)
+                .map(|n| RelayMemberDoc {
+                    node: NodeId::from_parts(n, [0; 10]),
+                    address: None,
+                    token: ProbeToken([1; 32]),
+                    obfs: None,
+                })
+                .collect(),
+            links: vec![],
+            obfs: None,
+        };
+        assert_eq!(
+            check_relay(&relay, &prefixes),
+            Err(ConfigError::TooMany {
+                what: "relay members",
+                max: 256
+            })
+        );
+        relay.members.pop();
+        check_relay(&relay, &prefixes).expect("256 assigned members");
+    }
+
+    #[test]
     fn revocation_count_is_bounded() {
         let mesh = Mesh::new(&[1]);
         let mut doc = mesh.desired(1, vec![]);

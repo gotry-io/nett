@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use nett_mesh::config::ProbeToken;
 use nett_mesh::probe::{
     self, KeyId, OuterProbe, ProbeKey, RELAY_PROBE, THROUGH_PROBE, THROUGH_REPLY, Through,
 };
@@ -18,7 +19,7 @@ use crate::wg::{self, Index, Mac1Key, Message};
 
 /// The maximum number of members one relay serves: a handshake initiation requires trying `mac1`
 /// for each one.
-pub const MAX_MEMBERS: usize = 1024;
+const MAX_ASSIGNED_MEMBERS: usize = 1024;
 /// Upper limits for pending entries and for established entries.
 const MAX_PENDING: usize = 4096;
 const MAX_SESSIONS: usize = 16 * 1024;
@@ -122,12 +123,12 @@ pub struct AssignedMember {
     /// `address` is the member's own obfuscated port, reached through the relay's obfuscated port
     /// (design/obfuscation.md section 2).
     pub obfs: bool,
-    pub token: [u8; 32],
+    pub token: ProbeToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssignmentError {
-    #[error("assignment has {0} members, more than {MAX_MEMBERS}")]
+    #[error("assignment has {0} members, more than {MAX_ASSIGNED_MEMBERS}")]
     TooManyMembers(usize),
     #[error("member {0} is listed twice")]
     DuplicateMember(X25519PublicKey),
@@ -241,7 +242,7 @@ impl Relay {
         members: &[AssignedMember],
         connections: &[(X25519PublicKey, X25519PublicKey)],
     ) -> Result<Self, AssignmentError> {
-        if members.len() > MAX_MEMBERS {
+        if members.len() > MAX_ASSIGNED_MEMBERS {
             return Err(AssignmentError::TooManyMembers(members.len()));
         }
         let mut seen = HashSet::new();
@@ -267,7 +268,7 @@ impl Relay {
                     public_key: m.public_key,
                     mac1: Mac1Key::for_public_key(m.public_key.as_bytes()),
                     key_id: KeyId::of(m.public_key.as_bytes()),
-                    probe_key: ProbeKey::from_token(&m.token),
+                    probe_key: ProbeKey::from_token(&m.token.0),
                     assigned: m.address,
                     bound: m.address.map(|a| {
                         if m.obfs {
@@ -834,7 +835,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address: a.map(sock),
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         Relay::new(
             &[
@@ -867,6 +868,40 @@ mod tests {
     }
 
     #[test]
+    fn the_relay_bounds_its_own_handshake_work() {
+        let mut members: Vec<_> = (0..=1024u32)
+            .map(|n| {
+                let mut key = [0; 32];
+                key[..4].copy_from_slice(&n.to_le_bytes());
+                AssignedMember {
+                    public_key: X25519PublicKey::from_bytes(key),
+                    address: None,
+                    obfs: false,
+                    token: ProbeToken([211; 32]),
+                }
+            })
+            .collect();
+        assert!(matches!(
+            Relay::new(&members, &[]),
+            Err(AssignmentError::TooManyMembers(1025))
+        ));
+        members.pop();
+        Relay::new(&members, &[]).expect("1024 allocated members");
+    }
+
+    #[test]
+    fn a_relay_assignment_hides_its_probe_token() {
+        let assigned = AssignedMember {
+            public_key: X25519PublicKey::from_bytes(A),
+            address: None,
+            obfs: false,
+            token: ProbeToken([211; 32]),
+        };
+        let text = format!("{assigned:?}");
+        assert!(!text.contains("211, 211"));
+    }
+
+    #[test]
     fn forwards_handshake_and_data_and_binds_dial_only_member() {
         let mut r = relay();
         let now = Instant::now();
@@ -896,7 +931,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         // C joins with a link to A; B and A keep their link, binding and sessions
         r.reassign(
@@ -958,7 +993,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address: None,
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         Relay::new(
             &[member(D), member(E), member(C)],
@@ -1101,7 +1136,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         let (public, local) = ("198.51.100.1:41820", "127.0.0.1:41820");
         let now = Instant::now();
@@ -1154,7 +1189,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         let links = [(key(A), key(B))];
         let mut r = relay();
@@ -1221,7 +1256,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         let mut r = relay();
         let now = Instant::now();
@@ -1498,7 +1533,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         Relay::new(
             &[

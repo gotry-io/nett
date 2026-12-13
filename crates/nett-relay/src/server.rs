@@ -409,6 +409,7 @@ fn save_or_warn(path: &Path, snapshot: &RelayState) {
 mod tests {
     use super::*;
     use crate::relay::AssignedMember;
+    use nett_mesh::config::ProbeToken;
     use nett_mesh::probe::{KeyId, OuterProbe, OuterReply, ProbeKey, RELAY_PROBE};
     use nett_trust::keys::X25519PublicKey;
 
@@ -428,7 +429,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address,
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         let relay = Relay::new(
             &[
@@ -527,7 +528,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address,
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         let relay = Relay::new(
             &[
@@ -672,13 +673,13 @@ mod tests {
                     public_key: X25519PublicKey::from_bytes(a),
                     address: None,
                     obfs: false,
-                    token: [1; 32],
+                    token: ProbeToken([1; 32]),
                 },
                 AssignedMember {
                     public_key: X25519PublicKey::from_bytes(c),
                     address: Some(c_port),
                     obfs: true,
-                    token: [3; 32],
+                    token: ProbeToken([3; 32]),
                 },
             ],
             &[(
@@ -795,7 +796,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address,
             obfs: false,
-            token: [k[0]; 32],
+            token: ProbeToken([k[0]; 32]),
         };
         let relay = Relay::new(
             &[

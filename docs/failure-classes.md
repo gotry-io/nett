@@ -426,6 +426,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 **Guards**
 
 - `nett-core:a_serialized_configuration_carries_no_key`
+- `nett-cli:site_and_node_hub_files_are_private_and_reject_each_other`
+- `nett-relay:a_relay_assignment_hides_its_probe_token`
 - `nett-lab:reports_and_command_errors_hide_tokens`
 - `nett-proto:link_credentials_stay_out_of_debug_output`
 - `nett-cli:join_prefers_an_explicit_token_and_keeps_both_inputs_out_of_errors`
@@ -525,6 +527,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_service_started_with_launchds_limit_forwards_every_connection_its_bound_allows`
 - `nett-mesh:a_connection_beyond_the_bound_waits_until_one_closes`
 - `nett-relay:a_connection_over_the_bound_is_closed_as_it_is_accepted`
+- `nett-relay:the_relay_bounds_its_own_handshake_work`
+- `nett-mesh:a_desired_relay_list_stops_at_the_site_member_limit`
 - `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
 - `nett-mesh:a_full_table_makes_new_connections_wait`
 - `nett-mesh:the_listen_queue_holds_as_many_handshakes_as_the_bound`
