@@ -43,14 +43,18 @@ pub enum WriteMode {
 #[cfg(unix)]
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: WriteMode) -> std::io::Result<()> {
     use std::fs::{self, OpenOptions, Permissions};
+    use std::hash::{BuildHasher as _, RandomState};
     use std::io::{Error, ErrorKind, Write as _};
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let dir = path
         .parent()
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing file name"))?;
+    // Containers can reuse the same PID after every crash. Vary the names across
+    // writes. Exclusive creation, independent of the suffix, establishes ownership.
+    let nonce = RandomState::new().hash_one(std::process::id());
     for attempt in 0..128 {
-        let tmp = dir.join(format!(".nett-{}-{attempt}.tmp", std::process::id()));
+        let tmp = dir.join(format!(".nett-{nonce:016x}-{attempt}.tmp"));
         if tmp.file_name() == path.file_name() {
             continue;
         }
@@ -130,6 +134,20 @@ mod tests {
             0o600
         );
         assert_eq!(std::fs::read_dir(dir.path()).expect("entries").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftovers_from_a_reused_process_id_do_not_block_publication() {
+        let dir = tempfile::tempdir().expect("directory");
+        for attempt in 0..128 {
+            let name = format!(".nett-{}-{attempt}.tmp", std::process::id());
+            std::fs::write(dir.path().join(name), b"other").expect("old entry");
+        }
+        let path = dir.path().join("upgrade.json");
+        write_private(&path, b"{}").expect("fresh name");
+        assert_eq!(std::fs::read(path).expect("published"), b"{}");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("entries").count(), 129);
     }
 
     #[cfg(unix)]

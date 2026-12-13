@@ -92,16 +92,27 @@ impl RelayCert {
         std::fs::create_dir_all(dir).map_err(io("creating", dir))?;
         if !key_path.try_exists().map_err(io("checking", &key_path))? {
             let key = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| CertError::Random)?;
-            write_atomic(&key_path, key.as_ref(), WriteMode::CreatePrivate)
-                .map_err(io("writing", &key_path))?;
+            publish(&key_path, key.as_ref())?;
         }
         let (key, pair) = read_key(&key_path)?;
         let mut serial = [0u8; 16];
         rng.fill(&mut serial).map_err(|_| CertError::Random)?;
         let cert = self_signed(&pair, serial);
-        write_atomic(&cert_path, &cert, WriteMode::CreatePrivate)
-            .map_err(io("writing", &cert_path))?;
-        Ok(Self { cert, key })
+        if publish(&cert_path, &cert)? {
+            Ok(Self { cert, key })
+        } else {
+            Self::load(dir)
+        }
+    }
+}
+
+/// A concurrent creator can win either write. Always read the winning key before
+/// signing, and use the winning certificate because its serial determines the pin.
+fn publish(path: &Path, bytes: &[u8]) -> Result<bool, CertError> {
+    match write_atomic(path, bytes, WriteMode::CreatePrivate) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => Ok(false),
+        Err(e) => Err(io("writing", path)(e)),
     }
 }
 
@@ -174,6 +185,32 @@ mod tests {
     use super::*;
     use nett_core::transport::TlsCheck;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn concurrent_creators_load_the_same_relay_identity() {
+        let dir = tempfile::tempdir().expect("relay");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        RelayCert::load_or_create(dir.path())
+                    })
+                })
+                .collect();
+            let pairs: Vec<_> = workers
+                .into_iter()
+                .map(|worker| worker.join().expect("creator").expect("pair"))
+                .collect();
+            let loaded = RelayCert::load(dir.path()).expect("identity");
+            crate::entry::cert_acceptor(&loaded).expect("matching pair");
+            for pair in pairs {
+                assert!(pair.key_der() == loaded.key_der());
+                assert_eq!(pair.fingerprint(), loaded.fingerprint());
+            }
+        });
+    }
 
     #[test]
     fn a_missing_certificate_is_reissued_with_the_existing_private_key() {

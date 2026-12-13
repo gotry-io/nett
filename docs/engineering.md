@@ -108,7 +108,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `path` owns pair roles and probe timing. `both_ends_agree_on_who_decides_and_whether_to_coordinate` covers both directions of each pair. The probe driver is private.
 - [x] `dataplane` owns the backend kind, `forward` the redirect table and limits, and `sys` the platform calls. Status serialization, forwarding under load and peer identity tests protect these boundaries.
 - [x] `linux::nft` encodes appended inet rules, metadata and verdicts. The host firewall prepends rules with its own interface encoding. Netlink tests check byte order. Linux lab scenarios cover access, gateway forwarding and devices.
-- [x] `relay::cert` creates missing credentials exclusively. A surviving key can sign a new certificate. Its new serial changes the fingerprint. A surviving certificate without its key requires explicit recovery ([mesh §5.3](design/mesh.md)).
+- [x] `relay::cert` creates missing credentials exclusively. Concurrent creators load the same key and certificate. A surviving key can sign a new certificate. Its new serial changes the fingerprint. A surviving certificate without its key requires explicit recovery ([mesh §5.3](design/mesh.md)).
 - [x] `transport::pin` verifies both Hub and relay fingerprints. The relay handshake test tries matching and mismatched fingerprints. Proxy and public HTTPS clients retain their system trust policies.
 - [x] `forward::Target` owns loopback binding, restart delay and recovery. Transport tests cover a busy port, a pre-bound port, live reconfiguration and task cleanup on error.
 - [x] `core::transport` handles UDP socket addresses. Tests cover mapped sources, IPv4-only sends, native IPv6 and interface scope.
