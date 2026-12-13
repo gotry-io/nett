@@ -436,6 +436,9 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:desired_state_is_replaced_whole_and_keeps_its_mode`
 - `nett-core:a_serialized_configuration_carries_no_key`
 - `nett-cli:site_and_node_hub_files_are_private_and_reject_each_other`
+- `nett-relay:a_missing_certificate_is_reissued_with_the_existing_private_key`
+- `nett-relay:a_missing_private_key_never_silently_rotates_the_certificate`
+- `nett-relay:a_damaged_key_is_kept_when_the_certificate_is_missing`
 - `nett-relay:a_relay_assignment_hides_its_probe_token`
 - `nett-lab:reports_and_command_errors_hide_tokens`
 - `nett-proto:link_credentials_stay_out_of_debug_output`

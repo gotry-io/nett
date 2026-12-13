@@ -4,10 +4,9 @@
 //! certificate by its SHA-256 fingerprint, so its names and validity carry no meaning; the certificate
 //! is still well-formed X.509 so that TLS libraries accept it.
 
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
+use nett_core::file::{WriteMode, write_atomic};
 use nett_core::transport::CertFingerprint;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -48,6 +47,10 @@ pub enum CertError {
         "{0} has no TLS certificate and key; the nett service creates them before it starts the relay"
     )]
     Missing(String),
+    #[error(
+        "the TLS certificate in {0} has no private key; restore the matching key or move the certificate aside to create a new identity with a different fingerprint"
+    )]
+    MissingKey(String),
     #[error("the system random number generator failed")]
     Random,
 }
@@ -70,57 +73,48 @@ impl RelayCert {
         if !(key_path.exists() && cert_path.exists()) {
             return Err(CertError::Missing(dir.display().to_string()));
         }
-        let key =
-            zeroize::Zeroizing::new(std::fs::read(&key_path).map_err(io("reading", &key_path))?);
-        Ed25519KeyPair::from_pkcs8(&key)
-            .map_err(|_| CertError::BadKey(key_path.display().to_string()))?;
+        let (key, _) = read_key(&key_path)?;
         let cert = std::fs::read(&cert_path).map_err(io("reading", &cert_path))?;
         Ok(Self { cert, key })
     }
 
-    /// Loads the certificate from `dir`, creating the key and certificate when there are none. The key
-    /// file is `0600`.
+    /// Create only missing credentials. A new certificate has a new fingerprint even
+    /// when its private key survived. Never rotate that key automatically.
     pub fn load_or_create(dir: &Path) -> Result<Self, CertError> {
         let (cert_path, key_path) = (dir.join(CERT_FILE), dir.join(KEY_FILE));
-        if key_path.exists() && cert_path.exists() {
+        if cert_path.try_exists().map_err(io("checking", &cert_path))? || cert_path.is_symlink() {
+            if !key_path.try_exists().map_err(io("checking", &key_path))? {
+                return Err(CertError::MissingKey(dir.display().to_string()));
+            }
             return Self::load(dir);
         }
         let rng = SystemRandom::new();
-        let key = zeroize::Zeroizing::new(
-            Ed25519KeyPair::generate_pkcs8(&rng)
-                .map_err(|_| CertError::Random)?
-                .as_ref()
-                .to_vec(),
-        );
-        let pair = Ed25519KeyPair::from_pkcs8(&key)
-            .map_err(|_| CertError::BadKey(key_path.display().to_string()))?;
+        std::fs::create_dir_all(dir).map_err(io("creating", dir))?;
+        if !key_path.try_exists().map_err(io("checking", &key_path))? {
+            let key = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| CertError::Random)?;
+            write_atomic(&key_path, key.as_ref(), WriteMode::CreatePrivate)
+                .map_err(io("writing", &key_path))?;
+        }
+        let (key, pair) = read_key(&key_path)?;
         let mut serial = [0u8; 16];
         rng.fill(&mut serial).map_err(|_| CertError::Random)?;
         let cert = self_signed(&pair, serial);
-        std::fs::create_dir_all(dir).map_err(io("creating", dir))?;
-        write_new(&key_path, &key).map_err(io("writing", &key_path))?;
-        write_new(&cert_path, &cert).map_err(io("writing", &cert_path))?;
+        write_atomic(&cert_path, &cert, WriteMode::CreatePrivate)
+            .map_err(io("writing", &cert_path))?;
         Ok(Self { cert, key })
     }
+}
+
+fn read_key(path: &Path) -> Result<(zeroize::Zeroizing<Vec<u8>>, Ed25519KeyPair), CertError> {
+    let key = zeroize::Zeroizing::new(std::fs::read(path).map_err(io("reading", path))?);
+    let pair = Ed25519KeyPair::from_pkcs8(&key)
+        .map_err(|_| CertError::BadKey(path.display().to_string()))?;
+    Ok((key, pair))
 }
 
 fn io(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> CertError {
     let path = path.display().to_string();
     move |source| CertError::Io { what, path, source }
-}
-
-/// Writes a new file with mode `0600` through a temporary name.
-fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)
 }
 
 /// DER: a tag, its length and the content.
@@ -180,6 +174,50 @@ mod tests {
     use super::*;
     use nett_core::transport::TlsCheck;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_missing_certificate_is_reissued_with_the_existing_private_key() {
+        let dir = tempfile::tempdir().expect("relay");
+        let path = dir.path();
+        let first = RelayCert::load_or_create(path).expect("pair");
+        std::fs::remove_file(path.join(CERT_FILE)).expect("remove certificate");
+        let restored = RelayCert::load_or_create(path).expect("reissue");
+        assert!(restored.key_der() == first.key_der());
+        assert_ne!(restored.fingerprint(), first.fingerprint());
+        crate::entry::cert_acceptor(&restored).expect("matching pair");
+        let loaded = RelayCert::load(path).expect("persistent pair");
+        assert_eq!(restored.fingerprint(), loaded.fingerprint());
+    }
+
+    #[test]
+    fn a_missing_private_key_never_silently_rotates_the_certificate() {
+        let dir = tempfile::tempdir().expect("relay");
+        let path = dir.path();
+        let first = RelayCert::load_or_create(path).expect("pair");
+        std::fs::remove_file(path.join(KEY_FILE)).expect("remove key");
+        assert!(matches!(
+            RelayCert::load_or_create(path),
+            Err(CertError::MissingKey(_))
+        ));
+        assert!(!path.join(KEY_FILE).exists());
+        assert_eq!(
+            std::fs::read(path.join(CERT_FILE)).expect("kept"),
+            first.cert
+        );
+    }
+
+    #[test]
+    fn a_damaged_key_is_kept_when_the_certificate_is_missing() {
+        let dir = tempfile::tempdir().expect("relay");
+        let path = dir.path();
+        std::fs::write(path.join(KEY_FILE), b"broken").expect("invalid key");
+        assert!(matches!(
+            RelayCert::load_or_create(path),
+            Err(CertError::BadKey(_))
+        ));
+        assert!(!path.join(CERT_FILE).exists());
+        assert!(std::fs::read(path.join(KEY_FILE)).expect("kept") == b"broken");
+    }
 
     #[test]
     fn the_certificate_is_created_once_and_kept() {

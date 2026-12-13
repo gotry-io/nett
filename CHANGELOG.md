@@ -4,6 +4,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A relay keeps its private key when reissuing a missing certificate. The new certificate
+  changes its fingerprint. If only the certificate survives, restore the matching key or
+  move the certificate aside before creating a new identity.
 - Site initialization preserves existing entries, including broken links. Installation and
   state updates leave other writers' temporary files alone. A node refuses to replace a
   symbolic link as its desired state file to avoid inheriting another file's permissions.
