@@ -1,77 +1,39 @@
-# 0034. Check dependencies at their owners
+# 0034. Checking dependencies between packages and modules
 
-- Status: Accepted
+- Status: accepted
 - Date: 2026-12-12
 
 ## Context
 
-The daemon links several roles into one program (ADR 0013, ADR 0032). An import can couple
-those roles even when Cargo can still build the program. For example, the mesh can verify a
-site's decisions without knowing about a Hub session, the command that signed the site or
-the test lab. An import that only builds on Linux can escape a developer's macOS run.
+The nett program links several roles into one executable: the mesh, the relay, the transports, nett-node and the command line (ADR 0013, ADR 0032). The Hub is a program of its own that shares the site model, the protocol and nett-node's HTTPS client and staged upgrades. Cargo rejects a cycle between packages, but it builds an import that couples two roles as long as it forms no package cycle, and a build on one platform does not see an import that only another platform compiles.
+
+Two couplings matter beyond code layout:
+
+- **The Hub cannot sign**: it only forwards what the user signed (hard rule 3). Its program needs the verification half of nett-trust, not the signing half, and none of nett-node's machine agent (enrollment, the Hub session, services) or the relay;
+- **The mesh decides without the platform**: admission, measurement, scoring and switching are platform independent, and the data planes are per-platform backends (ADR 0018).
 
 ## Decision
 
-The [workspace map](../engineering.md) lists the direct dependencies each package needs.
-Check it against Cargo for all targets, separating test-only edges. Keep package metadata,
-dependency versions and lint policy in the workspace. Select external dependency features
-explicitly. Within a package, place a shared contract with the code that owns its
-invariants. Callers depend on that contract. Keep platform and process setup at the
-edges. Test interoperability where separately built programs meet.
-
-The architecture integration test in `nett-lab` visits the Rust syntax trees rooted at
-each package's `lib.rs` and `main.rs`. Group submodules with their top-level owner and
-combine platform variants, including explicit path overrides. Follow `crate::` and
-`super::` references and imports outside `#[cfg(test)]` modules. Reject cycles and direct
-imports of platform implementations in mesh policy. Run this on both CI targets. The
-parser is a test dependency of a development tool.
-
-This graph covers explicit source references. Resolving glob imports, re-exports through
-the crate root, generated code and macro expansion remains outside its scope. Rust
-visibility and the platform builds still matter.
-
-### Release roles
-
-Build the Hub and the CLI separately. The CLI selects `nett-site/signing` and
-`nett-node/agent`. Both roles use `nett-trust/signing` for distinct purposes, respectively
-local site authority and proof of enrollment. The Hub verifies artifacts and reconciles
-admissions. It uses the same policy input digest as the signing machine so an unchanged
-policy retains its signature. The Hub and relay clients share TLS pinning. Only machines
-need `nett-transport/forwarding`, including the relay WebSocket stack.
-
-Only a development build needs to exercise all roles
-together. Cargo unifies features when multiple packages build in one invocation, so check
-each released package separately on the targets in `deny.toml`.
-
-Review dependency multiplicity on that same graph. Most packages should have one
-version. Some upstreams require incompatible major versions, such as the two X25519
-implementations selected by the tunnel library and current cryptography dependencies.
-Check each package count, including build dependencies, in CI. A decrease requires
-lowering the recorded count. An increase requires tracing its callers. Keep the broader
-workspace warnings from `cargo deny` visible.
+1. **The workspace map** in `docs/engineering.md` lists each package's direct workspace dependencies, and separately those used only by tests. `scripts/check-architecture.py` compares it with Cargo's metadata for every target, and checks that each package inherits the shared package fields, the lint levels and its dependency versions from the root manifest, and that each external dependency names its features with `default-features = false`;
+2. **Roles are Cargo features**: the command line selects `nett-site/signing` and `nett-node/agent`, which bring in `nett-trust/signing`, and `nett-transport/forwarding` with the relay's WebSocket stack. The Hub selects none of them. The release workflow builds `-p nett-cli` and `-p nett-hub` separately, and the script resolves each of them alone for every target in `deny.toml` and fails when the Hub's build enables one of these features or links nett-relay. Hub tests act as the signing tool and as a machine through dev-dependencies;
+3. **No cycles between a package's top-level modules, and no platform implementation in mesh policy**: `crates/nett-lab/tests/architecture.rs` parses each package's sources from `lib.rs` and `main.rs`, including every platform's files and `#[path]` overrides, follows `crate::` and `super::` paths outside `#[cfg(test)]` modules, and fails on a cycle and on a mesh policy module that imports a platform backend. It runs on both CI platforms;
+4. **Duplicate versions** of a dependency are reported by `cargo deny` across the workspace; a new one is traced to its callers with `cargo tree -d` when it appears.
 
 ## Rationale
 
-A dependency review then has two concrete questions. Which operation needs the edge?
-Can its existing owner expose that operation without learning about the caller? Changes
-inside one owner need no edits to the graph. A shared type or function earns its place
-when removing it would spread a decision across callers.
+- **The Hub's program holds no code that signs**: the signing key never reaches the Hub, and with this check the code that would use one does not either. A dependency added to a shared package that pulls a role into the Hub fails CI where it is added;
+- **A coupling is caught on the platform that compiles it**: the module check reads every platform's files, so an import that only Linux compiles fails on a macOS run too;
+- **The map says why an edge exists**: a review of a new dependency answers which operation needs it, and whether the package that owns that operation can offer it without learning about its caller.
 
 ## Alternatives considered
 
-- Cargo rejects package cycles, but accepts an acyclic import from a domain crate into
-  a framework. A check of just the current build also misses target-specific imports.
-- A crate per module gives stronger privacy at the cost of more public types, features
-  and build units. Most boundaries fit in a module with private state.
-- A new package for the Hub's HTTPS client and staged upgrades would still need the
-  trust, protocol and transport contracts. Keep the existing node dependency. Exclude the
-  machine agent at compile time. Test the Hub with a real machine through dev dependencies.
-- A single shared utilities crate would hide which layer decides the behavior.
+- **A package per module**: stronger privacy, at the cost of more public types, features and build units. Most boundaries fit in a module with private state;
+- **A new package for the Hub's HTTPS client and staged upgrades**: it would still need the trust, protocol and transport packages. The Hub keeps its dependency on nett-node with the machine agent left out by a feature;
+- **One shared utilities package**: it would hide which layer decides a behavior;
+- **A recorded count of versions per dependency, checked in CI**: it fails a dependency update that removes a duplicate as well as one that adds it, and `cargo deny` already reports duplicates.
 
 ## Consequences
 
-Review additions and removals with the affected call sites. Keep test fixtures independent
-when their job is to catch drift in a released format. Preserve the different lifetimes
-of signed input, durable state and live observations. This decision concerns source
-ownership only. Process privileges, the wire format and files on a machine follow their
-existing designs.
+- A change of a dependency edge between workspace packages updates the map in the same change;
+- The module check follows explicit paths only: glob imports, re-exports through the crate root, generated code and macro expansion are outside it, and Rust's visibility rules and the builds on each platform still apply;
+- This decision is about source code. Process privileges, the wire format and the files on a machine follow their own designs.

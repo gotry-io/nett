@@ -34,25 +34,6 @@ LOCAL_FEATURES = {
 }
 
 
-def duplicate_versions(package, target):
-    # Counts in a single release graph. Cargo deny still reports the full workspace.
-    counts = dict.fromkeys(
-        [
-            "base64", "blake2", "block-buffer", "crypto-common", "curve25519-dalek",
-            "digest", "syn", "thiserror", "thiserror-impl", "x25519-dalek",
-        ],
-        2,
-    )
-    counts["rand_core"] = 3
-    if package == "nett-cli":
-        counts.update(chacha20=2, getrandom=3, rand=2)
-    else:
-        counts.update(getrandom=2, hashbrown=2)
-    if target.startswith("x86_64-"):
-        counts["cpufeatures"] = 2
-    return counts
-
-
 def check_release(package, target):
     # Resolve one binary at a time, just like the release workflow. A workspace
     # build unifies features and can hide a dependency on another role.
@@ -64,23 +45,13 @@ def check_release(package, target):
         cwd=ROOT, text=True,
     )
     enabled = set()
-    versions = {}
     for row in tree.splitlines():
         spec, features, _ = row.rsplit("|", 2)
-        name, version, *_ = spec.split()
-        versions.setdefault(name, set()).add(version)
+        name = spec.split()[0]
         if name in LOCAL_FEATURES and LOCAL_FEATURES[name] in features.split(","):
             enabled.add(name)
         if package == "nett-hub" and name == "nett-relay":
             yield f"{target}: the Hub must build without the relay"
-    reviewed = duplicate_versions(package, target)
-    for name in sorted(versions.keys() | reviewed.keys()):
-        count = len(versions.get(name, ()))
-        limit = reviewed.get(name, 1)
-        if count > limit:
-            yield f"{package} ({target}): {name} resolves {count} versions, limit {limit}"
-        elif limit > 1 and count < limit:
-            yield f"{package} ({target}): reduce the {name} limit of {limit} (now {count})"
 
     expected = set(LOCAL_FEATURES) if package == "nett-cli" else set()
     for name in sorted(enabled ^ expected):
