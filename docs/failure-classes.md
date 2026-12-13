@@ -53,6 +53,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:guards_tls_ports_nobody_uses` (the prober goes along with the data plane's guard)
 - `nett-hub:the_address_the_hub_sees_comes_before_the_machines_report`
 - `nett-hub:global_addresses_follow_the_special_purpose_registries`
+- `nett-mesh:status_reports_peers_paths_and_no_secrets` (initial byte counters establish a baseline)
+- `lab:admission` (both nodes see a counter change and report a connected peer with a path)
 - `lab:wgport`, `lab:relay-far-leg`, `lab:relay-port-block`
 
 ## 2. What is derived from a source follows it when it changes

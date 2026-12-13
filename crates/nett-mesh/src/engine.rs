@@ -3091,6 +3091,8 @@ mod tests {
         ];
         // Node 4 has no path
         e.apply(&validated(doc), &mut events).expect("accepted");
+        // Stats can already include traffic at the first sample after startup.
+        e.dataplane.traffic.insert(mesh_key(2), (42, 42));
         let t0 = Instant::now();
         let wall = SystemTime::now();
         e.tick(t0, 0, &mut events);
@@ -3108,7 +3110,9 @@ mod tests {
                 .expect("peer")
         };
         assert_eq!(st.peers.len(), 3);
-        // No traffic yet: peers with a path cannot be judged, and peers without a path are stated as such
+        // Only a change since the first sample establishes recent activity.
+        assert_eq!(peer(&st, 2).rx_bytes, 42);
+        assert_eq!(peer(&st, 2).last_received, None);
         assert_eq!(peer(&st, 2).state, PeerState::Idle);
         assert_eq!(peer(&st, 4).state, PeerState::NoPath);
         assert_eq!(peer(&st, 4).role, None);

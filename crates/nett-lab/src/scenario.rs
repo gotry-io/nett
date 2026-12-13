@@ -590,7 +590,28 @@ pub fn admission(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
     // names; a pair that was just pinged is connected and has a path; the negative cases are listed
     // as problems on a. The same is readable on userspace members (`--userspace`)
     for node in &generated.nodes {
-        let status = nett_status(nett, node);
+        let other = if node.name == a.name { b } else { a };
+        let pinged = node.name == a.name || node.name == b.name;
+        // The first sample can include both pings. It establishes the counter baseline.
+        // Keep traffic flowing until a subsequent sample records a receive on this peer.
+        let deadline = Instant::now() + CONNECT_DEADLINE;
+        let mut status = nett_status(nett, node);
+        while pinged
+            && Instant::now() < deadline
+            && status.as_ref().is_ok_and(|doc| {
+                doc.peers
+                    .iter()
+                    .any(|p| p.id == other.node_id && p.last_received.is_none())
+            })
+        {
+            run_in(
+                &ns_a,
+                "ping",
+                ["-c", "1", "-W", "1", &b.mesh_ipv4.to_string()],
+            )?;
+            std::thread::sleep(Duration::from_millis(50));
+            status = nett_status(nett, node);
+        }
         let (listed, connected) = match &status {
             Ok(doc) => {
                 let listed: BTreeSet<(String, Option<String>)> = doc
@@ -598,7 +619,6 @@ pub fn admission(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
                     .iter()
                     .map(|p| (p.id.to_string(), p.name.as_ref().map(ToString::to_string)))
                     .collect();
-                let other = if node.name == a.name { b } else { a };
                 let connected = doc.peers.iter().any(|p| {
                     p.id == other.node_id
                         && p.state == nett_mesh::status::PeerState::Connected
@@ -622,7 +642,7 @@ pub fn admission(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
                 status.as_ref().err()
             ),
         );
-        if node.name == a.name || node.name == b.name {
+        if pinged {
             report.check(
                 &format!("status:{}:connected", node.name),
                 connected,
