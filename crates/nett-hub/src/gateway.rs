@@ -901,6 +901,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hub_envelopes_include_whole_unix_seconds() {
+        let before = now();
+        let message = envelope(1, Body::Pong(Pong::default()));
+        let stamp = message.sent_at.expect("Hub clock");
+        assert_eq!(stamp.nanos, 0);
+        assert!((before..=now()).contains(&stamp.seconds));
+    }
+
+    #[test]
     fn a_node_gets_a_burst_and_then_its_average_rate() {
         let mut budget = Budget::new();
         let start = budget.at;

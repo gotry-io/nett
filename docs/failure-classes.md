@@ -282,6 +282,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:the_dial_only_follower_keeps_its_tls_relays_authenticated`
 - `nett-mesh:with_netfilter_the_kernel_decides_what_comes_in`
 - `lab:access`, `lab:devices` (each also on the userspace data plane)
+- `nett-node:node_envelopes_omit_the_wall_clock`
+- `nett-hub:hub_envelopes_include_whole_unix_seconds`
 - `nett-node:a_machine_without_an_upgrader_reports_only_a_newer_release`
 - `nett-node:a_new_version_that_does_not_settle_goes_back_to_the_one_before`
 - `nett-node:failure_history_keeps_the_latest_attempt_and_the_highest_other_versions`

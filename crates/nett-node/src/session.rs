@@ -1078,6 +1078,11 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn node_envelopes_omit_the_wall_clock() {
+        assert_eq!(envelope(1, Body::Ping(Ping {})).sent_at, None);
+    }
+
     fn manifest(version: &str) -> Vec<u8> {
         serde_json::json!({
             "version": version,

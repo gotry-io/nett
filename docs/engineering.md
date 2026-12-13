@@ -121,6 +121,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] Hub and `nett doctor` share the highest failed version lookup. The tests read existing upgrade and pending-marker JSON.
 - [x] `node::upgrade_state` owns pending and failure files plus the start budget. Both installers test startup, settlement and rollback.
 - [x] The Hub and node share `fetch::FetchBackoff` and the five-minute settlement deadline in `upgrade_state`. The paused-clock upgrade test follows retries from one minute to the one-hour ceiling. Manifest checks and session reconnects keep their own timers.
+- [x] Hub envelopes carry whole seconds and node envelopes omit the sender time. Both senders test their wire convention ([protocol §4.1](design/protocol.md#41-envelope)).
 - [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.
 - [x] `core::file::read_bounded` handles local file size limits for the mesh, site, CLI, node and Hub. The privileged installer keeps its no-follow and nonblocking open policy with a separate symlink and FIFO test.
 - [x] The maximum byte limit on a read cannot wrap to zero. `a_maximum_file_limit_still_reads_the_contents` covers the inclusive upper bound.
@@ -132,5 +133,4 @@ open item, compare the behavior of every caller before sharing an implementation
 
 ### Decisions that need separate approval
 
-- Preserve distinct certificate lifetimes, sender-specific protocol timestamps, and
-  create-only, atomic replacement and mode-preserving file writes. Their contracts differ.
+- Preserve distinct certificate lifetimes and create-only, atomic replacement and mode-preserving file writes. Their contracts differ.
