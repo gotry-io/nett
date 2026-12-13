@@ -604,11 +604,12 @@ pub fn admission(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
                     .any(|p| p.id == other.node_id && p.last_received.is_none())
             })
         {
-            run_in(
+            // A lost echo only means another round; the deadline decides
+            let _ = run_in(
                 &ns_a,
                 "ping",
                 ["-c", "1", "-W", "1", &b.mesh_ipv4.to_string()],
-            )?;
+            );
             std::thread::sleep(Duration::from_millis(50));
             status = nett_status(nett, node);
         }

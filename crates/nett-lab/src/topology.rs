@@ -96,7 +96,14 @@ pub struct Allow {
 fn port_ranges<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<PortRange>, D::Error> {
     Vec::<String>::deserialize(input)?
         .iter()
-        .map(|s| s.parse().map_err(serde::de::Error::custom))
+        .map(|s| {
+            s.parse().map_err(|e: nett_trust::payload::PortRangeError| {
+                // A serde error keeps only its message: carry the cause in it
+                let cause =
+                    std::error::Error::source(&e).map_or(String::new(), |c| format!(": {c}"));
+                serde::de::Error::custom(format!("{e}{cause}"))
+            })
+        })
         .collect()
 }
 
@@ -368,5 +375,12 @@ mod tests {
             rules > 0,
             "exercise port parsing as well as topology validation"
         );
+    }
+
+    #[test]
+    fn a_port_that_does_not_parse_names_the_cause() {
+        let err = toml::from_str::<Allow>("from = []\nto = []\nports = [\"80x/tcp\"]")
+            .expect_err("not a port");
+        assert!(err.to_string().contains("invalid digit"), "{err}");
     }
 }
