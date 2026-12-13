@@ -3,7 +3,8 @@
 Use this map to find the owner before editing a concept. Start with its tests. For a
 change across owners, agree on the boundary and its compatibility tests before splitting
 the work. The [design index](design/README.md) covers behavior. [ADR 0034](adr/0034-workspace-boundaries.md)
-covers dependency changes.
+covers dependency changes. [ADR 0035](adr/0035-local-state-publication.md) covers
+file ownership, publication and recovery.
 
 ## Direct dependencies
 
