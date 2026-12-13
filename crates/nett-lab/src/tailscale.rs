@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 
 use crate::cmd::{run, run_in, spawn_in};
+use crate::material::ip_certificate;
 use crate::net::{CONTROL_NETNS, INET_NETNS, add_netns, attach, derp_netns, netns};
 
 const CONTROL_NAME: &str = "ctl";
@@ -121,7 +122,7 @@ impl TailscaleLab {
 
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
-        self_signed(CONTROL_IPV4, &cert, &key)?;
+        ip_certificate(CONTROL_IPV4, "nett-lab", &cert, &key)?;
 
         // Standalone DERP nodes: one namespace each, with certificates named <host name>.crt/.key
         // following derper's manual mode
@@ -142,7 +143,7 @@ impl TailscaleLab {
                 std::fs::create_dir_all(&certdir)
                     .with_context(|| format!("creating {}", certdir.display()))?;
                 let crt = certdir.join(format!("{ip}.crt"));
-                self_signed(ip, &crt, &certdir.join(format!("{ip}.key")))?;
+                ip_certificate(ip, "nett-lab", &crt, &certdir.join(format!("{ip}.key")))?;
                 bundle.extend(std::fs::read(&crt).context("reading a DERP certificate")?);
                 let region = 900 + i;
                 regions.push_str(&format!(
@@ -320,33 +321,6 @@ impl TailscaleLab {
 
 pub fn derp_ipv4(i: usize) -> Ipv4Addr {
     Ipv4Addr::new(198, 51, 100, 240 + u8::try_from(i).unwrap_or(0))
-}
-
-/// Generates a self-signed certificate for an IP address.
-fn self_signed(ip: Ipv4Addr, cert: &Path, key: &Path) -> anyhow::Result<()> {
-    run(
-        "openssl",
-        [
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-nodes",
-            "-days",
-            "7",
-            "-subj",
-            "/CN=nett-lab",
-            "-addext",
-            &format!("subjectAltName=IP:{ip}"),
-            "-keyout",
-            &key.to_string_lossy(),
-            "-out",
-            &cert.to_string_lossy(),
-        ],
-    )?;
-    Ok(())
 }
 
 fn headscale_config(dir: &Path, cert: &Path, key: &Path, derp_map: Option<&Path>) -> String {

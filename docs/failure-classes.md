@@ -321,6 +321,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-core:a_maximum_file_limit_still_reads_the_contents`
 - `nett-trust:manifests_and_versions_from_the_network_are_checked`
 - `nett-hub:nodes_fetch_the_program_of_a_release_from_the_hub`
+- `nett-relay:the_transport_adapter_accepts_the_certificate_by_fingerprint`
 - `nett-relay:a_handed_over_tls_connection_authenticates_and_carries_its_member`
 - `nett-mesh:an_obfuscated_port_carries_the_tunnel_wrapped_both_ways`
 - `nett-mesh:an_obfuscated_port_carries_the_tunnel_and_the_probes`

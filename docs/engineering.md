@@ -128,9 +128,10 @@ open item, compare the behavior of every caller before sharing an implementation
 
 ### Network experiments
 
+- [x] `lab::material` sets the seven-day lifetime for generated certificates and creates the IP certificates for the Hub and comparison services. The proxy scenario signs DNS names with its own CA. The pinned relay uses a persistent, self-signed identity ([mesh §5.3](design/mesh.md)).
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
 - [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
 
 ### Decisions that need separate approval
 
-- Preserve distinct certificate lifetimes and create-only, atomic replacement and mode-preserving file writes. Their contracts differ.
+- Preserve create-only, atomic replacement and mode-preserving file writes. Their contracts differ.

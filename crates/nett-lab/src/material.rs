@@ -906,10 +906,16 @@ pub fn relay_domain(relay: &str) -> anyhow::Result<DomainName> {
 const TLS_CERT: &str = "tls-cert.pem";
 const TLS_KEY: &str = "tls-key.pem";
 
-/// A self-signed certificate for the Hub in lab runs, for `ip`. Returns the SHA-256 of the DER of
-/// the leaf certificate.
-pub(crate) fn self_signed(ip: Ipv4Addr, dir: &Path) -> anyhow::Result<CertFingerprint> {
-    let (cert, key) = (dir.join(TLS_CERT), dir.join(TLS_KEY));
+/// Lifetime of certificates generated for one lab run, including proxy CAs and leaves.
+pub(crate) const CERT_DAYS: &str = "7";
+
+/// Generate an IP certificate for an isolated lab service.
+pub(crate) fn ip_certificate(
+    ip: Ipv4Addr,
+    name: &str,
+    cert: &Path,
+    key: &Path,
+) -> anyhow::Result<()> {
     cmd::run(
         "openssl",
         [
@@ -921,9 +927,9 @@ pub(crate) fn self_signed(ip: Ipv4Addr, dir: &Path) -> anyhow::Result<CertFinger
             "ec_paramgen_curve:prime256v1",
             "-nodes",
             "-days",
-            "7",
+            CERT_DAYS,
             "-subj",
-            "/CN=nett-lab-relay",
+            &format!("/CN={name}"),
             "-addext",
             &format!("subjectAltName=IP:{ip}"),
             "-keyout",
@@ -932,6 +938,14 @@ pub(crate) fn self_signed(ip: Ipv4Addr, dir: &Path) -> anyhow::Result<CertFinger
             &cert.to_string_lossy(),
         ],
     )?;
+    Ok(())
+}
+
+/// A self-signed certificate for the Hub in lab runs, for `ip`. Returns the SHA-256 of the DER of
+/// the leaf certificate.
+pub(crate) fn self_signed(ip: Ipv4Addr, dir: &Path) -> anyhow::Result<CertFingerprint> {
+    let (cert, key) = (dir.join(TLS_CERT), dir.join(TLS_KEY));
+    ip_certificate(ip, "nett-lab-relay", &cert, &key)?;
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("restricting {}", key.display()))?;
     let pem =
