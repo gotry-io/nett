@@ -83,7 +83,6 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Guards**
 
-- `nett-transport:a_rejected_configuration_releases_the_running_ports`
 - `nett-relay:a_member_whose_assigned_address_changed_is_bound_there`
 - `nett-relay:a_saved_binding_yields_to_a_changed_assignment`
 - `nett-relay:the_relays_own_machine_stays_on_loopback`
@@ -308,7 +307,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - The probe port, the one port nett binds that a WireGuard or relay port may not be, is rejected when the desired state is built and when it is applied; the transports' loopback ports go around the machine's own WireGuard and relay ports instead of forbidding them, and a WireGuard port the system assigns avoids them (site.md section 4, mesh.md sections 5.3 and 5.4);
 - `sudo nett install`, running as root, opens the desired state from the user's directory without following links or blocking, and checks the file it opened;
-- A file read checks for an extra byte without overflowing when the limit is the largest possible byte count.
+- A file read checks for an extra byte without overflowing when the limit is the largest possible byte count;
+- The TLS and obfuscated transports check a configuration from the mesh before applying it, and one they refuse leaves the running transports as they are: they may be the machine's only path (mesh.md section 5.3);
 - The target names of a release manifest are checked before the Hub names files after them, and the version and target a node asks for are only compared with what the Hub holds, never used as a path (release.md section 7);
 - A TLS connection nett-relay hands to the relay in the daemon gets nothing forwarded and no answer until an authenticated probe identifies its member, and nett-relay closes one the relay has not answered within 30 seconds (mesh.md section 5.3);
 - Every datagram on a machine's obfuscated port is opened with its key before WireGuard or the mesh reads it, and what does not open, a replay among it, gets no answer; which port a peer is answered through is learned only from a packet WireGuard authenticated, so a forged source address moves no peer's replies between the ports (userspace.md section 4.1);
@@ -322,6 +322,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:automatic_port_skips_the_ports_nett_uses_itself`
 - `nett-cli:reads_only_regular_files_without_following_links_or_blocking`
 - `nett-core:a_maximum_file_limit_still_reads_the_contents`
+- `nett-transport:a_refused_configuration_keeps_the_running_ports`
 - `nett-trust:manifests_and_versions_from_the_network_are_checked`
 - `nett-hub:nodes_fetch_the_program_of_a_release_from_the_hub`
 - `nett-relay:the_transport_adapter_accepts_the_certificate_by_fingerprint`

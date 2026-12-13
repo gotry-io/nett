@@ -630,7 +630,7 @@ mod tests {
             assert_eq!(mesh.asked.load(Ordering::Acquire), 2);
 
             drop(stop);
-            forwarding.await.expect("task").expect("stopped cleanly");
+            forwarding.await.expect("stopped cleanly");
         });
     }
 }

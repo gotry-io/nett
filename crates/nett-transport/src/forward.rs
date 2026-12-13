@@ -50,34 +50,31 @@ const EVENT_QUEUE: usize = 256;
 /// its worker thread.
 const CONFIG_POLL: Duration = Duration::from_secs(1);
 
-#[derive(Debug, thiserror::Error)]
-pub enum ForwardError {
-    #[error("asking the mesh for the transport config: {0}")]
-    Invalid(String),
-}
-
 /// The current configuration; `None` while there is none yet. The worker thread answers within its
 /// query timeout; a busy one is asked again.
 async fn fetch(
     mesh: &Arc<dyn HelperSource + Sync>,
-) -> Result<Option<TransportConfig>, ForwardError> {
+) -> Result<Option<TransportConfig>, tokio::task::JoinError> {
     let mesh = Arc::clone(mesh);
-    tokio::task::spawn_blocking(move || mesh.transport().flatten())
-        .await
-        .map_err(|e| ForwardError::Invalid(e.to_string()))
+    tokio::task::spawn_blocking(move || mesh.transport().flatten()).await
 }
 
 /// Runs until `shutdown` completes. When there is no configuration yet it waits; when the
 /// configuration changes, targets that stay keep their task and connection, and only the ones that
 /// changed are started or stopped. A new target serves the loopback port the mesh opened for it
-/// ahead (`ports`), so what WireGuard sent there before the task started is not lost.
+/// ahead (`ports`), so what WireGuard sent there before the task started is not lost. A
+/// configuration that cannot be applied leaves the running transports as they are: they may be the
+/// only path this machine has.
 pub async fn run(
     mesh: Arc<dyn HelperSource + Sync>,
     ports: Arc<LoopbackPorts>,
     shutdown: impl Future<Output = ()>,
-) -> Result<(), ForwardError> {
+) {
     tokio::pin!(shutdown);
     let mut current: Option<TransportConfig> = None;
+    // Reported once each, not at every poll
+    let mut refused: Option<TransportConfig> = None;
+    let mut asking_failed = false;
     let mut tls = Vec::new();
     let mut obfs = Vec::new();
     let mut poll = tokio::time::interval(CONFIG_POLL);
@@ -85,11 +82,28 @@ pub async fn run(
         tokio::select! {
             () = &mut shutdown => break,
             _ = poll.tick() => {
-                let Some(config) = fetch(&mesh).await? else { continue };
-                if current.as_ref() == Some(&config) {
+                let config = match fetch(&mesh).await {
+                    Ok(config) => {
+                        asking_failed = false;
+                        config
+                    }
+                    Err(error) => {
+                        if !std::mem::replace(&mut asking_failed, true) {
+                            tracing::error!(%error, "asking the mesh for the transport config; the running transports stay as they are");
+                        }
+                        continue;
+                    }
+                };
+                let Some(config) = config else { continue };
+                if current.as_ref() == Some(&config) || refused.as_ref() == Some(&config) {
                     continue;
                 }
-                config.validate().map_err(|e| ForwardError::Invalid(e.to_string()))?;
+                if let Err(error) = config.validate() {
+                    tracing::error!(%error, "refused the transport config from the mesh; the running transports stay as they are");
+                    refused = Some(config);
+                    continue;
+                }
+                refused = None;
                 // Every task forwards to WireGuard's port through the interface: when those change,
                 // every target starts again
                 let same_base = current.as_ref().is_some_and(|c| {
@@ -112,11 +126,10 @@ pub async fn run(
             }
         }
     }
-    Ok(())
 }
 
-/// Dropping a JoinHandle detaches its task. A port belongs to its configuration
-/// even if fetching or validating the next configuration ends the supervisor.
+/// A forwarding task that stops with its supervisor: when `run` returns or is dropped, the task
+/// ends and its loopback port closes, where dropping the bare `JoinHandle` would leave it running.
 struct PortTask(JoinHandle<()>);
 
 impl Drop for PortTask {
@@ -519,7 +532,7 @@ mod tests {
         };
         assert!(connected.expect("accepted").1.ip().is_loopback());
         drop(stop);
-        forwarding.await.expect("task").expect("stopped cleanly");
+        forwarding.await.expect("stopped cleanly");
     }
 
     /// Where the relay sees the packets sent to `listen` come from.
@@ -540,8 +553,10 @@ mod tests {
         }
     }
 
+    /// A configuration the transport refuses leaves the running ports as they are; stopping the
+    /// supervisor closes them.
     #[tokio::test]
-    async fn a_rejected_configuration_releases_the_running_ports() {
+    async fn a_refused_configuration_keeps_the_running_ports() {
         let free = std::net::UdpSocket::bind("127.0.0.1:0").expect("free port");
         let listen = free.local_addr().expect("address");
         drop(free);
@@ -556,19 +571,33 @@ mod tests {
             obfs: vec![],
         };
         let mesh = Arc::new(Mesh(config.into()));
-        let forwarding = tokio::spawn(run(mesh.clone(), Arc::default(), std::future::pending()));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let forwarding = tokio::spawn(run(mesh.clone(), Arc::default(), async move {
+            let _ = stopped.await;
+        }));
         tokio::time::timeout(CONFIG_POLL * 3, async {
             while UdpSocket::bind(listen).await.is_ok() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            mesh.0.lock().expect("config").wireguard_port = 0;
-            assert!(forwarding.await.expect("task").is_err());
+        })
+        .await
+        .expect("the target's port opens");
+        mesh.0.lock().expect("config").wireguard_port = 0;
+        tokio::time::sleep(CONFIG_POLL * 3).await;
+        assert!(!forwarding.is_finished(), "the supervisor keeps running");
+        assert!(
+            UdpSocket::bind(listen).await.is_err(),
+            "the running port stays open"
+        );
+        drop(stop);
+        forwarding.await.expect("stopped cleanly");
+        tokio::time::timeout(CONFIG_POLL, async {
             while UdpSocket::bind(listen).await.is_err() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("a running port must close when the supervisor exits");
+        .expect("stopping the supervisor closes its ports");
     }
 
     /// A target that stays keeps its task and its connection when another target is added: the
@@ -610,7 +639,7 @@ mod tests {
             "the first target's task was started again"
         );
         drop(stop);
-        forwarding.await.expect("task").expect("stopped cleanly");
+        forwarding.await.expect("stopped cleanly");
     }
 
     /// A loopback port another process still holds, as the separate adapter of an older version
@@ -662,6 +691,6 @@ mod tests {
             }
         }
         drop(stop);
-        forwarding.await.expect("task").expect("stopped cleanly");
+        forwarding.await.expect("stopped cleanly");
     }
 }

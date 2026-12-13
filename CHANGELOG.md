@@ -20,8 +20,6 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   program before an upgrade and the one after read each other's history.
 - When several upgrades fail, `nett doctor` reports the highest failed version. For example,
   it selects 0.10.0 ahead of 0.9.0.
-- If a forwarding service exits on an invalid configuration, it releases its loopback ports
-  so the next start can use them.
 
 ## [0.14.0] - 2026-12-11
 

@@ -461,9 +461,7 @@ pub fn run(parser: lexopt::Parser) -> anyhow::Result<()> {
             let stopped = async {
                 let _ = stopped.await;
             };
-            if let Err(error) = nett_transport::forward::run(transport, loopback, stopped).await {
-                tracing::error!(%error, "the TLS transport stopped; paths over TLS stay down until nett restarts");
-            }
+            nett_transport::forward::run(transport, loopback, stopped).await;
         });
         #[cfg(target_os = "linux")]
         let (stop_relay, relay_stopped) = tokio::sync::oneshot::channel::<()>();
