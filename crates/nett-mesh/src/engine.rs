@@ -20,7 +20,7 @@ use nett_trust::encoding::Timestamp;
 use nett_trust::keys::X25519PublicKey;
 
 use crate::access::{AccessRules, EdgeSpec, FilterSpec, IngressSpec};
-use crate::config::{DesiredMesh, Reachability};
+use crate::config::{Candidate, DesiredMesh, Reachability};
 use crate::dataplane::{
     DataPlane, INTERFACE_NAME, InterfaceAddress, InterfaceSpec, MESH_MTU, ObfsSpec, PeerSpec,
     PeerStat,
@@ -171,6 +171,11 @@ pub struct Engine<D> {
     /// Loopback ports of TLS relays on the TLS transport -> the relay's TLS address: local status shows
     /// the latter.
     tls_relays: BTreeMap<SocketAddr, SocketAddr>,
+    /// The relays' own addresses, their UDP and obfuscated ports, from the candidates in the desired
+    /// state: a relay sends to a `public` member from these, at the member's own obfuscated port when
+    /// it offers one (design/mesh.md section 5.1), so a follower whose WireGuard endpoint is one of
+    /// them reaches its peer through that relay.
+    relay_addresses: BTreeMap<SocketAddr, (KeyId, PathKind)>,
     /// This machine's trust store: the pinned trust anchors and the versions in effect for each artifact
     /// (design/mesh.md section 4.2).
     trust: TrustStore,
@@ -232,6 +237,7 @@ impl<D: DataPlane> Engine<D> {
             restart: false,
             loopback: None,
             tls_relays: BTreeMap::new(),
+            relay_addresses: BTreeMap::new(),
             trust: TrustStore::in_memory(),
         }
     }
@@ -582,6 +588,23 @@ impl<D: DataPlane> Engine<D> {
             .iter()
             .map(|t| (t.listen, t.connect))
             .chain(desired.obfs_targets().iter().map(|t| (t.listen, t.connect)))
+            .collect();
+        let relay = |id: &NodeId| KeyId::of(id.as_str().as_bytes());
+        self.relay_addresses = desired
+            .paths
+            .values()
+            .flat_map(|p| &p.candidates)
+            .filter_map(|c| match c {
+                Candidate::Relay {
+                    relay: id,
+                    endpoint,
+                    ..
+                } => Some((*endpoint, (relay(id), PathKind::Relay))),
+                Candidate::RelayObfs {
+                    relay: id, address, ..
+                } => Some((*address, (relay(id), PathKind::RelayObfs))),
+                _ => None,
+            })
             .collect();
         let own = OwnPolicy {
             node_id: &self.node_id,
@@ -1485,10 +1508,11 @@ impl<D: DataPlane> Engine<D> {
                     .find(|c| c.state == CandidateState::Current)
                 {
                     Some(c) => Some(path_status(c.route, c.kind, c.punched)),
-                    // Following through roaming: which of this machine's candidates WireGuard's current endpoint is, or
-                    // the relay on this machine (section 5.1); otherwise it is direct. A peer reaching this
-                    // machine's obfuscated port sends from its own WireGuard port, so a direct path is
-                    // obfuscated when the endpoint came in on that port (design/status.md section 6)
+                    // Following through roaming: which of this machine's candidates WireGuard's current endpoint is,
+                    // the relay on this machine, or another relay's own address (section 5.1); otherwise it is
+                    // direct. A peer reaching this machine's obfuscated port sends from its own WireGuard port,
+                    // so a direct path is obfuscated when the endpoint came in on that port (design/status.md
+                    // section 6)
                     None => traffic.and_then(|t| t.endpoint.map(|e| (e, t.obfs))).map(
                         |(endpoint, obfs)| {
                             let (route, kind) = view
@@ -1501,6 +1525,11 @@ impl<D: DataPlane> Engine<D> {
                                     (Some(endpoint) == own_relay).then(|| {
                                         let relay = KeyId::of(self.node_id.as_str().as_bytes());
                                         (Route::Relay { relay, endpoint }, PathKind::Relay)
+                                    })
+                                })
+                                .or_else(|| {
+                                    self.relay_addresses.get(&endpoint).map(|&(relay, kind)| {
+                                        (Route::Relay { relay, endpoint }, kind)
                                     })
                                 })
                                 .unwrap_or((Route::Direct(endpoint), PathKind::Direct));
@@ -3239,6 +3268,74 @@ mod tests {
         };
         assert_eq!(path(true), (PathKindDoc::DirectObfs, Some(peer)));
         assert_eq!(path(false), (PathKindDoc::Direct, Some(peer)));
+    }
+
+    /// A relay sends to a `public` member from its own address, at the member's obfuscated port when
+    /// it offers one (design/mesh.md section 5.1): the follower shows that relay, where it reaches the
+    /// relay itself through the transport's loopback port.
+    #[test]
+    fn a_follower_reached_through_a_relay_shows_that_relay() {
+        use crate::config::{Candidate, ObfsPadding, ObfsSecret, PathDoc, ProbeToken};
+        use crate::status::{PathKindDoc, PeerRole};
+        let mesh = Mesh::new(&[1, 2, 3]);
+        let mut e = engine(1);
+        let mut events = VecSink::default();
+        let (plain, obfuscated): (SocketAddr, SocketAddr) = (
+            "192.0.2.30:41822".parse().expect("addr"),
+            "192.0.2.30:30018".parse().expect("addr"),
+        );
+        let mut doc = mesh.desired(
+            1,
+            vec![
+                mesh.material(1, 1),
+                mesh.material(2, 1),
+                mesh.material(3, 1),
+            ],
+        );
+        doc.reachability = Reachability::Public;
+        doc.paths = vec![PathDoc {
+            peer: node_id(2),
+            peer_reachability: Reachability::DialOnly,
+            candidates: vec![
+                Candidate::RelayObfs {
+                    relay: node_id(3),
+                    address: obfuscated,
+                    key: ObfsSecret([5; 32]),
+                    padding: ObfsPadding { min: 0, max: 64 },
+                    token: ProbeToken([2; 32]),
+                },
+                Candidate::Relay {
+                    relay: node_id(3),
+                    endpoint: plain,
+                    token: ProbeToken([2; 32]),
+                },
+            ],
+        }];
+        e.apply(&validated(doc), &mut events).expect("accepted");
+        let key = e.dataplane.peers.as_ref().expect("peers")[0].public_key;
+        let mut now = Instant::now();
+        let mut path = |endpoint: SocketAddr, obfs: bool| {
+            e.dataplane.peers.as_mut().expect("peers")[0].endpoint = Some(endpoint);
+            if obfs {
+                e.dataplane.obfs_endpoints.insert(key);
+            } else {
+                e.dataplane.obfs_endpoints.remove(&key);
+            }
+            now += Duration::from_secs(1);
+            e.tick(now, 0, &mut events);
+            let st = e.status(now, SystemTime::now(), Timestamp::now());
+            assert_eq!(st.peers[0].role, Some(PeerRole::Follower));
+            let path = st.peers[0].path.clone().expect("path");
+            (path.kind, path.relay.map(|r| r.id), path.endpoint)
+        };
+        assert_eq!(
+            path(obfuscated, true),
+            (PathKindDoc::RelayObfs, Some(node_id(3)), Some(obfuscated))
+        );
+        assert_eq!(
+            path(plain, false),
+            (PathKindDoc::Relay, Some(node_id(3)), Some(plain))
+        );
     }
 
     /// A peer that reaches this machine through the relay on this machine shows that relay as its

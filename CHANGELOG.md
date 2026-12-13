@@ -4,6 +4,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- On a `public` machine whose `dial-only` peer comes in through a relay, `nett status` shows that
+  relay as the path, where it showed `direct (obfs)` with the relay's address.
+
 ## [0.14.1] - 2026-12-13
 
 - A relay whose TLS certificate is lost while its key remains gets the same certificate back,
