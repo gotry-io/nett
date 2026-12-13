@@ -17,6 +17,8 @@ split work across packages and select integration tests. The toolchain is pinned
 ```bash
 export SQLX_OFFLINE=true
 python3 scripts/check-architecture.py  # Python 3.11+
+cargo check --locked -p nett-hub
+cargo check --locked -p nett-cli
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked

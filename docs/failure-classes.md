@@ -487,6 +487,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - `nett-cli:recording_the_hubs_events_signs_only_what_they_change`
 - `nett-site:every_policy_signed_again_before_it_expires_is_listed`
+- `nett-site:a_policy_without_served_ports_keeps_its_stored_input_digest`
+- `nett-site:a_recorded_enrollment_makes_the_machine_a_member_without_signing_again`
 
 **Not yet guarded**: the line of a kind of signed artifact added later. The listing compares each kind it knows, and each kind signed today has its line; a new kind needs one, with a test like the one above that the site is otherwise as it was.
 

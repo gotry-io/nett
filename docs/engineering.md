@@ -18,10 +18,10 @@ and platform conditions live in each Cargo manifest.
 | `nett-proto-gen` | — | — | Development tool, generates `proto` Rust messages from the versioned schema |
 | `nett-trust` | core | — | Signed payloads, anchors, admission, revocations, releases, signing and backup features |
 | `nett-mesh` | core trust | — | Desired state, engine, paths, data planes, local status and helper contracts |
-| `nett-site` | core mesh trust | — | Site state, changes, operations, signing, composition and local storage |
+| `nett-site` | core mesh trust | — | Site state, changes, operations, composition and updates. The `signing` feature adds local storage and signing |
 | `nett-transport` | core mesh | — | Loopback targets, TLS client, outbound packet forwarding and queues |
 | `nett-relay` | core mesh transport trust | — | Relay assignments, forwarding, service, separate public TLS entry |
-| `nett-node` | core mesh proto relay transport trust | site | Hub session, enrollment, HTTP client, service and upgrade lifecycle |
+| `nett-node` | core mesh proto relay transport trust | site | HTTPS and staged upgrades. The `agent` feature adds Hub sessions, enrollment, services and in-place updates |
 | `nett-hub` | core mesh node proto site trust | — | API, node gateway, SQLite, live views and release mirror |
 | `nett-cli` | core mesh node proto relay site transport trust | — | Commands, daemon composition, installation, rendering and diagnostics |
 | `nett-lab` | core hub mesh node proto relay site trust | — | Development tool, Linux topology, scenarios and measurements |
@@ -90,6 +90,8 @@ open item, compare the behavior of every caller before sharing an implementation
 
 ### Authorization and protocol
 
+- [x] The CLI owns site administration and signing ([ADR 0024](adr/0024-cli-first-headless-hub.md)). The Hub uses the shared site model, HTTPS client and staged installer. Its separate release build omits `nett-site/signing`, `nett-trust/signing`, `nett-node/agent` and the relay. The release graph check covers each target in `deny.toml`.
+- [x] `site::policy` owns the digest used to compare policy inputs on the Hub and on the signing machine. A fixed digest and a full enrollment test protect existing signatures.
 - [x] `SiteHub` and `HubConfig` each own a private `hub.json` in a different directory. The site holds an owner credential and the node pins its Hub. Both readers reject the other format and mixed records. Both writers use mode `0600`.
 - [x] `proto::api` paths drive clients, routing and OpenAPI. `published_owner_operations_require_authentication` checks methods and permissions against the running router.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.
@@ -129,10 +131,5 @@ open item, compare the behavior of every caller before sharing an implementation
 
 ### Decisions that need separate approval
 
-- Moving site authority to the Hub, adding a console or changing the signing model affects
-  product behavior. Follow the [roadmap](roadmap.md) and ADR 0024.
-- Splitting release installation and HTTPS out of the node crate would change the package
-  boundary shared with the Hub. Keep that edge until a separate design weighs build cost
-  against reuse.
 - Preserve distinct certificate lifetimes, sender-specific protocol timestamps, and
   create-only, atomic replacement and mode-preserving file writes. Their contracts differ.

@@ -26,7 +26,7 @@ hyper-util = { workspace = true, features = ["service"] }
 lexopt.workspace = true
 nett-core.workspace = true
 nett-mesh.workspace = true
-# The HTTPS client for fetching the release manifest (design/release.md section 7)
+# The HTTPS client and staged self-upgrade (design/release.md section 7)
 nett-node.workspace = true
 nett-proto = { workspace = true, features = ["openapi"] }
 nett-site.workspace = true
@@ -48,6 +48,9 @@ x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Integration tests act as the site's signing tool and a real machine.
+nett-site = { workspace = true, features = ["signing"] }
+nett-node = { workspace = true, features = ["agent"] }
 # Test directories removed when a test ends
 tempfile.workspace = true
 http-body-util.workspace = true

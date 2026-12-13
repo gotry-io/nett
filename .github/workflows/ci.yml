@@ -51,6 +51,9 @@ jobs:
           key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.key }}
           restore-keys: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
       - run: python3 scripts/check-architecture.py
+      # Build these individually so one program cannot supply features to the other.
+      - run: cargo check --locked -p nett-hub
+      - run: cargo check --locked -p nett-cli
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked

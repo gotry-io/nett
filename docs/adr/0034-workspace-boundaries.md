@@ -30,6 +30,16 @@ This graph covers explicit source references. Resolving glob imports, re-exports
 the crate root, generated code and macro expansion remains outside its scope. Rust
 visibility and the platform builds still matter.
 
+### Release roles
+
+Build the Hub and the CLI separately. The CLI selects `nett-site/signing` and
+`nett-node/agent`. Both roles use `nett-trust/signing` for distinct purposes, respectively
+local site authority and proof of enrollment. The Hub verifies artifacts and reconciles
+admissions. It uses the same policy input digest as the signing machine so an unchanged
+policy retains its signature. Only a development build needs to exercise all roles
+together. Cargo unifies features when multiple packages build in one invocation, so check
+each released package separately on the targets in `deny.toml`.
+
 ## Rationale
 
 A dependency review then has two concrete questions. Which operation needs the edge?
@@ -43,6 +53,9 @@ when removing it would spread a decision across callers.
   a framework. A check of just the current build also misses target-specific imports.
 - A crate per module gives stronger privacy at the cost of more public types, features
   and build units. Most boundaries fit in a module with private state.
+- A new package for the Hub's HTTPS client and staged upgrades would still need the
+  trust, protocol and transport contracts. Keep the existing node dependency. Exclude the
+  machine agent at compile time. Test the Hub with a real machine through dev dependencies.
 - A single shared utilities crate would hide which layer decides the behavior.
 
 ## Consequences

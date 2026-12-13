@@ -11,7 +11,14 @@ publish.workspace = true
 # desired state from the model (design/site.md). The signing tool `nett site` and the Hub share this
 # logic (design/hub.md section 4)
 
+[features]
+# Only local site administration needs recovery keys or the authority to sign.
+signing = ["nett-trust/signing", "dep:rustix", "dep:zeroize"]
+
 [dev-dependencies]
+nett-trust = { workspace = true, features = ["signing"] }
+rustix = { workspace = true, features = ["fs"] }
+zeroize.workspace = true
 # Test directories removed when a test ends
 tempfile.workspace = true
 
@@ -21,10 +28,10 @@ workspace = true
 [dependencies]
 nett-core.workspace = true
 nett-mesh.workspace = true
-nett-trust = { workspace = true, features = ["signing", "backup"] }
+nett-trust = { workspace = true, features = ["backup"] }
 ring.workspace = true
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, optional = true }

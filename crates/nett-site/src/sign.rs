@@ -7,10 +7,9 @@
 
 use nett_core::id::NodeId;
 use nett_core::prefix::IpPrefix;
-use nett_trust::admission::Member;
 use nett_trust::admission::{AdmissionMaterial, AdmissionProofDoc, AdmissionProofKind};
-use nett_trust::encoding::{Sha256Digest, Timestamp};
-use nett_trust::keys::{Ed25519PublicKey, X25519PublicKey};
+use nett_trust::encoding::Timestamp;
+use nett_trust::keys::Ed25519PublicKey;
 use nett_trust::payload::{
     AccessRule, AccessRuleSet, AdvertisedRoutes, Artifact, DeviceCredential, EdgeSources,
     MAX_RULE_PREFIXES, MeshAddresses, Module, NodeAddresses, NodePolicy, Payload, PayloadDoc, Role,
@@ -20,28 +19,13 @@ use nett_trust::signing::{EnrollmentKeyPair, RecoveryKeyPair};
 use serde::Serialize;
 
 use crate::SiteError;
-use crate::state::{Machine, NodeKeys, Part, Selector, SignedPolicy, SignedVersion, State};
+use crate::policy::{PolicyInput, hash_of};
+use crate::state::{Machine, Part, Selector, SignedPolicy, SignedVersion, State};
 
 /// Expiry time of a signed payload: 30 days after generation (design/local-signing.md section 5).
 pub const PAYLOAD_VALIDITY_SECS: i64 = 30 * 24 * 3600;
 /// A member's signed node policy closer to expiry than this is re-signed with a new version.
 pub const RESIGN_BEFORE_SECS: i64 = 7 * 24 * 3600;
-
-/// Inputs that generate the node policy and admission proof; when their hash is unchanged, the
-/// existing signature is reused.
-#[derive(Serialize)]
-struct PolicyInput {
-    mesh_key: X25519PublicKey,
-    identity_key: X25519PublicKey,
-    roles: Vec<Role>,
-    edge_sources: Option<EdgeSources>,
-    mesh: MeshAddresses,
-    edge: Option<MeshAddresses>,
-    /// Left out when empty: a machine that serves nothing hashes the same inputs as a site signed
-    /// without the field, and keeps its signature
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    serve: Vec<ServedPort>,
-}
 
 /// Node policy inputs of a machine waiting to join through the Hub (design/hub.md section 6): the
 /// public key is handed over by the machine when it joins, and the policy carries the enrollment
@@ -231,29 +215,6 @@ fn roles(m: &Machine, gateway: bool) -> Vec<Role> {
         .chain((!m.routes.is_empty()).then_some(Role::SubnetRouter))
         .chain(gateway.then_some(Role::Gateway))
         .collect()
-}
-
-fn hash_of(value: &impl Serialize) -> Result<Sha256Digest, SiteError> {
-    let json = serde_json::to_string(value).map_err(|e| SiteError::invalid(e.to_string()))?;
-    Ok(Sha256Digest::of(json.as_bytes()))
-}
-
-/// Hash of the node policy inputs after a machine that joined through the Hub delivers its
-/// admission proof: uses the same kind of inputs as machines signed by the signing tool itself,
-/// with content taken from the verified admission material. Afterwards, when the site has no
-/// changes, this material is reused.
-pub(crate) fn enrolled_input(keys: NodeKeys, member: &Member) -> Result<Sha256Digest, SiteError> {
-    hash_of(&PolicyInput {
-        mesh_key: keys.mesh,
-        identity_key: keys.identity,
-        roles: member.roles.clone(),
-        edge_sources: member.edge.as_ref().map(|e| EdgeSources {
-            containers: e.containers.clone(),
-        }),
-        mesh: member.addresses,
-        edge: member.edge.as_ref().map(|e| e.addresses),
-        serve: member.serve.clone(),
-    })
 }
 
 /// Payload of the node policy.

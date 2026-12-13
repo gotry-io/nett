@@ -4,8 +4,11 @@
 
 pub mod changes;
 pub mod compose;
+#[cfg(any(test, feature = "signing"))]
 pub mod dir;
 pub mod ops;
+mod policy;
+#[cfg(any(test, feature = "signing"))]
 pub mod sign;
 pub mod state;
 pub mod updates;

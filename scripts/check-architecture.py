@@ -24,7 +24,45 @@ def graph():
     return rows
 
 
+# These capabilities belong to a machine or the local signing tool. The Hub verifies
+# updates and downloads releases. Dev dependencies exercise all roles in one process.
+LOCAL_FEATURES = {
+    "nett-trust": "signing",
+    "nett-site": "signing",
+    "nett-node": "agent",
+}
+
+
+def check_release(package, target):
+    # Resolve one binary at a time, just like the release workflow. A workspace
+    # build unifies features and can hide a dependency on another role.
+    tree = subprocess.check_output(
+        [
+            "cargo", "tree", "--locked", "--target", target, "-p", package,
+            "--edges", "normal,build", "--prefix", "none", "--format", "{p}|{f}|",
+        ],
+        cwd=ROOT, text=True,
+    )
+    enabled = set()
+    for row in tree.splitlines():
+        spec, features, _ = row.rsplit("|", 2)
+        name = spec.split()[0]
+        if name in LOCAL_FEATURES and LOCAL_FEATURES[name] in features.split(","):
+            enabled.add(name)
+        if package == "nett-hub" and name == "nett-relay":
+            yield f"{target}: the Hub must build without the relay"
+    expected = set(LOCAL_FEATURES) if package == "nett-cli" else set()
+    for name in sorted(enabled ^ expected):
+        state = "enable" if name in expected else "disable"
+        yield f"{package} ({target}): {state} {name}/{LOCAL_FEATURES[name]}"
+
+
 def check():
+    for target in tomllib.loads((ROOT / "deny.toml").read_text())["graph"]["targets"]:
+        yield from check_release("nett-cli", target)
+        if "linux" in target:
+            yield from check_release("nett-hub", target)
+
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     for dep, spec in workspace["dependencies"].items():
         if (

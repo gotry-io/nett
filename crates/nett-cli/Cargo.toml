@@ -21,9 +21,9 @@ lexopt.workspace = true
 # platform
 nett-core.workspace = true
 nett-mesh.workspace = true
-nett-site.workspace = true
+nett-site = { workspace = true, features = ["signing"] }
 # The API client between the signing tool and the Hub, and nett-node on each machine (design/hub.md)
-nett-node.workspace = true
+nett-node = { workspace = true, features = ["agent"] }
 nett-proto.workspace = true
 base64.workspace = true
 nett-trust = { workspace = true, features = ["signing"] }

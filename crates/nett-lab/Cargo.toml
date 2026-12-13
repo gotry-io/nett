@@ -31,9 +31,9 @@ nett-relay.workspace = true
 # Hub scenarios (design/hub.md section 10): site state, join tokens, Hub configuration, and, when
 # simulating a compromised Hub, directly rewriting its database
 nett-hub.workspace = true
-nett-node.workspace = true
+nett-node = { workspace = true, features = ["agent"] }
 nett-proto.workspace = true
-nett-site.workspace = true
+nett-site = { workspace = true, features = ["signing"] }
 tokio = { workspace = true, features = ["rt"] }
 nett-trust = { workspace = true, features = ["signing"] }
 base64.workspace = true

@@ -13,7 +13,7 @@ use nett_trust::revocation::{Revocation, Revocations};
 use serde::{Deserialize, Serialize};
 
 use crate::SiteError;
-use crate::sign::enrolled_input;
+use crate::policy::enrolled_input;
 use crate::state::{Learned, NodeKeys, SignedPolicy, State};
 
 /// Response of `GET /api/v1/site/updates`.
@@ -122,7 +122,7 @@ pub fn record_enrollment(
     m.keys = Some(keys);
     m.policy = Some(SignedPolicy {
         version: member.policy_version,
-        input: enrolled_input(keys, &member)?,
+        input: enrolled_input(&member)?,
         material: material.clone(),
     });
     m.enrollment = None;
