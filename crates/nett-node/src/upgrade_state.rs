@@ -21,8 +21,45 @@ pub const MARKER_FILE: &str = "upgrade-pending.json";
 #[serde(deny_unknown_fields)]
 struct State {
     /// Version → why it was not installed or was rolled back.
-    #[serde(default)]
-    failed: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "failed_versions")]
+    failed: BTreeMap<Version, String>,
+}
+
+/// A legacy file may contain a malformed key or another spelling of a version.
+/// Keep every usable release and prefer its canonical spelling when both exist.
+fn failed_versions<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<Version, String>, D::Error> {
+    let mut failed = BTreeMap::new();
+    for (key, reason) in BTreeMap::<String, String>::deserialize(input)? {
+        if let Ok(version) = key.parse::<Version>() {
+            if key == version.to_string() {
+                failed.insert(version, reason);
+            } else {
+                failed.entry(version).or_insert(reason);
+            }
+        }
+    }
+    Ok(failed)
+}
+
+impl State {
+    fn load(dir: &Path) -> std::io::Result<Self> {
+        match std::fs::read(dir.join(STATE_FILE)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn record(&mut self, version: Version, reason: &str) {
+        // Make room first. A failure below the other versions must survive its own write.
+        self.failed.remove(&version);
+        while self.failed.len() >= MAX_FAILED {
+            self.failed.pop_first();
+        }
+        self.failed.insert(version, reason.to_owned());
+    }
 }
 
 /// The upgrade marker: a new version that has not settled yet, and how often it started.
@@ -34,39 +71,25 @@ pub(crate) struct Marker {
     starts: u32,
 }
 
-/// The versions in `dir`'s `upgrade.json` that were not installed or were rolled back, with why.
-fn failed(dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read(dir.join(STATE_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<State>(&b).ok())
-        .unwrap_or_default()
-        .failed
-}
-
 /// Why this particular release must be skipped.
-pub fn failure(dir: &Path, version: &str) -> Option<String> {
-    failed(dir).remove(version)
+pub fn failure(dir: &Path, version: Version) -> Option<String> {
+    State::load(dir).ok()?.failed.remove(&version)
 }
 
 /// The highest version that was not installed or was rolled back, with why.
 pub fn last_failure(dir: &Path) -> Option<(Version, String)> {
-    failed(dir)
-        .into_iter()
-        .filter_map(|(v, reason)| Some((v.parse().ok()?, reason)))
-        .max_by_key(|(v, _)| *v)
+    State::load(dir).ok()?.failed.pop_last()
 }
 
 pub(crate) fn record_failure(dir: &Path, version: Version, reason: &str) {
-    let mut state = State {
-        failed: failed(dir),
+    let mut state = match State::load(dir) {
+        Ok(state) => state,
+        Err(e) => {
+            tracing::warn!(error = %e, "leaving unreadable upgrade history untouched");
+            return;
+        }
     };
-    state.failed.insert(version.to_string(), reason.to_owned());
-    while state.failed.len() > MAX_FAILED {
-        let Some(oldest) = state.failed.keys().next().cloned() else {
-            break;
-        };
-        state.failed.remove(&oldest);
-    }
+    state.record(version, reason);
     if let Ok(json) = serde_json::to_vec_pretty(&state)
         && let Err(e) = crate::config::write_private(&dir.join(STATE_FILE), &json)
     {
@@ -119,6 +142,92 @@ impl Marker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn release(major: u64) -> Version {
+        Version {
+            major,
+            minor: 0,
+            patch: 0,
+        }
+    }
+
+    fn history(dir: &Path) -> BTreeMap<String, String> {
+        let bytes = std::fs::read(dir.join("upgrade.json")).expect("history");
+        let mut state: serde_json::Value = serde_json::from_slice(&bytes).expect("state");
+        serde_json::from_value(state["failed"].take()).expect("version to reason")
+    }
+
+    #[test]
+    fn a_legacy_spelling_cannot_hide_or_duplicate_a_failure() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(
+            dir.path().join("upgrade.json"),
+            br#"{"failed":{"01.0.0":"one","2.0.0":"canonical","02.0.0":"alias"}}"#,
+        )
+        .expect("history");
+        assert_eq!(failure(dir.path(), release(1)).as_deref(), Some("one"));
+        assert_eq!(
+            failure(dir.path(), release(2)).as_deref(),
+            Some("canonical")
+        );
+        record_failure(dir.path(), release(1), "again");
+        let kept = history(dir.path());
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept["1.0.0"], "again");
+        assert_eq!(kept["2.0.0"], "canonical");
+    }
+
+    #[test]
+    fn failure_history_keeps_the_latest_attempt_and_the_highest_other_versions() {
+        let dir = tempfile::tempdir().expect("dir");
+        let dir = dir.path();
+        for major in 1..=17 {
+            record_failure(dir, release(major), "rollback");
+        }
+        let kept = history(dir);
+        assert_eq!(kept.len(), 16);
+        assert!((2..=17).all(|v| kept.contains_key(&release(v).to_string())));
+        for major in [1, 1, 0, 12, 18, 9, 21, 3] {
+            let version = release(major);
+            let reason = format!("failed {major}");
+            record_failure(dir, version, &reason);
+            let kept = history(dir);
+            assert_eq!(kept.len(), 16);
+            assert_eq!(kept.get(&version.to_string()), Some(&reason));
+        }
+    }
+
+    #[test]
+    fn invalid_failure_keys_yield_to_numeric_releases() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut failed = serde_json::Map::new();
+        for major in 1..=15 {
+            failed.insert(release(major).to_string(), "known".into());
+        }
+        for key in ["", "1.2", "zzz"] {
+            failed.insert(key.to_owned(), "invalid".into());
+        }
+        std::fs::write(
+            dir.path().join("upgrade.json"),
+            serde_json::json!({"failed": failed}).to_string(),
+        )
+        .expect("legacy");
+        record_failure(dir.path(), release(16), "new");
+        let kept = history(dir.path());
+        assert_eq!(kept.len(), 16);
+        assert!(kept.keys().all(|key| key.parse::<Version>().is_ok()));
+    }
+
+    #[test]
+    fn recording_a_failure_preserves_unreadable_history() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("upgrade.json");
+        for bytes in [r#"{"failed":{},"future":1}"#, "{"] {
+            std::fs::write(&file, bytes).expect("history");
+            record_failure(dir.path(), release(2), "new");
+            assert_eq!(std::fs::read_to_string(&file).expect("history"), bytes);
+        }
+    }
 
     #[test]
     fn the_installer_reads_existing_pending_and_failed_upgrades() {

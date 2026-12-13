@@ -139,7 +139,7 @@ impl Upgrader {
         if version <= self.current {
             return Ok(Plan::Current);
         }
-        if let Some(reason) = failure(&self.dir, &manifest.version) {
+        if let Some(reason) = failure(&self.dir, version) {
             return Ok(Plan::Failed(reason));
         }
         Ok(match manifest.programs.get(&self.target) {
@@ -574,6 +574,12 @@ mod tests {
         assert!(up.plan(b"{not json").is_err());
         record_failure(&up.dir, "0.2.0".parse().expect("v"), "it broke");
         assert_eq!(up.plan(&manifest), Ok(Plan::Failed("it broke".into())));
+        let mut alias: serde_json::Value = serde_json::from_slice(&manifest).expect("manifest");
+        alias["version"] = "0.02.0".into();
+        assert_eq!(
+            up.plan(&serde_json::to_vec(&alias).expect("alias")),
+            Ok(Plan::Failed("it broke".into()))
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -792,7 +798,7 @@ mod tests {
         );
         let reason = result.expect_err("refused");
         assert!(reason.contains("does not trust"), "{reason}");
-        assert!(failure(&up.dir, "0.2.0").is_some());
+        assert!(failure(&up.dir, "0.2.0".parse().expect("version")).is_some());
         assert_eq!(std::fs::read(&up.program).expect("program"), b"old program");
         assert!(!dir.join("nett.new").exists());
     }

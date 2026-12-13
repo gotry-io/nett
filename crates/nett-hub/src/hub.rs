@@ -311,7 +311,7 @@ impl Hub {
                 .mirror
                 .as_ref()
                 .is_some_and(|m| m.refused(&version, &staged.target))
-            && nett_node::upgrade_state::failure(&staged.dir, &version).is_none()
+            && nett_node::upgrade_state::failure(&staged.dir, release.version).is_none()
     }
 
     /// The approved upgrade of the Hub, once its program waits in the data directory.

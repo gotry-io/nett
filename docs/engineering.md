@@ -112,6 +112,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `mesh::config` and `mesh::key` own machine file names. CLI services share `logging::init`. Leave tests check literal on-disk names independently.
 - [x] CLI dispatch selects the platform service after parsing. Argument tests distinguish managed services from `leave --dir`.
 - [x] `InstallArgs::configure` selects the source for both services. `cli::desired` reads local files and checks machine ownership. Temporary site and Hub pin tests exercise explicit imports, discovery, unchanged state, and refusal to overwrite a linked machine.
+- [x] Failure history keeps the failure just recorded and the 15 highest other numeric releases. The Hub and node use the same typed lookup and the same on-disk map. See [release design §7](design/release.md).
 - [x] Hub and `nett doctor` share the highest failed version lookup. The tests read existing upgrade and pending-marker JSON.
 - [x] `node::upgrade_state` owns pending and failure files plus the start budget. Both installers test startup, settlement and rollback.
 - [x] The Hub and node share `fetch::FetchBackoff` and the five-minute settlement deadline in `upgrade_state`. The paused-clock upgrade test follows retries from one minute to the one-hour ceiling. Manifest checks and session reconnects keep their own timers.
@@ -134,6 +135,5 @@ open item, compare the behavior of every caller before sharing an implementation
 - Keep the site's owner credentials and the node's Hub pin separate even though both files
   are called `hub.json`. Keep the relay assignment ceiling separate from the site's member
   ceiling. Changing these formats or capacities needs a compatibility or resource decision.
-- Failed upgrades use a map capped at 16 entries. The existing eviction order uses the text of the version. Choosing between oldest attempt and lowest release can change which program is eligible for a retry. Preserve the on-disk map and eviction policy pending a decision.
 - Preserve distinct certificate lifetimes, sender-specific protocol timestamps, and
   create-only, atomic replacement and mode-preserving file writes. Their contracts differ.

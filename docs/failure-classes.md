@@ -284,6 +284,11 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `lab:access`, `lab:devices` (each also on the userspace data plane)
 - `nett-node:a_machine_without_an_upgrader_reports_only_a_newer_release`
 - `nett-node:a_new_version_that_does_not_settle_goes_back_to_the_one_before`
+- `nett-node:failure_history_keeps_the_latest_attempt_and_the_highest_other_versions`
+- `nett-node:invalid_failure_keys_yield_to_numeric_releases`
+- `nett-node:a_legacy_spelling_cannot_hide_or_duplicate_a_failure`
+- `nett-node:recording_a_failure_preserves_unreadable_history`
+- `nett-node:only_higher_versions_for_this_target_are_planned`
 - `nett-hub:the_hub_relays_and_upgrades_only_as_approved`
 - `ci:Join, reach a service beside a container over the LAN, upgrade in place, roll back (needs Docker)`
 - `lab:dial-only-switch`

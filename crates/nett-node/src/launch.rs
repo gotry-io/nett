@@ -472,7 +472,9 @@ mod tests {
             None,
             "the version before has settled already"
         );
-        let failed = crate::upgrade_state::failure(&d.staged.dir, "0.5.2").expect("failed version");
+        let failed =
+            crate::upgrade_state::failure(&d.staged.dir, "0.5.2".parse().expect("version"))
+                .expect("failed version");
         assert!(
             failed.contains("started 3 times without settling"),
             "{failed:?}"
