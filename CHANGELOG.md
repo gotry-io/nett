@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-13
+
 - A relay whose TLS certificate is lost while its key remains gets the same certificate back,
   so members keep reaching it with the fingerprint they have. This holds for certificates
   created from this version on; an existing certificate is kept as it is.
