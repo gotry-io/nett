@@ -291,7 +291,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:failure_history_keeps_the_latest_attempt_and_the_highest_other_versions`
 - `nett-node:invalid_failure_keys_yield_to_numeric_releases`
 - `nett-node:a_legacy_spelling_cannot_hide_or_duplicate_a_failure`
-- `nett-node:recording_a_failure_preserves_unreadable_history`
+- `nett-node:recording_a_failure_replaces_unreadable_history`
+- `nett-node:files_written_by_another_version_are_read`
 - `nett-node:only_higher_versions_for_this_target_are_planned`
 - `nett-hub:the_hub_relays_and_upgrades_only_as_approved`
 - `ci:Join, reach a service beside a container over the LAN, upgrade in place, roll back (needs Docker)`

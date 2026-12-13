@@ -17,8 +17,9 @@ const MAX_FAILED: usize = 16;
 pub const STATE_FILE: &str = "upgrade.json";
 pub const MARKER_FILE: &str = "upgrade-pending.json";
 
+/// Unknown fields are ignored: the program before an upgrade and the one after read each other's
+/// file, and a release one of them cannot read would otherwise never count as failed.
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct State {
     /// Version → why it was not installed or was rolled back.
     #[serde(default, deserialize_with = "failed_versions")]
@@ -64,7 +65,6 @@ impl State {
 
 /// The upgrade marker: a new version that has not settled yet, and how often it started.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Marker {
     pub(crate) version: String,
     pub(crate) previous: String,
@@ -82,13 +82,12 @@ pub fn last_failure(dir: &Path) -> Option<(Version, String)> {
 }
 
 pub(crate) fn record_failure(dir: &Path, version: Version, reason: &str) {
-    let mut state = match State::load(dir) {
-        Ok(state) => state,
-        Err(e) => {
-            tracing::warn!(error = %e, "leaving unreadable upgrade history untouched");
-            return;
-        }
-    };
+    // The failure being recorded is what keeps this release from being installed again after
+    // every rollback, so it replaces a history that cannot be read
+    let mut state = State::load(dir).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "replacing unreadable upgrade history");
+        State::default()
+    });
     state.record(version, reason);
     if let Ok(json) = serde_json::to_vec_pretty(&state)
         && let Err(e) = nett_core::file::write_private(&dir.join(STATE_FILE), &json)
@@ -219,14 +218,31 @@ mod tests {
     }
 
     #[test]
-    fn recording_a_failure_preserves_unreadable_history() {
+    fn recording_a_failure_replaces_unreadable_history() {
         let dir = tempfile::tempdir().expect("dir");
-        let file = dir.path().join("upgrade.json");
-        for bytes in [r#"{"failed":{},"future":1}"#, "{"] {
-            std::fs::write(&file, bytes).expect("history");
-            record_failure(dir.path(), release(2), "new");
-            assert_eq!(std::fs::read_to_string(&file).expect("history"), bytes);
-        }
+        std::fs::write(dir.path().join("upgrade.json"), "{").expect("history");
+        assert_eq!(failure(dir.path(), release(2)), None);
+        record_failure(dir.path(), release(2), "new");
+        assert_eq!(failure(dir.path(), release(2)).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn files_written_by_another_version_are_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path();
+        std::fs::write(
+            path.join("upgrade.json"),
+            br#"{"failed":{"2.0.0":"rolled back"},"attempts":{}}"#,
+        )
+        .expect("history");
+        assert_eq!(failure(path, release(2)).as_deref(), Some("rolled back"));
+        std::fs::write(
+            path.join("upgrade-pending.json"),
+            br#"{"version":"2.0.0","previous":"1.0.0","starts":3,"since":0}"#,
+        )
+        .expect("pending");
+        let mut marker = read_marker(path).expect("pending upgrade");
+        assert!(!marker.count_start(path), "its starts are used up");
     }
 
     #[test]

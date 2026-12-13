@@ -16,7 +16,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   every 25 seconds and handshaking every 2 minutes until one of them restarted, and `nett status`
   showed the pair connected.
 - A failed upgrade stays in the 16-entry history even when higher releases have already
-  failed. The Hub and the node keep the highest other releases by numeric version.
+  failed. The Hub and the node keep the highest other releases by version number, and the
+  program before an upgrade and the one after read each other's history.
 - When several upgrades fail, `nett doctor` reports the highest failed version. For example,
   it selects 0.10.0 ahead of 0.9.0.
 - If a forwarding service exits on an invalid configuration, it releases its loopback ports
