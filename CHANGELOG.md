@@ -4,6 +4,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- Site initialization preserves existing entries, including broken links. Installation and
+  state updates leave other writers' temporary files alone. A node refuses to replace a
+  symbolic link as its desired state file to avoid inheriting another file's permissions.
 - When a change of access rules removes the connection between two machines, each removes the
   other as a WireGuard peer, and what was open between them ends at once. Each kept the other as a
   peer with the address it had learned, so a `dial-only` machine went on sending it a keepalive

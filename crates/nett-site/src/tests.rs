@@ -115,6 +115,22 @@ fn admitted(state: &State, n: &str) -> MemberSet {
 }
 
 #[test]
+fn initializing_a_site_leaves_existing_directory_entries_alone() {
+    for existing in ["recovery.pk8", "state.json"] {
+        let (_tmp, dir) = temp_dir("collision");
+        std::fs::create_dir(&dir).expect("site");
+        let path = dir.join(existing);
+        std::os::unix::fs::symlink("offline", &path).expect("dangling link");
+        assert!(SiteDir::init(&dir, "https://nett.invalid").is_err());
+        assert_eq!(
+            std::fs::read_link(&path).expect("kept"),
+            Path::new("offline")
+        );
+        assert_eq!(std::fs::read_dir(&dir).expect("contents").count(), 1);
+    }
+}
+
+#[test]
 fn a_new_site_is_private() {
     let (_dir_tmp, dir) = temp_dir("init");
     SiteDir::init(&dir, "https://nett.invalid").expect("init");

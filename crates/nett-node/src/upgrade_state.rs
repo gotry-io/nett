@@ -91,7 +91,7 @@ pub(crate) fn record_failure(dir: &Path, version: Version, reason: &str) {
     };
     state.record(version, reason);
     if let Ok(json) = serde_json::to_vec_pretty(&state)
-        && let Err(e) = crate::config::write_private(&dir.join(STATE_FILE), &json)
+        && let Err(e) = nett_core::file::write_private(&dir.join(STATE_FILE), &json)
     {
         tracing::warn!(error = %e, "recording the failed upgrade");
     }
@@ -105,7 +105,7 @@ pub(crate) fn read_marker(dir: &Path) -> Option<Marker> {
 
 fn write_marker(dir: &Path, marker: &Marker) -> Result<(), String> {
     let json = serde_json::to_vec(marker).map_err(|e| e.to_string())?;
-    crate::config::write_private(&dir.join(MARKER_FILE), &json)
+    nett_core::file::write_private(&dir.join(MARKER_FILE), &json)
 }
 
 pub(crate) fn clear_marker(dir: &Path) {

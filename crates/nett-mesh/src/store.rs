@@ -5,12 +5,11 @@
 //! artifact of an older version or a revoked member take effect again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use nett_core::file::read_bounded;
+use nett_core::file::{WriteMode, read_bounded, write_atomic};
 use nett_core::id::{CredentialId, NodeId};
 use nett_trust::admission::AppliedRecord;
 use nett_trust::anchors::TrustAnchorsDoc;
@@ -131,24 +130,7 @@ impl Backend for DirBackend {
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)?;
-        let tmp = self.dir.join(format!(".{name}.tmp"));
-        // The temporary file name is fixed: only the mesh writes this directory, and symlinks are not
-        // followed
-        match std::fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, self.dir.join(name))?;
+        write_atomic(&self.dir.join(name), bytes, WriteMode::Replace(0o600))?;
         std::fs::File::open(&self.dir)?.sync_all()
     }
 

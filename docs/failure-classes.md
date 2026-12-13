@@ -428,6 +428,12 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Guards**
 
+- `nett-core:only_one_creator_can_publish_a_private_file`
+- `nett-core:a_failed_replacement_leaves_only_the_original_entry`
+- `nett-site:initializing_a_site_leaves_existing_directory_entries_alone`
+- `nett-cli:replacing_a_program_never_removes_an_unrelated_temporary_file`
+- `nett-node:desired_state_never_inherits_a_symlink_targets_permissions`
+- `nett-node:desired_state_is_replaced_whole_and_keeps_its_mode`
 - `nett-core:a_serialized_configuration_carries_no_key`
 - `nett-cli:site_and_node_hub_files_are_private_and_reject_each_other`
 - `nett-relay:a_relay_assignment_hides_its_probe_token`

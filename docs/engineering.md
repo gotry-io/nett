@@ -123,6 +123,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] The Hub and node share `fetch::FetchBackoff` and the five-minute settlement deadline in `upgrade_state`. The paused-clock upgrade test follows retries from one minute to the one-hour ceiling. Manifest checks and session reconnects keep their own timers.
 - [x] Hub envelopes carry whole seconds and node envelopes omit the sender time. Both senders test their wire convention ([protocol §4.1](design/protocol.md#41-envelope)).
 - [x] `core::time` converts observed times to Unix seconds and milliseconds with tests for truncation and pre-epoch times. Signed expiry checks in `trust::encoding` fail closed and stay independent.
+- [x] `core::file::write_atomic` stages and syncs complete files. Site initialization and backup keys use exclusive publication. The node replaces private state at 0600 and preserves the mode of regular desired files, defaulting to 0640. Service managers and the installer specify modes. The mesh also syncs its trust directory. Direct `create_new` remains appropriate for user exports and fresh keys that require exclusive creation on arbitrary filesystems.
 - [x] `core::file::read_bounded` handles local file size limits for the mesh, site, CLI, node and Hub. The privileged installer keeps its no-follow and nonblocking open policy with a separate symlink and FIFO test.
 - [x] The maximum byte limit on a read cannot wrap to zero. `a_maximum_file_limit_still_reads_the_contents` covers the inclusive upper bound.
 
@@ -131,7 +132,3 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `lab::material` sets the seven-day lifetime for generated certificates and creates the IP certificates for the Hub and comparison services. The proxy scenario signs DNS names with its own CA. The pinned relay uses a persistent, self-signed identity ([mesh §5.3](design/mesh.md)).
 - [x] `lab::topology` owns candidate syntax and validates the checked-in topologies. `lab::net` owns the namespace names used during setup and cleanup.
 - [x] `Lab::bring_up` owns the network and process lists. `HubLab` handles linking and enrollment. Exercise `hub`, `hub-restart` and `hub-relay` in isolated network namespaces.
-
-### Decisions that need separate approval
-
-- Preserve create-only, atomic replacement and mode-preserving file writes. Their contracts differ.

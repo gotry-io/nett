@@ -72,8 +72,7 @@ impl SiteHub {
 
     fn save(&self, dir: &Path) -> anyhow::Result<()> {
         let json = serde_json::to_vec_pretty(self)?;
-        nett_node::config::write_private(&dir.join(SITE_HUB_FILE), &json)
-            .map_err(anyhow::Error::msg)
+        nett_core::file::write_private(&dir.join(SITE_HUB_FILE), &json).map_err(anyhow::Error::msg)
     }
 
     pub(crate) fn target(&self) -> Target {

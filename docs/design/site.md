@@ -203,6 +203,9 @@ Each modifying command: read the site state → compute the state after the chan
 - **Delivery**: with a Hub, push to the Hub and wait for the machines to apply it (hub.md section 3.2); without one, rewrite `nodes/<machine>/desired.json` for every machine whose desired state changed, and list these machines and how to apply it (local-signing.md section 5);
 - When validation fails, the whole command makes no change and says what is wrong;
 - The site directory is locked, and only one modifying command runs at a time.
+- Create the initial recovery key, state and backup key exclusively. A link, including a
+  dangling one, occupies its name. Publish each fully written file with a hard link in
+  the same directory. Later state updates replace the file with an atomic rename.
 
 ## 8. Site directory
 

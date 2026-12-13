@@ -164,20 +164,12 @@ pub fn stop(service: &Service) -> Result<(), String> {
 /// Writes a service's configuration file through a temporary file, mode `0644` whatever the umask
 /// (launchd refuses a file others can write).
 pub fn write_plist(service: &Service, content: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
-    let io = |e: std::io::Error| format!("writing {}: {e}", service.plist);
-    let tmp = format!("{}.new", service.plist);
-    let _ = std::fs::remove_file(&tmp);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(io)?;
-    file.write_all(content).map_err(io)?;
-    file.sync_all().map_err(io)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).map_err(io)?;
-    std::fs::rename(&tmp, service.plist).map_err(io)
+    nett_core::file::write_atomic(
+        std::path::Path::new(service.plist),
+        content,
+        nett_core::file::WriteMode::Replace(0o644),
+    )
+    .map_err(|e| format!("writing {}: {e}", service.plist))
 }
 
 /// The configuration file's content when it exists and differs from this program's.

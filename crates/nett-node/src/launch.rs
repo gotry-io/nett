@@ -57,7 +57,7 @@ impl Staged {
     /// keeps the one it replaces as the previous version, and records the upgrade marker.
     pub fn place(&self, version: Version, minisig: &str) -> Result<(), String> {
         let (incoming, program, previous) = (self.incoming(), self.program(), self.previous());
-        crate::config::write_private(&signature(&incoming), minisig.as_bytes())?;
+        nett_core::file::write_private(&signature(&incoming), minisig.as_bytes())?;
         let rename = |from: &Path, to: &Path| {
             std::fs::rename(from, to)
                 .map_err(|e| format!("moving {} to {}: {e}", from.display(), to.display()))

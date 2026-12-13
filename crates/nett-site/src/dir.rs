@@ -1,15 +1,14 @@
 //! Site directory (design/site.md section 8): the recovery key `recovery.pk8`, the site state
 //! `state.json`, and, without a Hub, each machine's desired state `nodes/<machine>/desired.json`.
 //! The directory is `0700` and files are `0600`, written to a temporary file first and then
-//! renamed; only one modifying command runs at a time.
+//! published; only one modifying command runs at a time.
 
 use std::fs::File;
-use std::io::Write as _;
 use std::net::Ipv6Addr;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use nett_core::file::read_bounded;
+use nett_core::file::{WriteMode, read_bounded, write_atomic};
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_mesh::config::{DESIRED_FILE, DesiredMeshDoc, MAX_DESIRED_BYTES, MeshPrefixes};
@@ -49,11 +48,16 @@ impl SiteDir {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| SiteError::io(format!("setting permissions of {}", path.display()), e))?;
         for name in [STATE_FILE, RECOVERY_FILE] {
-            if path.join(name).exists() {
-                return Err(SiteError::invalid(format!(
-                    "{} already exists; this directory already holds a site",
-                    path.join(name).display()
-                )));
+            let file = path.join(name);
+            match std::fs::symlink_metadata(&file) {
+                Ok(_) => {
+                    return Err(SiteError::invalid(format!(
+                        "{} already exists; this directory already holds a site",
+                        file.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(SiteError::io(format!("checking {}", file.display()), e)),
             }
         }
         let rp_id = origin
@@ -79,9 +83,19 @@ impl SiteDir {
             ipv4: MESH_IPV4.parse().expect("built-in prefix"),
             ipv6: random_ula()?,
         };
-        write_file(path, RECOVERY_FILE, recovery.pkcs8(), true)?;
+        write_file(
+            path,
+            RECOVERY_FILE,
+            recovery.pkcs8(),
+            WriteMode::CreatePrivate,
+        )?;
         let state = State::new(trust_anchors, prefixes);
-        write_file(path, STATE_FILE, &to_json(&state)?, true)?;
+        write_file(
+            path,
+            STATE_FILE,
+            &to_json(&state)?,
+            WriteMode::CreatePrivate,
+        )?;
         Ok(())
     }
 
@@ -142,7 +156,12 @@ impl SiteDir {
     }
 
     pub fn save(&self, state: &State) -> Result<(), SiteError> {
-        write_file(&self.path, STATE_FILE, &to_json(state)?, false)
+        write_file(
+            &self.path,
+            STATE_FILE,
+            &to_json(state)?,
+            WriteMode::Replace(0o600),
+        )
     }
 
     /// Recovery key: read only when signing, cleared from memory right after use.
@@ -174,7 +193,12 @@ impl SiteDir {
                 let key = BackupKey::generate().map_err(|e| SiteError::invalid(e.to_string()))?;
                 let mut line = key.to_line();
                 line.push('\n');
-                write_file(&self.path, BACKUP_FILE, line.as_bytes(), true)?;
+                write_file(
+                    &self.path,
+                    BACKUP_FILE,
+                    line.as_bytes(),
+                    WriteMode::CreatePrivate,
+                )?;
                 (key, true)
             }
         };
@@ -209,7 +233,7 @@ impl SiteDir {
             .mode(0o700)
             .create(dir)
             .map_err(|e| SiteError::io(format!("creating {}", dir.display()), e))?;
-        write_file(dir, DESIRED_FILE, &bytes, false)?;
+        write_file(dir, DESIRED_FILE, &bytes, WriteMode::Replace(0o600))?;
         Ok(true)
     }
 
@@ -231,34 +255,10 @@ fn to_json(state: &State) -> Result<Vec<u8>, SiteError> {
     Ok(bytes)
 }
 
-/// Writes a temporary file and syncs it to disk, then renames; with `new`, an error if the target
-/// already exists. File `0600`.
-fn write_file(dir: &Path, name: &str, bytes: &[u8], new: bool) -> Result<(), SiteError> {
+fn write_file(dir: &Path, name: &str, bytes: &[u8], mode: WriteMode) -> Result<(), SiteError> {
     let target = dir.join(name);
-    if new && target.exists() {
-        return Err(SiteError::invalid(format!(
-            "{} already exists",
-            target.display()
-        )));
-    }
-    let tmp = dir.join(format!(".{name}.tmp"));
-    let io = |what: &str, e| SiteError::io(format!("{what} {}", tmp.display()), e);
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io("removing", e)),
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| io("creating", e))?;
-    file.write_all(bytes).map_err(|e| io("writing", e))?;
-    file.sync_all().map_err(|e| io("writing", e))?;
-    drop(file);
-    std::fs::rename(&tmp, &target)
-        .map_err(|e| SiteError::io(format!("replacing {}", target.display()), e))
+    write_atomic(&target, bytes, mode)
+        .map_err(|e| SiteError::io(format!("writing {}", target.display()), e))
 }
 
 fn random_ula() -> Result<IpPrefix, SiteError> {

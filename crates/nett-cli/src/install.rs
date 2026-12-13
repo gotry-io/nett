@@ -4,8 +4,7 @@
 //! shared by both platforms; the per-platform steps are in `service` (macOS) and `service_linux`.
 
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -136,33 +135,14 @@ pub fn require_root() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Writes a temporary file in the same directory and renames it: a reader never sees a half-written
-/// file.
-pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::remove_file(&tmp).ok();
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    file.write_all(content)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
-        .with_context(|| format!("setting permissions of {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
-}
-
 /// Writes `path`; leaves it untouched when the content equals the existing content; returns whether
 /// it wrote.
 pub fn replace_if_changed(path: &Path, content: &[u8], mode: u32) -> anyhow::Result<bool> {
     if fs::read(path).is_ok_and(|old| old == content) {
         return Ok(false);
     }
-    write_atomic(path, content, mode)?;
+    nett_core::file::write_atomic(path, content, nett_core::file::WriteMode::Replace(mode))
+        .with_context(|| format!("replacing {}", path.display()))?;
     Ok(true)
 }
 
@@ -460,6 +440,25 @@ mod tests {
                 .expect("managed")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn replacing_a_program_never_removes_an_unrelated_temporary_file() {
+        let dir = tempfile::tempdir().expect("install directory");
+        let other = dir.path().join("nett.tmp");
+        fs::write(&other, b"other writer").expect("other file");
+        let program = dir.path().join("nett");
+        assert!(replace_if_changed(&program, b"binary", 0o755).expect("installed"));
+        assert_eq!(fs::read(&other).expect("unrelated file"), b"other writer");
+        assert_eq!(
+            fs::metadata(&program)
+                .expect("installed")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert!(!replace_if_changed(&program, b"binary", 0o755).expect("unchanged"));
     }
 
     #[test]

@@ -188,18 +188,11 @@ mod systemd {
 
     /// Writes a unit through a temporary file, mode `0644`.
     fn write_unit(path: &str, content: &str) -> std::io::Result<()> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let tmp = format!("{path}.new");
-        let _ = std::fs::remove_file(&tmp);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
+        nett_core::file::write_atomic(
+            Path::new(path),
+            content.as_bytes(),
+            nett_core::file::WriteMode::Replace(0o644),
+        )
     }
 }
 

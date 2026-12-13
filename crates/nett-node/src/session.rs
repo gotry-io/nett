@@ -6,8 +6,7 @@
 //! the Hub is away (hard rule 8); this loop only delivers and reports.
 
 use std::future::Future;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -799,7 +798,7 @@ impl Node {
             tracing::warn!("the Hub sent a backup that does not match its hash or is too large");
             return None;
         }
-        match crate::config::write_private(&self.backup_path(), &backup.data) {
+        match nett_core::file::write_private(&self.backup_path(), &backup.data) {
             Ok(()) => {
                 tracing::info!(bytes = backup.data.len(), "Hub backup kept");
                 Some(backup.sha256.clone())
@@ -1027,20 +1026,13 @@ fn is_pending(ack: &StateAck) -> bool {
 /// and the mesh service reads it as that group).
 fn write_desired(path: &std::path::Path, json: &[u8]) -> Result<(), String> {
     let io = |e: std::io::Error| format!("writing {}: {e}", path.display());
-    let mode = std::fs::metadata(path).map_or(0o640, |m| m.permissions().mode() & 0o777);
-    let tmp = path.with_extension("json.new");
-    std::fs::remove_file(&tmp).ok();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .map_err(io)?;
-    file.write_all(json).map_err(io)?;
-    file.sync_all().map_err(io)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    let mode = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => m.permissions().mode() & 0o777,
+        Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o640,
+        Err(e) => return Err(io(e)),
+    };
+    nett_core::file::write_atomic(path, json, nett_core::file::WriteMode::Replace(mode)).map_err(io)
 }
 
 fn boot_id() -> [u8; 16] {
@@ -1343,6 +1335,19 @@ mod tests {
     }
 
     #[test]
+    fn desired_state_never_inherits_a_symlink_targets_permissions() {
+        let (_dir, dir) = temp_dir("linked");
+        let public = dir.join("public");
+        std::fs::write(&public, b"existing").expect("public file");
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        let path = dir.join("desired.json");
+        std::os::unix::fs::symlink(&public, &path).expect("linked");
+        assert!(write_desired(&path, b"private").is_err());
+        assert!(path.is_symlink());
+        assert_eq!(std::fs::read(&public).expect("unrelated file"), b"existing");
+    }
+
+    #[test]
     fn desired_state_is_replaced_whole_and_keeps_its_mode() {
         let (_dir_tmp, dir) = temp_dir("write");
         let path = dir.join("desired.json");
@@ -1370,7 +1375,7 @@ mod tests {
         // Do not follow symbolic links that point elsewhere
         let elsewhere = dir.join("elsewhere");
         std::os::unix::fs::symlink(&elsewhere, dir.join("desired.json.new")).expect("symlink");
-        write_desired(&path, doc).expect("the stale link is removed first");
+        write_desired(&path, doc).expect("the stale link is ignored");
         assert!(!elsewhere.exists());
     }
 }
