@@ -7,10 +7,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nett_core::transport::{CertFingerprint, MAX_MESSAGE, TlsCheck};
+use nett_core::transport::{MAX_MESSAGE, TlsCheck};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
@@ -41,59 +41,6 @@ pub enum ConnectError {
     WebSocket { addr: SocketAddr, detail: String },
     #[error("building the TLS client configuration: {0}")]
     Config(String),
-}
-
-/// Verifies the server certificate by fingerprint; the handshake signature is still verified with
-/// the public key in the certificate.
-#[derive(Debug)]
-struct PinnedCertificate {
-    fingerprint: CertFingerprint,
-    algorithms: WebPkiSupportedAlgorithms,
-}
-
-impl ServerCertVerifier for PinnedCertificate {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let digest = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
-        if digest.as_ref() == self.fingerprint.0 {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure,
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        // Negotiate only TLS 1.3
-        Err(rustls::Error::PeerIncompatible(
-            rustls::PeerIncompatible::Tls12NotOffered,
-        ))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms.supported_schemes()
-    }
 }
 
 /// Verifies the certificate chain against the system's CA certificates and the domain, through the
@@ -163,34 +110,21 @@ impl ServerCertVerifier for SystemCertificates {
 /// carrying it in an HTTP/2 stream with idle timeouts (design/mesh.md section 5.3), and it accepts
 /// TLS 1.2 as well, which some proxies still end at.
 pub fn connector(check: &TlsCheck) -> Result<TlsConnector, ConnectError> {
+    if let TlsCheck::Fingerprint(fingerprint) = check {
+        return crate::pin::connector(*fingerprint)
+            .map_err(|e| ConnectError::Config(e.to_string()));
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = match check {
-        TlsCheck::Fingerprint(fingerprint) => {
-            let verifier = Arc::new(PinnedCertificate {
-                fingerprint: *fingerprint,
-                algorithms: provider.signature_verification_algorithms,
-            });
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|e| ConnectError::Config(e.to_string()))?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth()
-        }
-        TlsCheck::Domain(_) => {
-            let verifier = Arc::new(SystemCertificates {
-                provider: provider.clone(),
-            });
-            let mut config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| ConnectError::Config(e.to_string()))?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            config
-        }
-    };
+    let verifier = Arc::new(SystemCertificates {
+        provider: provider.clone(),
+    });
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ConnectError::Config(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsConnector::from(Arc::new(config)))
 }
 

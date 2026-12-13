@@ -36,7 +36,10 @@ Build the Hub and the CLI separately. The CLI selects `nett-site/signing` and
 `nett-node/agent`. Both roles use `nett-trust/signing` for distinct purposes, respectively
 local site authority and proof of enrollment. The Hub verifies artifacts and reconciles
 admissions. It uses the same policy input digest as the signing machine so an unchanged
-policy retains its signature. Only a development build needs to exercise all roles
+policy retains its signature. The Hub and relay clients share TLS pinning. Only machines
+need `nett-transport/forwarding`, including the relay WebSocket stack.
+
+Only a development build needs to exercise all roles
 together. Cargo unifies features when multiple packages build in one invocation, so check
 each released package separately on the targets in `deny.toml`.
 

@@ -1,4 +1,5 @@
-//! The TLS transport: when UDP is unavailable it carries WireGuard packets over TLS and handles only
+//! TLS certificate pinning for the Hub and relays. With `forwarding`, the transport also
+//! carries WireGuard packets over TLS when UDP is unavailable and handles only
 //! ciphertext (design/mesh.md section 5.3). It runs in the nett daemon (ADR 0013).
 //!
 //! Each TLS relay has a UDP port on this machine's loopback address: WireGuard and the mesh send
@@ -7,7 +8,13 @@
 //! that sent the probe, and the rest go to the WireGuard port. It holds no keys: the connection is
 //! authenticated by the first relay probe the mesh sends over it.
 
+pub mod pin;
+
+#[cfg(any(test, feature = "forwarding"))]
 pub mod client;
+#[cfg(any(test, feature = "forwarding"))]
 pub mod forward;
+#[cfg(any(test, feature = "forwarding"))]
 mod obfuscated;
+#[cfg(any(test, feature = "forwarding"))]
 pub mod queue;

@@ -49,7 +49,7 @@ x25519-dalek.workspace = true
 libc.workspace = true
 # The relay and the transport adapter run on Linux (design/mesh.md sections 5.2 and 5.3)
 nett-relay.workspace = true
-nett-transport.workspace = true
+nett-transport = { workspace = true, features = ["forwarding"] }
 # system and fs: on Synology DSM, `nett install` loads the kernel's TUN driver and creates its device
 # itself, without modprobe or mknod (design/dsm.md section 6.2)
 rustix = { workspace = true, features = ["thread", "process", "system", "fs", "event"] }
@@ -57,7 +57,7 @@ rustix = { workspace = true, features = ["thread", "process", "system", "fs", "e
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 # The mesh process carries the TLS transport on macOS (ADR 0013)
-nett-transport.workspace = true
+nett-transport = { workspace = true, features = ["forwarding"] }
 # event: the live views notice a terminal that hung up (design/top.md section 7)
 rustix = { workspace = true, features = ["process", "event"] }
 

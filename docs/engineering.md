@@ -19,7 +19,7 @@ and platform conditions live in each Cargo manifest.
 | `nett-trust` | core | — | Signed payloads, anchors, admission, revocations, releases, signing and backup features |
 | `nett-mesh` | core trust | — | Desired state, engine, paths, data planes, local status and helper contracts |
 | `nett-site` | core mesh trust | — | Site state, changes, operations, composition and updates. The `signing` feature adds local storage and signing |
-| `nett-transport` | core mesh | — | Loopback targets, TLS client, outbound packet forwarding and queues |
+| `nett-transport` | core mesh | — | TLS certificate pinning. The `forwarding` feature adds relay clients, loopback targets and queues |
 | `nett-relay` | core mesh transport trust | — | Relay assignments, forwarding, service, separate public TLS entry |
 | `nett-node` | core mesh proto relay transport trust | site | HTTPS and staged upgrades. The `agent` feature adds Hub sessions, enrollment, services and in-place updates |
 | `nett-hub` | core mesh node proto site trust | — | API, node gateway, SQLite, live views and release mirror |
@@ -90,7 +90,7 @@ open item, compare the behavior of every caller before sharing an implementation
 
 ### Authorization and protocol
 
-- [x] The CLI owns site administration and signing ([ADR 0024](adr/0024-cli-first-headless-hub.md)). The Hub uses the shared site model, HTTPS client and staged installer. Its separate release build omits `nett-site/signing`, `nett-trust/signing`, `nett-node/agent` and the relay. The release graph check covers each target in `deny.toml`.
+- [x] The CLI owns site administration and signing ([ADR 0024](adr/0024-cli-first-headless-hub.md)). The Hub uses the shared site model, HTTPS client and staged installer. Its separate release build omits `nett-site/signing`, `nett-trust/signing`, `nett-node/agent`, `nett-transport/forwarding` and the relay. The release graph check covers each target in `deny.toml`.
 - [x] `site::policy` owns the digest used to compare policy inputs on the Hub and on the signing machine. A fixed digest and a full enrollment test protect existing signatures.
 - [x] `SiteHub` and `HubConfig` each own a private `hub.json` in a different directory. The site holds an owner credential and the node pins its Hub. Both readers reject the other format and mixed records. Both writers use mode `0600`.
 - [x] `proto::api` paths drive clients, routing and OpenAPI. `published_owner_operations_require_authentication` checks methods and permissions against the running router.
@@ -106,6 +106,7 @@ open item, compare the behavior of every caller before sharing an implementation
 - [x] `path` owns pair roles and probe timing. `both_ends_agree_on_who_decides_and_whether_to_coordinate` covers both directions of each pair. The probe driver is private.
 - [x] `dataplane` owns the backend kind, `forward` the redirect table and limits, and `sys` the platform calls. Status serialization, forwarding under load and peer identity tests protect these boundaries.
 - [x] `linux::nft` encodes appended inet rules, metadata and verdicts. The host firewall prepends rules with its own interface encoding. Netlink tests check byte order. Linux lab scenarios cover access, gateway forwarding and devices.
+- [x] `transport::pin` verifies both Hub and relay fingerprints. The relay handshake test tries matching and mismatched fingerprints. Proxy and public HTTPS clients retain their system trust policies.
 - [x] `forward::Target` owns loopback binding, restart delay and recovery. Transport tests cover a busy port, a pre-bound port, live reconfiguration and task cleanup on error.
 - [x] `core::transport` handles UDP socket addresses. Tests cover mapped sources, IPv4-only sends, native IPv6 and interface scope.
 - [x] `core::transport::MAX_MESSAGE` limits unwrapped relay messages. `mesh::obfs::MAX_DATAGRAM` accounts for wrapping. A 2048-byte round trip with maximum padding and a 2049-byte rejection guard the boundary.

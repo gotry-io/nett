@@ -30,6 +30,7 @@ LOCAL_FEATURES = {
     "nett-trust": "signing",
     "nett-site": "signing",
     "nett-node": "agent",
+    "nett-transport": "forwarding",
 }
 
 
