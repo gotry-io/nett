@@ -448,8 +448,6 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-trust:the_key_line_round_trips_and_is_not_printed`
 - `nett-relay:the_certificate_is_created_once_and_kept`
 - `nett-cli:site_and_node_hub_files_are_private_and_reject_each_other`
-- `nett-relay:a_missing_certificate_is_reissued_with_the_existing_private_key`
-- `nett-relay:a_missing_private_key_never_silently_rotates_the_certificate`
 - `nett-relay:a_damaged_key_is_kept_when_the_certificate_is_missing`
 - `nett-relay:a_relay_assignment_hides_its_probe_token`
 - `nett-lab:reports_and_command_errors_hide_tokens`
