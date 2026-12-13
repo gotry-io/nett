@@ -286,7 +286,7 @@ impl<D: DataPlane> Engine<D> {
 
     /// The probe that authenticates the TLS transport's new connection through `listen` (design/mesh.md
     /// section 5.3).
-    pub fn authenticate_tls(
+    pub(crate) fn authenticate_tls(
         &mut self,
         listen: SocketAddr,
         now: Instant,
@@ -1164,7 +1164,7 @@ impl<D: DataPlane> Engine<D> {
 
     /// Called periodically (about every 100 ms): reads peer state, corrects endpoints, advances path
     /// selection, and returns the probes to send.
-    pub fn tick(
+    pub(crate) fn tick(
         &mut self,
         now: Instant,
         now_ms: u64,
@@ -1617,7 +1617,7 @@ impl<D: DataPlane> Engine<D> {
     }
 
     /// Handles a received probe message and returns the reply to send.
-    pub fn on_packet(
+    pub(crate) fn on_packet(
         &mut self,
         kind: Incoming,
         from: SocketAddr,
