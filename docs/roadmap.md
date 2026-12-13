@@ -20,7 +20,7 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 | M1 | 5. Names and diagnostics | Done |
 | M1 | 6. A real site on the Hub | Done; a Mac laptop changing networks and waking from sleep is stage 7 |
 | M1 | 7. Phones and restricted networks | **Current** |
-| M1 | 8. Home gateways and more platforms | To do |
+| M1 | 8. Home gateways | Done; the Home Assistant OS app is unscheduled |
 | M1 | 9. Several signing devices | To do |
 | M2 | Mesh enhancements | Directions |
 | M3 | Clients | Directions |
@@ -113,12 +113,11 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 - [x] TLS transport on macOS (in the nett daemon, ADR 0013)
 - [ ] A Mac laptop changing networks and waking from sleep, measured when one joins a site
 
-### 8. Home gateways and more platforms
+### 8. Home gateways
 
-[design/mesh.md](design/mesh.md) section 10; ADR 0017.
+[design/mesh.md](design/mesh.md) section 10.
 
 - [x] LAN smart gateway: members, devices and Edge addresses reach advertised LAN prefixes as the access rules allow, through the gateway's own LAN address; masquerading on Linux, connection forwarding on DSM; members route only the prefixes they may reach and never their own LAN (CI, scenarios 37 and 38; on the site's Synology NAS, a member outside reached a LAN host through it, the host saw the NAS's LAN address, and a member on that host's LAN kept reaching it over its own interface)
-- [ ] Home Assistant OS app: nett's image on the host network, upgraded like the container, and its app repository
 
 ### 9. Several signing devices
 
@@ -166,6 +165,7 @@ Checked items are met; the others name the stage that verifies them.
 
 ## Unscheduled
 
+- **Home Assistant OS app** (ADR 0017): nett's image on the host network, upgraded like the container, and its app repository. Until then a Home Assistant at home is reached through a smart gateway that advertises its address (stage 8).
 - **Web console and passkeys** (ADR 0024): a graphical interface on the same API, added after the site state moves to the Hub (M1 stage 9). View first: nodes, members and devices, access rules, and for each pair of nodes the current path, transport, latency and loss; then passkey login and signing, and change sets (design/changes.md)
 
 ## To be discussed
