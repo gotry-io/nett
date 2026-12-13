@@ -790,6 +790,15 @@ mod tests {
     use crate::testutil::{Mesh, node_id};
 
     #[test]
+    fn relay_credentials_are_redacted_in_desired_state_debug_output() {
+        let credentials = (ProbeToken([7; 32]), ObfsSecret([9; 32]));
+        assert_eq!(
+            format!("{credentials:?}"),
+            "(ProbeToken(<redacted>), ObfsSecret(<redacted>))"
+        );
+    }
+
+    #[test]
     fn a_desired_relay_list_stops_at_the_site_member_limit() {
         let mesh = Mesh::new(&[1]);
         let prefixes = mesh.desired(1, vec![]).prefixes;

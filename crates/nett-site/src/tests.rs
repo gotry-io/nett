@@ -115,6 +115,12 @@ fn admitted(state: &State, n: &str) -> MemberSet {
 }
 
 #[test]
+fn the_site_relay_key_stays_out_of_debug_output() {
+    let key = crate::state::RelayKey([7; 32]);
+    assert_eq!(format!("{key:?}"), "RelayKey(<redacted>)");
+}
+
+#[test]
 fn initializing_a_site_leaves_existing_directory_entries_alone() {
     for existing in ["recovery.pk8", "state.json"] {
         let (_tmp, dir) = temp_dir("collision");

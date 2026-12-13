@@ -93,6 +93,7 @@ open item, compare the behavior of every caller before sharing an implementation
 
 - [x] The CLI owns site administration and signing ([ADR 0024](adr/0024-cli-first-headless-hub.md)). The Hub uses the shared site model, HTTPS client and staged installer. Its separate release build omits `nett-site/signing`, `nett-trust/signing`, `nett-node/agent`, `nett-transport/forwarding` and the relay. The release graph check covers each target in `deny.toml`.
 - [x] `site::policy` owns the digest used to compare policy inputs on the Hub and on the signing machine. A fixed digest and a full enrollment test protect existing signatures.
+- [x] [Failure class 10](failure-classes.md#10-a-secret-is-readable-only-where-it-is-meant-to-go) indexes redaction checks on private keys, relay credentials, obfuscation keys, backup keys and transported credentials.
 - [x] `SiteHub` and `HubConfig` each own a private `hub.json` in a different directory. The site holds an owner credential and the node pins its Hub. Both readers reject the other format and mixed records. Both writers use mode `0600`.
 - [x] `proto::api` paths drive clients, routing and OpenAPI. `published_owner_operations_require_authentication` checks methods and permissions against the running router.
 - [x] `trust::payload::PortRange` owns the grammar, bounds, display and matching. CLI list diagnostics and signed JSON have independent tests.

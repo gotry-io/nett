@@ -437,6 +437,12 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:desired_state_never_inherits_a_symlink_targets_permissions`
 - `nett-node:desired_state_is_replaced_whole_and_keeps_its_mode`
 - `nett-core:a_serialized_configuration_carries_no_key`
+- `nett-mesh:loads_wireguard_keys_with_strict_permissions`
+- `nett-mesh:relay_credentials_are_redacted_in_desired_state_debug_output`
+- `nett-mesh:the_codec_key_stays_out_of_debug_output`
+- `nett-site:the_site_relay_key_stays_out_of_debug_output`
+- `nett-trust:the_key_line_round_trips_and_is_not_printed`
+- `nett-relay:the_certificate_is_created_once_and_kept`
 - `nett-cli:site_and_node_hub_files_are_private_and_reject_each_other`
 - `nett-relay:a_missing_certificate_is_reissued_with_the_existing_private_key`
 - `nett-relay:a_missing_private_key_never_silently_rotates_the_certificate`
@@ -446,8 +452,6 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-proto:link_credentials_stay_out_of_debug_output`
 - `nett-cli:join_prefers_an_explicit_token_and_keeps_both_inputs_out_of_errors`
 - `nett-proto:the_enrollment_key_round_trips_and_stays_out_of_debug_output`
-
-**Not yet guarded**: the redacted `Debug` of each key type; each is one implementation next to its type.
 
 ## 11. What is sent on a change is a change in meaning
 
