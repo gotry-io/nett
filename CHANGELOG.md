@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-14
+
 - On a `public` machine whose `dial-only` peer comes in through a relay, `nett status` shows that
   relay as the path, where it showed `direct (obfs)` with the relay's address.
 - `nett status` names the peers that measure and choose the path with this machine, whose RTT and
