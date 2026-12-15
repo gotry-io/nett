@@ -4,6 +4,13 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- `nett doctor` warns when ufw, denying incoming connections, has no rule that lets a reverse proxy
+  in a container reach nett-relay behind it, and no connection shows that the proxy gets through;
+  it gives the `ufw allow` line to add. The troubleshooting guide and the Hub's Caddy example say
+  the same.
+- `nett doctor` run without root, which cannot read ufw's rules, says to run it with `sudo` to check
+  them, where it reported that ufw drops the mesh.
+
 ## [0.15.0] - 2026-12-14
 
 - On a `public` machine whose `dial-only` peer comes in through a relay, `nett status` shows that

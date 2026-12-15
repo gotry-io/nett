@@ -298,10 +298,12 @@ pub fn doctor(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         }
     }
     let mut findings = Vec::new();
+    let mut proxied = None;
     match status::query(&socket) {
         Ok(doc) => {
             findings.extend(check_status(&doc, nett_trust::encoding::Timestamp::now()));
             findings.push(check_names(&doc));
+            proxied = doc.relay.as_ref().and_then(|r| r.proxied);
         }
         Err(e) => findings.push(Finding::problem(
             "nett service",
@@ -311,7 +313,7 @@ pub fn doctor(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     }
     findings.extend(check_install(Path::new(crate::node::DEFAULT_DIR)));
     if cfg!(target_os = "linux") {
-        findings.extend(check_host_firewall());
+        findings.extend(check_host_firewall(proxied));
     }
     out!("{}", report(&findings));
     if findings.iter().any(|f| f.level == Level::Problem) {
@@ -605,38 +607,176 @@ fn check_install(dir: &Path) -> Vec<Finding> {
     out
 }
 
-/// A host firewall that drops what nett's own filter lets in on the mesh interface
-/// (design/names-and-diagnostics.md section 6): ufw on, incoming denied, no rule for `nett0`.
-pub fn check_host_firewall() -> Option<Finding> {
+/// A host firewall that drops what nett lets in (design/names-and-diagnostics.md section 6): ufw
+/// that denies incoming connections and has no rule for `nett0`, or none that lets a reverse proxy
+/// in a container reach `proxied`, the address nett-relay listens on behind it.
+pub fn check_host_firewall(proxied: Option<SocketAddr>) -> Vec<Finding> {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-    let rules = [read("/etc/ufw/user.rules"), read("/etc/ufw/user6.rules")];
-    ufw_drops_the_mesh(
-        &read("/etc/ufw/ufw.conf"),
-        &read("/etc/default/ufw"),
-        &rules,
+    if !ufw_denies_incoming(&read("/etc/ufw/ufw.conf"), &read("/etc/default/ufw")) {
+        return Vec::new();
+    }
+    let established = |addr| {
+        ["/proc/net/tcp", "/proc/net/tcp6"]
+            .iter()
+            .any(|path| established_to(addr, &read(path)))
+    };
+    ufw_findings(
+        ufw_rules(|path| std::fs::read_to_string(path)).as_deref(),
+        proxied,
+        established,
     )
-    .then(|| {
-        Finding::problem(
-            "host firewall",
-            "ufw denies incoming connections and has no rule for nett0: it drops what the mesh \
-             lets in, so other machines see this one as unreachable",
-            "run `sudo ufw allow in on nett0`; nett filters nett0 itself, so this opens nothing \
-             the access rules do not allow",
-        )
-    })
 }
 
-fn ufw_drops_the_mesh(conf: &str, defaults: &str, rules: &[String]) -> bool {
+/// ufw's user rules, read with `read`; `None` when a file of them exists that cannot be read, as
+/// only root reads them. A missing file holds no rules.
+fn ufw_rules(read: impl Fn(&str) -> std::io::Result<String>) -> Option<String> {
+    ["/etc/ufw/user.rules", "/etc/ufw/user6.rules"]
+        .iter()
+        .map(|path| match read(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(String::new()),
+            Err(_) => None,
+        })
+        .collect::<Option<Vec<String>>>()
+        .map(|files| files.join("\n"))
+}
+
+fn ufw_denies_incoming(conf: &str, defaults: &str) -> bool {
     let enabled = conf.lines().any(|l| l.trim() == "ENABLED=yes");
     let denies = defaults
         .lines()
         .find_map(|l| l.trim().strip_prefix("DEFAULT_INPUT_POLICY="))
         .is_some_and(|v| matches!(v.trim_matches('"'), "DROP" | "REJECT"));
-    let allows_nett0 = rules
-        .iter()
-        .flat_map(|r| r.lines())
-        .any(|l| l.contains(" -i nett0 ") && l.ends_with("-j ACCEPT"));
-    enabled && denies && !allows_nett0
+    enabled && denies
+}
+
+/// What ufw, which denies incoming connections, drops of what nett lets in; `rules` is `None` when
+/// this user cannot read them. `established` says whether a connection to an address is open.
+fn ufw_findings(
+    rules: Option<&str>,
+    proxied: Option<SocketAddr>,
+    established: impl Fn(SocketAddr) -> bool,
+) -> Vec<Finding> {
+    let Some(rules) = rules else {
+        return vec![Finding::ok(
+            "host firewall",
+            "ufw denies incoming connections, and only root reads its rules: `sudo nett doctor` \
+             checks them",
+        )];
+    };
+    let accepts: Vec<UfwRule> = rules.lines().filter_map(UfwRule::accepting).collect();
+    let mut out = Vec::new();
+    if !accepts.iter().any(|r| r.interface == Some("nett0")) {
+        out.push(Finding::problem(
+            "host firewall",
+            "ufw denies incoming connections and has no rule for nett0: it drops what the mesh \
+             lets in, so other machines see this one as unreachable",
+            "run `sudo ufw allow in on nett0`; nett filters nett0 itself, so this opens nothing \
+             the access rules do not allow",
+        ));
+    }
+    // A proxy on the host comes over the loopback interface, which ufw accepts; one in a container
+    // comes from its bridge, and a connection it keeps open shows it gets through
+    if let Some(addr) = proxied.filter(|a| !a.ip().is_loopback())
+        && !accepts.iter().any(|r| r.lets_tcp_reach(addr))
+        && !established(addr)
+    {
+        out.push(Finding::warn(
+            "host firewall",
+            format!(
+                "ufw denies incoming connections and no rule lets TCP reach {addr}, where \
+                 nett-relay listens for the reverse proxy, and no connection reaches it: ufw drops \
+                 a proxy in a container, which comes in from the container's network"
+            ),
+            format!(
+                "allow the proxy's container network, whose subnet `docker network inspect \
+                 <network>` shows: `sudo ufw allow from <subnet> to {} port {} proto tcp`; a proxy \
+                 on the host itself is not affected",
+                addr.ip(),
+                addr.port()
+            ),
+        ));
+    }
+    out
+}
+
+/// One rule of ufw's user chains that accepts, as ufw writes it to `user.rules` and `user6.rules`.
+struct UfwRule<'a> {
+    protocol: Option<&'a str>,
+    interface: Option<&'a str>,
+    destination: Option<&'a str>,
+    ports: Option<&'a str>,
+}
+
+impl<'a> UfwRule<'a> {
+    fn accepting(line: &'a str) -> Option<Self> {
+        let rule = line
+            .strip_prefix("-A ufw-user-input ")
+            .or_else(|| line.strip_prefix("-A ufw6-user-input "))?;
+        let words: Vec<&'a str> = rule.split_whitespace().collect();
+        let value = |flag: &str| words.windows(2).find(|w| w[0] == flag).map(|w| w[1]);
+        matches!(value("-j"), Some("ACCEPT" | "ufw-user-limit-accept")).then(|| Self {
+            protocol: value("-p"),
+            interface: value("-i"),
+            destination: value("-d"),
+            ports: value("--dport").or_else(|| value("--dports")),
+        })
+    }
+
+    fn lets_tcp_reach(&self, addr: SocketAddr) -> bool {
+        let port = addr.port();
+        self.protocol.is_none_or(|p| p == "tcp")
+            && self.interface.is_none_or(|i| i != "nett0")
+            && self.destination.is_none_or(|d| {
+                d.parse::<IpAddr>().map_or_else(
+                    |_| {
+                        d.parse::<nett_core::prefix::IpPrefix>()
+                            .is_ok_and(|p| p.contains(addr.ip()))
+                    },
+                    |a| a == addr.ip(),
+                )
+            })
+            && self.ports.is_none_or(|list| {
+                list.split(',').any(|range| {
+                    let (first, last) = range.split_once(':').unwrap_or((range, range));
+                    matches!((first.parse::<u16>(), last.parse::<u16>()),
+                        (Ok(first), Ok(last)) if (first..=last).contains(&port))
+                })
+            })
+    }
+}
+
+/// Whether `table`, the text of `/proc/net/tcp` or `/proc/net/tcp6`, lists an established
+/// connection to `addr`.
+fn established_to(addr: SocketAddr, table: &str) -> bool {
+    table.lines().skip(1).any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words.get(3) == Some(&"01") && words.get(1).and_then(|w| kernel_address(w)) == Some(addr)
+    })
+}
+
+/// An address as Linux writes it to `/proc/net/tcp`: each 32-bit word of the address as the kernel
+/// holds it, in network order, printed as a number, so its bytes read back in native order.
+fn kernel_address(text: &str) -> Option<SocketAddr> {
+    let (ip, port) = text.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    if ip.len() != 8 && ip.len() != 32 {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..ip.len() / 8)
+        .map(|i| {
+            ip.get(i * 8..i * 8 + 8)
+                .and_then(|w| u32::from_str_radix(w, 16).ok())
+        })
+        .collect::<Option<Vec<u32>>>()?
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect();
+    let ip = match <[u8; 4]>::try_from(bytes.as_slice()) {
+        Ok(v4) => IpAddr::from(v4),
+        Err(_) => IpAddr::from(<[u8; 16]>::try_from(bytes.as_slice()).ok()?),
+    };
+    Some(SocketAddr::new(ip, port))
 }
 
 fn service_log_hint(systemd: &str, launchd: &str) -> String {
@@ -745,38 +885,125 @@ mod tests {
         );
     }
 
+    const SSH_ONLY: &str = "*filter\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT -m comment \
+                            --comment 'dapp_OpenSSH'\nCOMMIT\n";
+    const NETT0: &str = "### tuple ### allow any any 0.0.0.0/0 any 0.0.0.0/0 in_nett0\n\
+                         -A ufw-user-input -i nett0 -j ACCEPT\n";
+
+    fn levels(findings: &[Finding]) -> Vec<Level> {
+        findings.iter().map(|f| f.level).collect()
+    }
+
     #[test]
     fn ufw_that_denies_incoming_drops_the_mesh_until_nett0_is_allowed() {
         let on = "# /etc/ufw/ufw.conf\nENABLED=yes\nLOGLEVEL=low\n";
         let deny = "IPV6=yes\nDEFAULT_INPUT_POLICY=\"DROP\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\n";
-        let ssh_only =
-            "*filter\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT\nCOMMIT\n".to_owned();
-        let with_nett0 = format!(
-            "{ssh_only}### tuple ### allow any any 0.0.0.0/0 any 0.0.0.0/0 in_nett0\n\
-             -A ufw-user-input -i nett0 -j ACCEPT\n"
-        );
-        assert!(ufw_drops_the_mesh(
+        assert!(ufw_denies_incoming(on, deny));
+        assert!(!ufw_denies_incoming("ENABLED=no\n", deny));
+        assert!(!ufw_denies_incoming(
             on,
-            deny,
-            std::slice::from_ref(&ssh_only)
-        ));
-        assert!(!ufw_drops_the_mesh(
-            on,
-            deny,
-            &[ssh_only.clone(), with_nett0]
-        ));
-        assert!(!ufw_drops_the_mesh(
-            "ENABLED=no\n",
-            deny,
-            std::slice::from_ref(&ssh_only)
-        ));
-        assert!(!ufw_drops_the_mesh(
-            on,
-            "DEFAULT_INPUT_POLICY=\"ACCEPT\"\n",
-            std::slice::from_ref(&ssh_only)
+            "DEFAULT_INPUT_POLICY=\"ACCEPT\"\n"
         ));
         // No ufw on this machine
-        assert!(!ufw_drops_the_mesh("", "", &[String::new(), String::new()]));
+        assert!(!ufw_denies_incoming("", ""));
+
+        let none = |_| false;
+        let dropped = ufw_findings(Some(SSH_ONLY), None, none);
+        assert_eq!(levels(&dropped), [Level::Problem]);
+        assert!(dropped[0].advice.contains("ufw allow in on nett0"));
+        assert!(ufw_findings(Some(&format!("{SSH_ONLY}{NETT0}")), None, none).is_empty());
+        // ufw writes the IPv6 rules to user6.rules, in chains of their own
+        let v6 = "-A ufw6-user-input -i nett0 -j ACCEPT\n";
+        assert!(ufw_findings(Some(&format!("{SSH_ONLY}{v6}")), None, none).is_empty());
+    }
+
+    /// Only root reads ufw's rules: run as another user, the check cannot see the rule for nett0
+    /// and says so, rather than reporting the mesh dropped.
+    #[test]
+    fn ufw_rules_this_user_cannot_read_are_not_judged() {
+        let denied = |_: &str| Err(std::io::Error::from(ErrorKind::PermissionDenied));
+        let rules = ufw_rules(denied);
+        assert_eq!(rules, None);
+        let missing = |_: &str| Err(std::io::Error::from(ErrorKind::NotFound));
+        assert_eq!(ufw_rules(missing).as_deref(), Some("\n"));
+        let findings = ufw_findings(rules.as_deref(), "100.88.0.1:41823".parse().ok(), |_| false);
+        assert_eq!(levels(&findings), [Level::Ok]);
+        assert!(
+            findings[0].found.contains("sudo nett doctor"),
+            "{findings:?}"
+        );
+    }
+
+    /// A reverse proxy in a container reaches the address nett-relay listens on behind it as
+    /// incoming traffic: ufw drops it unless a rule lets TCP reach that address, or a connection
+    /// shows the proxy gets through.
+    #[test]
+    fn ufw_that_drops_the_proxy_before_a_relay_is_named() {
+        let at: SocketAddr = "100.88.0.1:41823".parse().expect("addr");
+        let rules = |extra: &str| format!("{SSH_ONLY}{NETT0}{extra}");
+        let check = |extra: &str| levels(&ufw_findings(Some(&rules(extra)), Some(at), |_| false));
+
+        let dropped = ufw_findings(Some(&rules("")), Some(at), |_| false);
+        assert_eq!(levels(&dropped), [Level::Warning]);
+        assert!(dropped[0].found.contains("100.88.0.1:41823"), "{dropped:?}");
+        assert!(
+            dropped[0]
+                .advice
+                .contains("ufw allow from <subnet> to 100.88.0.1 port 41823 proto tcp"),
+            "{dropped:?}"
+        );
+        // The rule `ufw allow from 172.18.0.0/16 to 100.88.0.1 port 41823 proto tcp` writes
+        for allows in [
+            "-A ufw-user-input -p tcp -d 100.88.0.1 --dport 41823 -s 172.18.0.0/16 -j ACCEPT\n",
+            "-A ufw-user-input -s 172.18.0.0/16 -j ACCEPT\n",
+            "-A ufw-user-input -p tcp -d 100.88.0.0/16 -m multiport --dports 80,443,41800:41900 \
+             -j ACCEPT\n",
+            "-A ufw-user-input -p tcp --dport 41823 -j ufw-user-limit-accept\n",
+        ] {
+            assert!(check(allows).is_empty(), "{allows}");
+        }
+        for misses in [
+            "-A ufw-user-input -p udp --dport 41823 -j ACCEPT\n",
+            "-A ufw-user-input -i nett0 -p tcp --dport 41823 -j ACCEPT\n",
+            "-A ufw-user-input -p tcp -d 100.88.0.2 --dport 41823 -j ACCEPT\n",
+            "-A ufw-user-input -p tcp --dport 41824 -j ACCEPT\n",
+            "-A ufw-user-input -p tcp --dport 41823 -j DROP\n",
+        ] {
+            assert_eq!(check(misses), [Level::Warning], "{misses}");
+        }
+        // A connection the proxy keeps open shows it gets through, as one on the host does
+        assert!(ufw_findings(Some(&rules("")), Some(at), |a| a == at).is_empty());
+        // ufw accepts the loopback interface
+        let local = "127.0.0.1:9000".parse().ok();
+        assert!(ufw_findings(Some(&rules("")), local, |_| false).is_empty());
+    }
+
+    /// `/proc/net/tcp` as Linux writes it on a little-endian machine: each address is the 32-bit
+    /// words the kernel holds in network order, printed as numbers.
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn an_established_connection_is_read_from_the_kernel_table() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   \
+                     uid  timeout inode\n   \
+                     0: 01005864:A35F 00000000:0000 0A 00000000:00000000 00:00000000 00000000     \
+                     0        0 4101 1 0000000000000000 100 0 0 10 0\n   \
+                     1: 01005864:A35F 040012AC:EC7C 01 00000000:00000000 02:000AF7CB 00000000     \
+                     0        0 4102 2 0000000000000000 20 4 30 10 -1\n";
+        let relay: SocketAddr = "100.88.0.1:41823".parse().expect("addr");
+        assert!(established_to(relay, table));
+        // Listening is not established
+        let listening_only: String = table.lines().take(2).collect::<Vec<_>>().join("\n");
+        assert!(!established_to(relay, &listening_only));
+        assert!(!established_to(
+            "100.88.0.2:41823".parse().expect("addr"),
+            table
+        ));
+        // fd00::1, port 41823
+        let v6 = "  sl  local_address                         remote_address                        \
+                  st\n   \
+                  0: 000000FD000000000000000001000000:A35F 000000FD000000000000000002000000:D431 01\n";
+        assert!(established_to("[fd00::1]:41823".parse().expect("addr"), v6));
+        assert!(!established_to(relay, v6));
     }
 
     fn doc() -> StatusDoc {

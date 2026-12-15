@@ -161,11 +161,13 @@ pub fn install(args: &InstallArgs) -> anyhow::Result<()> {
     if messages.is_empty() && !config.desired_changed {
         messages.push("The service is running. Nothing changed.".to_owned());
     }
-    if let Some(firewall) = crate::diagnose::check_host_firewall() {
-        messages.push(format!(
-            "Warning: {}.\n  → {}",
-            firewall.found, firewall.advice
-        ));
+    for firewall in crate::diagnose::check_host_firewall(None) {
+        if firewall.level != crate::diagnose::Level::Ok {
+            messages.push(format!(
+                "Warning: {}.\n  → {}",
+                firewall.found, firewall.advice
+            ));
+        }
     }
     for m in messages {
         outln!("{m}");
