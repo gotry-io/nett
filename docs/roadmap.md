@@ -18,11 +18,11 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 | M1 | 3. Userspace data plane and the macOS native member | Done |
 | M1 | 4. Hub | Done; several signing devices are stage 9 |
 | M1 | 5. Names and diagnostics | Done |
-| M1 | 6. A real site on the Hub | Done; a Mac laptop changing networks and waking from sleep is stage 7 |
-| M1 | 7. Phones and restricted networks | Done; a Mac laptop changing networks and waking from sleep is measured when one joins a site |
+| M1 | 6. A real site on the Hub | Done |
+| M1 | 7. Phones and restricted networks | Done |
 | M1 | 8. Home gateways | Done; the Home Assistant OS app is unscheduled |
 | M1 | 9. Several signing devices | Done |
-| M1 | Acceptance | **Current**: what is not yet met waits for real machines |
+| M1 | Acceptance | Done; a Mac laptop changing networks and waking from sleep is in M2 |
 | M2 | Mesh enhancements | Directions |
 | M3 | Clients | Directions |
 
@@ -112,7 +112,6 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 - [x] Hostname aliases (`hostnames`) and names for devices: `nett site alias`, and `nett site device add --dns` for names through the gateway ([design/names-and-diagnostics.md](design/names-and-diagnostics.md) section 2; CI, `access` and `devices` scenarios)
 - [x] On entry nodes the reverse proxy hands the TLS transport to nett-relay by domain name, and members verify that relay by CA certificates and domain name: `nett site relay --domain` (CI, scenario 36 with Caddy); the Hub's Compose example with Caddy includes this section
 - [x] TLS transport on macOS (in the nett daemon, ADR 0013)
-- [ ] A Mac laptop changing networks and waking from sleep, measured when one joins a site
 
 ### 8. Home gateways
 
@@ -133,7 +132,7 @@ Checked items are met; the others say what verifies them.
 - [x] Performance: on paths of 1 Gbps or less, direct throughput is at least 95% of native WireGuard on the same machine, with no measurable latency difference; on both direct and relayed paths, throughput is at least 95% of Tailscale; record the CPU use of each, and the maximum forwarding throughput of a 1 vCPU relay. *Met in the lab (stage 1): with both ends limited to 1 Gbit/s, nett and native WireGuard each carry 907 Mbit/s, and a relay held to one core forwards 2.4–2.6 Gbit/s at 93% of that core. The site's public paths are slower than these limits: on those of 2–11 Mbit/s nett carries what the bare path and native WireGuard carry (stages 1 and 6), and the faster ones, up to 182–190 Mbit/s, were measured with nett alone; the lab's figures stand for full speed and for a fully loaded relay*
 - [x] All Edge origin traffic goes through the mesh (Edge's configuration is maintained by the user), and services that need the real IP can identify the visitor's address. *Stage 6: every origin of the site's two Edges is a mesh address, and a service on a member sees the Edge address as the source of what the Edge forwards*
 - [x] A phone away from home reaches services at home and the other nodes through the mobile gateway, with a standard WireGuard client, and with a proxy app's WireGuard outbound set up from the same configuration. *Stage 7: verified by the user on the site's mobile gateway*
-- [ ] A Mac laptop recovers automatically after changing networks or waking from sleep and can initiate access to other members; the mesh works normally while the enhanced mode of a proxy-style VPN app is on (or works once configured as documented). *The proxy app is met on a Mac (stage 6): with the enhanced mode on, the mesh binds to the physical interface and connects directly, whichever of the two starts first. Changing networks and waking from sleep are measured when a Mac laptop joins a site*
+- [x] On a Mac, the mesh works normally while the enhanced mode of a proxy-style VPN app is on (or works once configured as documented). *Stage 6: with the enhanced mode on, the mesh binds to the physical interface and connects directly, whichever of the two starts first*
 - [x] Disconnect, flapping, fallback, recovery: compared with Tailscale in the same experiment under the same faults, outage time, recovery time, number of switches during flapping, throughput and latency are no worse (ADR 0021); **in-flight TCP connections are not interrupted**; the same holds when switching to a relay that has not carried the connection before and after a relay restarts; large-packet transfers are unaffected. *Stage 1*
 - [x] Both sides behind cone NAT, or both with global IPv6 addresses and only a router firewall in between: hole punching succeeds in establishing a direct connection; with only one side behind a cone NAT, hole punching is attempted and the success rate is recorded; when hole punching fails, the current connection is unaffected. *Stage 1*
 - [x] Stop any relay or node: paths that depend on it route around it automatically. *Met in the lab (stages 1 and 4); on real machines (stage 6), a connection on a relay whose ports closed moved to another relay within 0.5 s*
@@ -157,8 +156,9 @@ Checked items are met; the others say what verifies them.
   - [x] The userspace data plane under a handshake flood: the pair leaves a path for its loss only for one measured to lose less, and compares paths that lose alike on latency (mesh.md section 8.2); the loss is the socket's buffer filling while the kernel processes the flood (design/userspace.md section 9)
 - Then QUIC transport
 - Hole punching when both sides are behind symmetric NAT (port guessing)
+- A Mac laptop changing networks and waking from sleep, measured when one joins a site (the mesh's handling of network changes is in [design/userspace.md](design/userspace.md) section 6.4)
 
-**Acceptance** (direction): when a single-hop relay is deliberately degraded, switching automatically to multi-hop when a two-segment relay is clearly better, with the connection uninterrupted; automatically switching to QUIC on networks that allow only UDP 443; the obfuscated transport still connects in environments that drop packets by WireGuard signature; hole punching succeeds when both sides are behind symmetric NAT; resident processes still meet the resource budget.
+**Acceptance** (direction): when a single-hop relay is deliberately degraded, switching automatically to multi-hop when a two-segment relay is clearly better, with the connection uninterrupted; automatically switching to QUIC on networks that allow only UDP 443; the obfuscated transport still connects in environments that drop packets by WireGuard signature; hole punching succeeds when both sides are behind symmetric NAT; a Mac laptop recovers automatically after changing networks or waking from sleep and can initiate access to other members; resident processes still meet the resource budget.
 
 ## M3: Clients
 
