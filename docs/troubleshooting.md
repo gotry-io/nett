@@ -29,7 +29,11 @@ Members reach such a relay through the proxy on its machine, by the domain given
 
 - `certificate not valid for name`: the proxy answers with a certificate for another name, as it does when no site of its configuration names the relay's domain. The site block names the domain exactly, and the domain's A or AAAA record points at the machine, so the proxy can obtain its certificate.
 - `UnknownIssuer`: the certificate does not come from a CA the member's system trusts, such as the proxy's own internal CA. Members check the certificate against their system's CA certificates and the domain only; a certificate from a public CA, which Caddy obtains by default, passes.
-- `502` in the WebSocket handshake: the proxy cannot reach nett-relay. On the relay's machine, `nett status` shows the address nett-relay listens on (`TLS 443 through the reverse proxy, to 100.88.0.1:41823`) and `journalctl -u nett-relay` whether it listens. A proxy in a container reaches that address through the host, so a host firewall that filters what containers send to the host must let the port through.
+- `502` in the WebSocket handshake: the proxy cannot reach nett-relay. On the relay's machine, `nett status` shows the address nett-relay listens on (`TLS 443 through the reverse proxy, to 100.88.0.1:41823`) and `journalctl -u nett-relay` whether it listens. A proxy in a container reaches that address through the host, so a host firewall that filters what containers send to the host must let the port through. With ufw, for a proxy on a Docker network whose subnet `docker network inspect` shows as `172.18.0.0/16`:
+
+  ```
+  sudo ufw allow from 172.18.0.0/16 to 100.88.0.1 port 41823 proto tcp
+  ```
 
 Each reload of the proxy's configuration closes the relay's connections: members on that path connect again at once, and connections inside the mesh stay up.
 
