@@ -21,7 +21,8 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 | M1 | 6. A real site on the Hub | Done; a Mac laptop changing networks and waking from sleep is stage 7 |
 | M1 | 7. Phones and restricted networks | Done; a Mac laptop changing networks and waking from sleep is measured when one joins a site |
 | M1 | 8. Home gateways | Done; the Home Assistant OS app is unscheduled |
-| M1 | 9. Several signing devices | **Current** |
+| M1 | 9. Several signing devices | Done |
+| M1 | Acceptance | **Current**: what is not yet met waits for real machines |
 | M2 | Mesh enhancements | Directions |
 | M3 | Clients | Directions |
 
@@ -123,7 +124,7 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 
 ADR 0036; [design/site.md](design/site.md) section 3.1, [design/hub.md](design/hub.md) section 4, [design/auth.md](design/auth.md) section 11.2.
 
-- [ ] H5, second half: the site state moves to the Hub, signed by the computer that pushes it, with a copy on each signing computer; several signing computers each use their own key (`nett site signer`); the recovery key alone updates the trust anchor list, and removing a signer signs its artifacts again first
+- [x] H5, second half: the site state moves to the Hub, signed by the computer that pushes it, with a copy on each signing computer; several signing computers each use their own key (`nett site signer`); the recovery key alone updates the trust anchor list, and removing a signer signs its artifacts again first (CI, the `signers` scenario; on the site, a second computer linked through the Hub signed an access rule the machines enforced, and once it was removed the Hub refused its token while the machines kept the rule, signed again with the recovery key)
 
 ### Acceptance
 
