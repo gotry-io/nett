@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-20
+
 - A Mac can be a smart gateway: `nett site routes <mac> <address>` works as on Linux and Synology
   DSM, for hosts on the Mac's LAN and for virtual machines on it that have an address of their own.
   It forwards TCP connections and UDP flows, so those hosts answer on their ports but not to `ping`,
