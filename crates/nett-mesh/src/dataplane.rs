@@ -229,9 +229,8 @@ pub trait DataPlane: Send {
     /// previous setting as a whole.
     fn apply_edge(&mut self, edge: Option<&EdgeSpec>) -> Result<(), DataPlaneError>;
 
-    /// Sets or clears the forwarding rules for this machine as a smart gateway (design/mesh.md section 10)
-    /// and a mobile gateway (design/devices.md section 6), replacing the previous setting as a whole.
-    /// Returns an error when forwarding is not enabled or the system drops it (the rules are installed
+    /// Sets or clears the forwarding rules for this machine as a smart gateway (design/mesh.md section
+    /// 10), replacing the previous setting as a whole. Returns an error when forwarding is not enabled or the system drops it (the rules are installed
     /// as usual).
     fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError>;
 
@@ -246,12 +245,6 @@ pub trait DataPlane: Send {
     /// connections to the routes are then dropped.
     fn redirect_to(&mut self, _port: Option<u16>) -> Result<(), DataPlaneError> {
         Ok(())
-    }
-
-    /// Whether this machine forwards IPv6, where the data plane can tell: a mobile gateway that does not
-    /// carries its devices' IPv4 traffic only.
-    fn ipv6_forwarding(&self) -> Option<bool> {
-        None
     }
 
     /// Makes nett's routes on the mesh interface exactly `routes`, prefixes advertised by other members

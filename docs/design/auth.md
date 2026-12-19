@@ -27,7 +27,7 @@ The project's release signing keys (primary and backup) ──► public keys em
 |---|---|---|---|
 | User | Recovery key (with an offline copy) and backup private key; one signing key on each signing computer (ADR 0036); passkey private keys (in the device) added later | Hub, all nodes | Recovery key: full control, and the only key that changes the trust anchor list. A signing computer's key: full control of the mesh until the recovery key removes it from the list (section 11.2) |
 | Hub | Hub identity key (X25519, used for Noise) | Nodes (pin its public key at enrollment) | Can see all state stored by the Hub and reported by nodes, and can perform low-risk operations and confirmed medium-risk operations; **cannot** raise any node's privileges, add mesh members, or widen mesh access |
-| Node | Node identity key (X25519, used for Noise), mesh private key | Hub, other nodes (by admission material) | Affects that node itself; a node with the `gateway` role can also send traffic from the addresses of devices connected through it |
+| Node | Node identity key (X25519, used for Noise), mesh private key | Hub, other nodes (by admission material) | Affects that node itself, and what the access rules let it reach; it can also open connections to the devices linked with it, which filter nothing themselves (devices.md section 5) |
 | nett-relay | Holds no mesh private key or identity key | — | Can only forward or drop ciphertext |
 | Project | Release signing keys (the primary key is in CI's encrypted secrets, with an offline copy; the backup key is stored offline only) | All nodes | Primary key stolen: can publish malicious new versions until a new version signed by the backup key replaces it; cannot make nodes downgrade (ADR 0020) |
 
@@ -192,7 +192,7 @@ The signed policy plus the admission proof is the node's **admission material**:
 - WireGuard private keys are **generated only on the user's computer by the signing tool**; the Hub stores only the public key and never handles the private key;
 - **The full configuration (including the private key) is generated only once, at creation**: the signing tool generates the configuration file and QR code for saving or scanning, and it cannot be exported again afterwards. If the configuration is lost, create a new credential and revoke the old one;
 - Adding a device (`device.add`) and adding a credential to an existing device (`device_credential.create`) are both high-risk operations and require a signature; the signed artifact binds the credential's public key and the mesh address, and is verified independently by every mesh member;
-- Credential creation is recorded as an activity event; once revoked, the credential is removed immediately from the mobile gateway.
+- Credential creation is recorded as an activity event; once revoked, the credential is removed immediately from every machine and from the relay it uses.
 
 ## 10. Signature format
 
@@ -225,7 +225,7 @@ Values of `kind`: `change_approval` (change approval), `enrollment_policy` (the 
 | Artifact `kind` | Content | Verified by |
 |---|---|---|
 | `node_policy` | Node ID, version, modules, roles (relay, gateway, smart gateway, edge; the `edge` role states how to recognize traffic sent by Edge), mesh address and Edge address, enrollment public key | That node; mesh members (admission) |
-| `device_credential` | Device ID, credential ID, public key, mesh addresses (devices.md section 4) | Mesh members |
+| `device_credential` | Device ID, credential ID, public key, mesh addresses (devices.md section 4) | Mesh members, the relay among them |
 | `advertised_routes` | Node ID, prefix list, version | Mesh members |
 | `access_rule_set` | The whole access rule set, written as the **result after selector expansion** (member IDs, addresses, ports), not as labels; version | Mesh members |
 | `release_override` | Node ID, the specific version allowed to be installed (for downgrade) | That node |
@@ -244,7 +244,7 @@ Passkey signing is added with the Web console (ADR 0024). Items 1-5 below apply 
   3. `origin` matches the console address recorded in the trust anchor list, and `crossOrigin` is not `true`;
   4. The RP ID hash in `authenticatorData` matches, and both the user present (UP) and user verified (UV) flags are set;
   5. The signature verifies with one of the public keys in the trust anchors;
-  6. **The expiry time constrains approval**: the Hub executes a change set only before the payload expires; for artifacts that directly change a node's own privileges (that node's own `node_policy` and `release_override`), the node checks that the payload has not expired when it first accepts it. Artifacts describing mesh members and access scope (other members' admission material, `device_credential`, `advertised_routes`, `access_rule_set`) are distributed long after approval to newly joined members, new gateways, or reinstalled nodes, so verifiers do not check their expiry time. When an approval is canceled or expires unexecuted, the Hub delivers a revocation that voids the approval (section 10.4);
+  6. **The expiry time constrains approval**: the Hub executes a change set only before the payload expires; for artifacts that directly change a node's own privileges (that node's own `node_policy` and `release_override`), the node checks that the payload has not expired when it first accepts it. Artifacts describing mesh members and access scope (other members' admission material, `device_credential`, `advertised_routes`, `access_rule_set`) are distributed long after approval to newly joined or reinstalled nodes, so verifiers do not check their expiry time. When an approval is canceled or expires unexecuted, the Hub delivers a revocation that voids the approval (section 10.4);
   7. For versioned artifacts, the version is greater than the version currently in effect and also greater than the version in the revocation (section 10.4). An artifact identical to the version currently in effect (for example the full snapshot the Hub resends after reconnecting) is treated as idempotent and acknowledged directly, without changing any narrowing already in effect.
 - Allowed algorithms: ES256, EdDSA;
 - The signature counter of synced passkeys is unreliable and is not used as a verification condition.
@@ -424,7 +424,7 @@ The trust anchors for release packages are independent of the user's trust ancho
 | Artifacts: `node_policy`, `release_override`, `device_credential`, `advertised_routes`, `access_rule_set` | M1 |
 | Revocations, `nett trust log` | M1 |
 | Backup key and backup encryption | M1 (H5 in hub.md section 9) |
-| Device credentials | M1 (after devices and the mobile gateway are implemented, mesh.md section 13) |
+| Device credentials | M1 (devices.md) |
 | Passkey login and signing, sessions, step-up verification, `script` tokens and permission scopes, signed payload `change_approval` | Added with the Web console (ADR 0024) |
 
 ## 14. Open questions

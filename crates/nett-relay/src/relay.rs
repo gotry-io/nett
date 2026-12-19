@@ -40,6 +40,9 @@ const BIND_CONFIRM: Duration = Duration::from_secs(10);
 /// long, as long as a member waits for the reply.
 const MAX_THROUGH: usize = 4096;
 const THROUGH_TTL: Duration = Duration::from_secs(2);
+/// A device's sessions move to the address its data now comes from once the one before has been silent
+/// for this long (design/devices.md section 7).
+const FOLLOW_CONFIRM: Duration = Duration::from_secs(10);
 
 /// A TLS connection (design/mesh.md section 5.3), numbered by the receive/send loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -64,6 +67,17 @@ pub struct RelayState {
     pub v: u32,
     pub bindings: Vec<Binding>,
     pub sessions: Vec<SavedSession>,
+    /// Where the latest probe of each `dial-only` member came from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probed: Vec<SavedProbe>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedProbe {
+    pub public_key: X25519PublicKey,
+    pub address: SocketAddr,
+    pub sent_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -94,6 +108,9 @@ pub struct SavedSession {
     /// `address` is a source on the obfuscated port.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub obfs: bool,
+    /// The other end's index, for a session with a device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<Index>,
 }
 
 /// A saved address, as a [`PeerAddr`] that outlives a restart.
@@ -123,7 +140,9 @@ pub struct AssignedMember {
     /// `address` is the member's own obfuscated port, reached through the relay's obfuscated port
     /// (design/obfuscation.md section 2).
     pub obfs: bool,
-    pub token: ProbeToken,
+    /// The token of the member's probes; `None` for a device, which runs plain WireGuard and sends
+    /// none (design/devices.md section 7).
+    pub token: Option<ProbeToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -159,8 +178,9 @@ pub enum Drop {
 pub enum Outcome {
     /// Forward as is to this address.
     Forward(PeerAddr),
-    /// The receiver has no address yet: forward as is to each candidate address (design/mesh.md
-    /// section 5.2).
+    /// Forward as is to each of these: where a receiver that has no address yet might be
+    /// (design/mesh.md section 5.2), or the two addresses of a device that is moving
+    /// (design/devices.md section 7).
     ForwardEach(Vec<PeerAddr>),
     /// Send a reply (probe) back to the source.
     Reply(Vec<u8>),
@@ -171,7 +191,11 @@ struct Member {
     public_key: X25519PublicKey,
     mac1: Mac1Key,
     key_id: KeyId,
-    probe_key: ProbeKey,
+    /// `None` for a device.
+    probe_key: Option<ProbeKey>,
+    /// Where the latest probe of a `dial-only` member came from, its WireGuard port, and when it was
+    /// sent: a device's handshakes for the member go there (design/devices.md section 7).
+    probed: Option<(SocketAddr, u64)>,
     /// The address of a `public` member in the assignment.
     assigned: Option<SocketAddr>,
     /// Where the handshakes and through probes for this member go: a `public` member's assigned
@@ -195,6 +219,10 @@ impl Member {
     fn learns(&self) -> bool {
         !self.local && self.assigned.is_none()
     }
+
+    fn is_device(&self) -> bool {
+        self.probe_key.is_none()
+    }
 }
 
 /// Where a session's owner gets the session's traffic (design/mesh.md section 5.2).
@@ -211,8 +239,8 @@ enum SessionAddr {
 struct Pending {
     src: PeerAddr,
     receiver: usize,
-    /// When the receiver has no address yet, the candidate addresses a handshake initiation was
-    /// forwarded to: the response must come from one of them.
+    /// The addresses a handshake initiation was forwarded to when that was not the receiver's
+    /// binding: the response may come from one of them.
     candidates: Vec<PeerAddr>,
     at: Instant,
 }
@@ -221,6 +249,14 @@ struct Session {
     owner: usize,
     at: Instant,
     addr: SessionAddr,
+    /// The other end's index, for a session with a device: data for it comes from this owner.
+    other: Option<Index>,
+}
+
+/// Where a device may be now (design/devices.md section 7): its data comes from `to` instead.
+struct Move {
+    to: PeerAddr,
+    since: Instant,
 }
 
 pub struct Relay {
@@ -231,6 +267,8 @@ pub struct Relay {
     /// Through probes forwarded, by (sender, receiver, sequence number): where the probe came from,
     /// and when.
     through: HashMap<(usize, usize, u32), (PeerAddr, Instant)>,
+    /// Devices whose data comes from another address than their sessions', by (device, that address).
+    moves: HashMap<(usize, PeerAddr), Move>,
 }
 
 fn pair(a: usize, b: usize) -> (usize, usize) {
@@ -268,7 +306,8 @@ impl Relay {
                     public_key: m.public_key,
                     mac1: Mac1Key::for_public_key(m.public_key.as_bytes()),
                     key_id: KeyId::of(m.public_key.as_bytes()),
-                    probe_key: ProbeKey::from_token(&m.token.0),
+                    probe_key: m.token.as_ref().map(|t| ProbeKey::from_token(&t.0)),
+                    probed: None,
                     assigned: m.address,
                     bound: m.address.map(|a| {
                         if m.obfs {
@@ -286,6 +325,7 @@ impl Relay {
             pending: HashMap::new(),
             sessions: HashMap::new(),
             through: HashMap::new(),
+            moves: HashMap::new(),
         })
     }
 
@@ -323,6 +363,7 @@ impl Relay {
             }
             Message::Data { receiver } => {
                 self.confirm_binding(from);
+                self.follow_device(from, receiver, now);
                 self.forward_to_owner(receiver, now)
             }
         }
@@ -356,10 +397,11 @@ impl Relay {
         if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&sender) {
             return Outcome::Drop(Drop::TableFull);
         }
-        let bound = self.members[receiver].bound;
-        let candidates = match bound {
-            Some(_) => Vec::new(),
-            None => self.candidates_for(receiver, from),
+        let probed = self.members[receiver].probed;
+        let (bound, candidates) = match (self.members[receiver].bound, probed) {
+            (_, Some((at, _))) if self.may_be_device(from) => (None, vec![PeerAddr::Udp(at)]),
+            (Some(bound), _) => (Some(bound), Vec::new()),
+            (None, _) => (None, self.candidates_for(receiver, from)),
         };
         let outcome = match (bound, candidates.as_slice()) {
             (Some(dest), _) => Outcome::Forward(dest),
@@ -379,6 +421,21 @@ impl Relay {
             },
         );
         outcome
+    }
+
+    /// Whether a handshake from `from` can be a device's, which does not say who sent it: over plain
+    /// UDP, and from where no member is known to be.
+    fn may_be_device(&self, from: PeerAddr) -> bool {
+        let PeerAddr::Udp(at) = from else {
+            return false;
+        };
+        self.members.iter().any(Member::is_device)
+            && !self.members.iter().any(|m| {
+                !m.is_device()
+                    && (m.bound == Some(from)
+                        || m.assigned == Some(at)
+                        || m.probed.is_some_and(|(probed, _)| probed == at))
+            })
     }
 
     /// Where a `receiver` that has no address yet might be: the source of the handshake initiation
@@ -417,12 +474,12 @@ impl Relay {
             return Outcome::Drop(Drop::NoPending);
         };
         let responder = pending.receiver;
-        // A handshake response is accepted only from the responder's current bound address; when
-        // the responder has no address yet, only from a candidate address the initiation was
-        // forwarded to
-        let from_responder = match self.members[responder].bound {
-            Some(bound) => bound == from,
-            None => pending.candidates.contains(&from),
+        // A handshake response is accepted only from the responder's current bound address, or from
+        // the addresses the initiation was forwarded to instead
+        let from_responder = if pending.candidates.is_empty() {
+            self.members[responder].bound == Some(from)
+        } else {
+            pending.candidates.contains(&from)
         };
         if !from_responder {
             return Outcome::Drop(Drop::ResponseFromUnbound);
@@ -440,13 +497,25 @@ impl Relay {
         // where its handshake message came from; a `dial-only` end is bound there as well (rate
         // limited, then confirmed later by data on the new address)
         let new_addr = pending.src;
-        if !self.may_bind(initiator, new_addr, now) || !self.may_bind(responder, from, now) {
-            return Outcome::Drop(Drop::BindRateLimited);
+        let with_device =
+            self.members[initiator].is_device() || self.members[responder].is_device();
+        if with_device {
+            // A device's binding moves when the rate limit lets it, without holding up the session;
+            // a machine's is for its member links (design/devices.md section 7)
+            for (member, addr) in [(initiator, new_addr), (responder, from)] {
+                if self.members[member].is_device() && self.may_bind(member, addr, now) {
+                    self.bind(member, addr, now);
+                }
+            }
+        } else {
+            if !self.may_bind(initiator, new_addr, now) || !self.may_bind(responder, from, now) {
+                return Outcome::Drop(Drop::BindRateLimited);
+            }
+            self.bind(initiator, new_addr, now);
+            self.bind(responder, from, now);
         }
-        self.bind(initiator, new_addr, now);
-        self.bind(responder, from, now);
         self.pending.remove(&receiver);
-        let session = |members: &[Member], owner: usize, addr: PeerAddr| Session {
+        let session = |members: &[Member], owner: usize, addr: PeerAddr, other: Index| Session {
             owner,
             at: now,
             addr: if members[owner].local {
@@ -454,10 +523,11 @@ impl Relay {
             } else {
                 SessionAddr::At(addr)
             },
+            other: with_device.then_some(other),
         };
         let (mine, theirs) = (
-            session(&self.members, initiator, new_addr),
-            session(&self.members, responder, from),
+            session(&self.members, initiator, new_addr, sender),
+            session(&self.members, responder, from, receiver),
         );
         self.sessions.insert(receiver, mine);
         self.sessions.insert(sender, theirs);
@@ -488,7 +558,10 @@ impl Relay {
         };
         session.at = now;
         match session.addr {
-            SessionAddr::At(dest) => Outcome::Forward(dest),
+            SessionAddr::At(dest) => match self.moves.get(&(session.owner, dest)) {
+                Some(m) => Outcome::ForwardEach(vec![dest, m.to]),
+                None => Outcome::Forward(dest),
+            },
             SessionAddr::Binding => match self.members[session.owner].bound {
                 Some(dest) => Outcome::Forward(dest),
                 None => Outcome::Drop(Drop::ReceiverUnbound),
@@ -506,24 +579,105 @@ impl Relay {
         }
     }
 
-    fn probe(&self, from: PeerAddr, packet: &[u8], now_ms: u64) -> Outcome {
+    /// Follows a device that changed networks (design/devices.md section 7): data for `receiver`
+    /// comes from the other end of that session. When that is a device and the data comes from
+    /// another address than its session's, what goes back is sent to both, until the new address
+    /// sends while the old one has been silent for [`FOLLOW_CONFIRM`].
+    fn follow_device(&mut self, from: PeerAddr, receiver: Index, now: Instant) {
+        let Some(back) = self
+            .sessions
+            .get(&receiver)
+            .and_then(|s| s.other)
+            .and_then(|other| self.sessions.get(&other))
+        else {
+            return;
+        };
+        let (device, SessionAddr::At(old)) = (back.owner, back.addr) else {
+            return;
+        };
+        if !self.members[device].is_device() {
+            return;
+        }
+        if old == from {
+            if !self.moves.is_empty() {
+                self.moves.remove(&(device, old));
+            }
+            return;
+        }
+        let m = self.moves.entry((device, old)).or_insert(Move {
+            to: from,
+            since: now,
+        });
+        if m.to != from {
+            *m = Move {
+                to: from,
+                since: now,
+            };
+        } else if now.saturating_duration_since(m.since) >= FOLLOW_CONFIRM {
+            self.moves.remove(&(device, old));
+            self.move_sessions(device, old, from);
+            if self.members[device].bound == Some(old) {
+                self.members[device].bound = Some(from);
+                self.members[device].unconfirmed = None;
+            }
+        }
+    }
+
+    /// Sessions with a device that go to `owner` at `old` go to `new`.
+    fn move_sessions(&mut self, owner: usize, old: PeerAddr, new: PeerAddr) {
+        for s in self.sessions.values_mut() {
+            if s.owner == owner && s.other.is_some() && s.addr == SessionAddr::At(old) {
+                s.addr = SessionAddr::At(new);
+            }
+        }
+    }
+
+    fn probe(&mut self, from: PeerAddr, packet: &[u8], now_ms: u64) -> Outcome {
         match self.verify_probe(from, packet, now_ms) {
-            Some((_, reply)) => Outcome::Reply(reply),
+            Some((member, sent_ms, reply)) => {
+                self.learn_probed(member, from, sent_ms);
+                Outcome::Reply(reply)
+            }
             None => Outcome::Drop(Drop::BadProbe),
         }
     }
 
-    /// Verifies a relay probe and returns the member that sent it and the reply. The reply echoes
+    /// A `dial-only` member's probe over plain UDP comes from its WireGuard port, so it says where a
+    /// device's handshakes reach the member; one sent before the latest, such as a replayed one,
+    /// says nothing. The member's sessions with devices follow it.
+    fn learn_probed(&mut self, member: usize, from: PeerAddr, sent_ms: u64) {
+        let PeerAddr::Udp(at) = from else {
+            return;
+        };
+        let m = &mut self.members[member];
+        if !m.learns() || m.probed.is_some_and(|(_, latest)| sent_ms <= latest) {
+            return;
+        }
+        let before = m.probed.replace((at, sent_ms));
+        if let Some((old, _)) = before
+            && old != at
+        {
+            self.move_sessions(member, PeerAddr::Udp(old), from);
+        }
+    }
+
+    /// Verifies a relay probe and returns the member that sent it, when, and the reply. The reply echoes
     /// the WireGuard address bound for this member, which is its mapped address (design/mesh.md
     /// section 6.1): the probe itself is sent from the mesh's own port, so its source is
     /// not the WireGuard mapping. When no UDP address is bound yet, the probe's source is echoed;
     /// over TLS and the obfuscated port there is no mapped address: the transport's socket is not
     /// WireGuard's.
-    fn verify_probe(&self, from: PeerAddr, packet: &[u8], now_ms: u64) -> Option<(usize, Vec<u8>)> {
+    fn verify_probe(
+        &self,
+        from: PeerAddr,
+        packet: &[u8],
+        now_ms: u64,
+    ) -> Option<(usize, u64, Vec<u8>)> {
         let head = OuterProbe::peek(packet)?;
         let index = self.members.iter().position(|m| m.key_id == head.key_id)?;
         let member = &self.members[index];
-        let probe = OuterProbe::verify(packet, &member.probe_key, now_ms)?;
+        let key = member.probe_key.as_ref()?;
+        let probe = OuterProbe::verify(packet, key, now_ms)?;
         if probe.kind != RELAY_PROBE {
             return None;
         }
@@ -532,10 +686,8 @@ impl Relay {
             (_, PeerAddr::Udp(addr)) => addr,
             (_, PeerAddr::Tls(_) | PeerAddr::Obfs(_)) => probe::UNSPECIFIED,
         };
-        let reply = probe
-            .reply(member.key_id, observed)
-            .encode(&member.probe_key);
-        Some((index, reply.to_vec()))
+        let reply = probe.reply(member.key_id, observed).encode(key);
+        Some((index, probe.sent_ms, reply.to_vec()))
     }
 
     /// A through probe (design/mesh.md section 5.1, ADR 0029): from a member whose token checks, to the
@@ -556,7 +708,11 @@ impl Relay {
         else {
             return Outcome::Drop(Drop::BadProbe);
         };
-        if Through::verify_relay(packet, &self.members[sender].probe_key, now_ms).is_none() {
+        let verified = self.members[sender]
+            .probe_key
+            .as_ref()
+            .and_then(|key| Through::verify_relay(packet, key, now_ms));
+        if verified.is_none() {
             return Outcome::Drop(Drop::BadProbe);
         }
         if sender == receiver || !self.connections.contains(&pair(sender, receiver)) {
@@ -601,7 +757,7 @@ impl Relay {
         if packet.first() != Some(&RELAY_PROBE) {
             return None;
         }
-        let (index, reply) = self.verify_probe(PeerAddr::Tls(conn), packet, now_ms)?;
+        let (index, _, reply) = self.verify_probe(PeerAddr::Tls(conn), packet, now_ms)?;
         let member = &mut self.members[index];
         if member.bound.is_none() {
             member.bound = Some(PeerAddr::Tls(conn));
@@ -647,6 +803,14 @@ impl Relay {
             .retain(|_, s| now.saturating_duration_since(s.at) < SESSION_IDLE);
         self.through
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < THROUGH_TTL);
+        if !self.moves.is_empty() {
+            let sessions = &self.sessions;
+            self.moves.retain(|(device, old), _| {
+                sessions
+                    .values()
+                    .any(|s| s.owner == *device && s.addr == SessionAddr::At(*old))
+            });
+        }
         for m in &mut self.members {
             if let Some((previous, at)) = m.unconfirmed
                 && now.saturating_duration_since(at) >= BIND_CONFIRM
@@ -682,9 +846,12 @@ impl Relay {
                 .iter()
                 .map(|(index, s)| {
                     // A session at its owner's binding follows the binding restored, or the
-                    // address the assignment gives then
+                    // address the assignment gives then; one with a device keeps its address, by
+                    // which it follows the device
                     let saved = match s.addr {
-                        SessionAddr::At(addr) if self.members[s.owner].bound != Some(addr) => {
+                        SessionAddr::At(addr)
+                            if s.other.is_some() || self.members[s.owner].bound != Some(addr) =>
+                        {
                             saved_addr(addr)
                         }
                         _ => None,
@@ -696,7 +863,20 @@ impl Relay {
                             .unwrap_or(u64::MAX),
                         address: saved.map(|(a, _)| a),
                         obfs: saved.is_some_and(|(_, obfs)| obfs),
+                        other: s.other,
                     }
+                })
+                .collect(),
+            probed: self
+                .members
+                .iter()
+                .filter_map(|m| {
+                    let (address, sent_ms) = m.probed?;
+                    Some(SavedProbe {
+                        public_key: m.public_key,
+                        address,
+                        sent_ms,
+                    })
                 })
                 .collect(),
         }
@@ -720,6 +900,14 @@ impl Relay {
                 self.members[i].bound = Some(restored_addr(b.address, b.obfs));
             }
         }
+        for p in &state.probed {
+            if let Some(i) = find(&self.members, &p.public_key)
+                && self.members[i].learns()
+                && !self.members[i].is_device()
+            {
+                self.members[i].probed = Some((p.address, p.sent_ms));
+            }
+        }
         for saved in &state.sessions {
             let idle = Duration::from_millis(saved.idle_ms);
             let Some(owner) = find(&self.members, &saved.owner) else {
@@ -738,8 +926,15 @@ impl Relay {
                 }
                 _ => SessionAddr::Binding,
             };
-            self.sessions
-                .insert(saved.index, Session { owner, at, addr });
+            self.sessions.insert(
+                saved.index,
+                Session {
+                    owner,
+                    at,
+                    addr,
+                    other: saved.other,
+                },
+            );
         }
     }
 
@@ -773,6 +968,9 @@ impl Relay {
             };
             moved.insert(o, i);
             let before = &self.members[o];
+            if m.learns() && !m.is_device() {
+                m.probed = before.probed;
+            }
             if m.learns() && before.bound.is_some() {
                 m.bound = before.bound;
                 m.unconfirmed = before.unconfirmed;
@@ -784,9 +982,26 @@ impl Relay {
                 left.insert(o, previous);
             }
         }
+        // A session with a device names its other end, so it goes with its link at once
+        let unlinked: HashSet<Index> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.other
+                    .and_then(|other| self.sessions.get(&other))
+                    .is_some_and(
+                        |other| match (moved.get(&s.owner), moved.get(&other.owner)) {
+                            (Some(a), Some(b)) => !next.connections.contains(&pair(*a, *b)),
+                            _ => true,
+                        },
+                    )
+            })
+            .map(|(index, _)| *index)
+            .collect();
         next.sessions = self
             .sessions
             .drain()
+            .filter(|(index, _)| !unlinked.contains(index))
             .filter_map(|(index, s)| {
                 let owner = *moved.get(&s.owner)?;
                 let addr = match (s.addr, left.get(&s.owner)) {
@@ -799,6 +1014,7 @@ impl Relay {
                         owner,
                         at: s.at,
                         addr,
+                        other: s.other,
                     },
                 ))
             })
@@ -835,7 +1051,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address: a.map(sock),
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         Relay::new(
             &[
@@ -877,7 +1093,7 @@ mod tests {
                     public_key: X25519PublicKey::from_bytes(key),
                     address: None,
                     obfs: false,
-                    token: ProbeToken([211; 32]),
+                    token: Some(ProbeToken([211; 32])),
                 }
             })
             .collect();
@@ -895,7 +1111,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(A),
             address: None,
             obfs: false,
-            token: ProbeToken([211; 32]),
+            token: Some(ProbeToken([211; 32])),
         };
         let text = format!("{assigned:?}");
         assert!(!text.contains("211, 211"));
@@ -931,7 +1147,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         // C joins with a link to A; B and A keep their link, binding and sessions
         r.reassign(
@@ -993,7 +1209,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address: None,
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         Relay::new(
             &[member(D), member(E), member(C)],
@@ -1136,7 +1352,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         let (public, local) = ("198.51.100.1:41820", "127.0.0.1:41820");
         let now = Instant::now();
@@ -1189,7 +1405,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         let links = [(key(A), key(B))];
         let mut r = relay();
@@ -1256,7 +1472,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         let mut r = relay();
         let now = Instant::now();
@@ -1312,7 +1528,7 @@ mod tests {
 
     #[test]
     fn answers_authenticated_probes_only() {
-        let r = relay();
+        let mut r = relay();
         let key = ProbeKey::from_token(&[2; 32]);
         let id = KeyId::of(&B);
         let probe = OuterProbe {
@@ -1533,7 +1749,7 @@ mod tests {
             public_key: key(k),
             address: a.map(sock),
             obfs,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         Relay::new(
             &[
@@ -1684,6 +1900,303 @@ mod tests {
         assert_eq!(
             restarted.handle(PeerAddr::Obfs(sock(T_OBFS)), &initiation(5, &v), now, 0),
             Outcome::Forward(v_socket)
+        );
+    }
+
+    const P: [u8; 32] = [6; 32];
+    const PHONE: &str = "198.51.100.77:51820";
+    const HOME: &str = "203.0.113.4:41820";
+    const PUBLIC: &str = "198.51.100.1:41820";
+
+    fn device_assignment(
+        links: &[([u8; 32], [u8; 32])],
+    ) -> (Vec<AssignedMember>, Vec<(X25519PublicKey, X25519PublicKey)>) {
+        let member = |k: [u8; 32], a: Option<&str>, token: bool| AssignedMember {
+            public_key: X25519PublicKey::from_bytes(k),
+            address: a.map(sock),
+            obfs: false,
+            token: token.then(|| ProbeToken([k[0]; 32])),
+        };
+        let key = X25519PublicKey::from_bytes;
+        (
+            vec![
+                member(A, Some(PUBLIC), true),
+                member(D, None, true),
+                member(P, None, false),
+            ],
+            links.iter().map(|(a, b)| (key(*a), key(*b))).collect(),
+        )
+    }
+
+    /// The device P is linked with A (`public`) and D (`dial-only`), which are linked too.
+    fn device_relay() -> Relay {
+        let (members, links) = device_assignment(&[(A, D), (P, A), (P, D)]);
+        Relay::new(&members, &links).expect("assignment")
+    }
+
+    fn probe_from(r: &mut Relay, from: &str, sent_ms: u64) {
+        let probe = OuterProbe {
+            kind: RELAY_PROBE,
+            key_id: KeyId::of(&D),
+            seq: 1,
+            sent_ms,
+        };
+        let packet = probe.encode(&ProbeKey::from_token(&[D[0]; 32]));
+        assert!(matches!(
+            r.handle(addr(from), &packet, Instant::now(), sent_ms),
+            Outcome::Reply(_)
+        ));
+    }
+
+    /// The device's session with D: 61 is the device's index, 42 D's.
+    fn device_session(r: &mut Relay, now: Instant) {
+        assert_eq!(
+            r.handle(addr(PHONE), &initiation(61, &D), now, 0),
+            Outcome::Forward(addr(HOME))
+        );
+        assert_eq!(
+            r.handle(addr(HOME), &response(42, 61, &P), now, 0),
+            Outcome::Forward(addr(PHONE))
+        );
+    }
+
+    /// A `dial-only` member that never handshook through this relay is reached where its latest
+    /// probe came from; an older probe, such as a replayed one, moves nothing (design/devices.md
+    /// section 7)
+    #[test]
+    fn a_device_reaches_a_dial_only_member_where_its_probes_come_from() {
+        let mut r = device_relay();
+        let now = Instant::now();
+        assert_eq!(
+            r.handle(addr(PHONE), &initiation(60, &D), now, 0),
+            Outcome::Drop(Drop::ReceiverUnbound),
+            "nothing says where the member is"
+        );
+        probe_from(&mut r, HOME, 10_000);
+        probe_from(&mut r, "192.0.2.66:1", 9_000);
+        probe_from(&mut r, "192.0.2.66:1", 10_000);
+        device_session(&mut r, now);
+        assert_eq!(
+            r.handle(addr(PHONE), &data(42), now, 0),
+            Outcome::Forward(addr(HOME))
+        );
+        assert_eq!(
+            r.handle(addr(HOME), &data(61), now, 0),
+            Outcome::Forward(addr(PHONE))
+        );
+        // Its NAT mapping changed: the next probe moves the session with the device along
+        let moved = "203.0.113.4:50001";
+        probe_from(&mut r, moved, 11_000);
+        assert_eq!(
+            r.handle(addr(PHONE), &data(42), now, 0),
+            Outcome::Forward(addr(moved))
+        );
+    }
+
+    /// A member opens a connection to the device where the device's latest handshake came from.
+    #[test]
+    fn a_member_reaches_a_device_at_its_binding() {
+        let mut r = device_relay();
+        let now = Instant::now();
+        assert_eq!(
+            r.handle(addr(PHONE), &initiation(62, &A), now, 0),
+            Outcome::Forward(addr(PUBLIC))
+        );
+        assert_eq!(
+            r.handle(addr(PUBLIC), &response(12, 62, &P), now, 0),
+            Outcome::Forward(addr(PHONE))
+        );
+        assert_eq!(
+            r.handle(addr(HOME), &initiation(43, &P), now, 0),
+            Outcome::Forward(addr(PHONE))
+        );
+        assert_eq!(
+            r.handle(addr(PHONE), &response(63, 43, &D), now, 0),
+            Outcome::Forward(addr(HOME))
+        );
+    }
+
+    /// The member's links with other members keep the binding they chose, on another transport here,
+    /// while the device's traffic goes to the WireGuard port.
+    #[test]
+    fn a_devices_session_leaves_the_members_binding_alone() {
+        let mut r = device_relay();
+        let now = Instant::now();
+        let obfs = PeerAddr::Obfs(sock("203.0.113.4:37000"));
+        assert_eq!(
+            r.handle(obfs, &initiation(41, &A), now, 0),
+            Outcome::Forward(addr(PUBLIC))
+        );
+        assert_eq!(
+            r.handle(addr(PUBLIC), &response(11, 41, &D), now, 0),
+            Outcome::Forward(obfs)
+        );
+        probe_from(&mut r, HOME, 10_000);
+        device_session(&mut r, now);
+        // A's next handshake, and its data, still go over the obfuscated port
+        assert_eq!(
+            r.handle(addr(PUBLIC), &initiation(13, &D), now, 0),
+            Outcome::Forward(obfs)
+        );
+        assert_eq!(
+            r.handle(addr(PUBLIC), &data(41), now, 0),
+            Outcome::Forward(obfs)
+        );
+        // A device cannot answer for the member from elsewhere
+        assert_eq!(
+            r.handle(addr(PHONE), &response(64, 13, &A), now, 0),
+            Outcome::Drop(Drop::ResponseFromUnbound)
+        );
+    }
+
+    /// A device changes networks without a handshake: what goes back is sent to both addresses, for
+    /// each of its sessions, until the old one has been silent (design/devices.md section 7)
+    #[test]
+    fn a_roaming_devices_sessions_follow_its_data() {
+        let mut r = device_relay();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        probe_from(&mut r, HOME, 10_000);
+        device_session(&mut r, start);
+        r.handle(addr(PHONE), &initiation(62, &A), start, 0);
+        r.handle(addr(PUBLIC), &response(12, 62, &P), start, 0);
+        let new = "192.0.2.200:40000";
+        let both = Outcome::ForwardEach(vec![addr(PHONE), addr(new)]);
+        assert_eq!(
+            r.handle(addr(new), &data(42), at(1), 0),
+            Outcome::Forward(addr(HOME))
+        );
+        assert_eq!(r.handle(addr(HOME), &data(61), at(1), 0), both);
+        assert_eq!(r.handle(addr(PUBLIC), &data(62), at(1), 0), both);
+        // The old address sends again, as when the packet from elsewhere was a replayed one
+        r.handle(addr(PHONE), &data(42), at(2), 0);
+        assert_eq!(
+            r.handle(addr(HOME), &data(61), at(2), 0),
+            Outcome::Forward(addr(PHONE))
+        );
+        // It moves for good
+        r.handle(addr(new), &data(42), at(3), 0);
+        r.handle(addr(new), &data(42), at(12), 0);
+        assert_eq!(r.handle(addr(HOME), &data(61), at(12), 0), both);
+        r.handle(addr(new), &data(42), at(13), 0);
+        for (from, index) in [(HOME, 61), (PUBLIC, 62)] {
+            assert_eq!(
+                r.handle(addr(from), &data(index), at(13), 0),
+                Outcome::Forward(addr(new))
+            );
+        }
+        // A member's handshake reaches it there too
+        assert_eq!(
+            r.handle(addr(HOME), &initiation(44, &P), at(13), 0),
+            Outcome::Forward(addr(new))
+        );
+        assert!(r.moves.is_empty());
+    }
+
+    /// A machine says where it is with its assignment or its probes: data from elsewhere does not
+    /// move its side of a device's session, nor any session between members.
+    #[test]
+    fn data_does_not_move_a_machines_sessions() {
+        let mut r = device_relay();
+        let now = Instant::now();
+        probe_from(&mut r, HOME, 10_000);
+        device_session(&mut r, now);
+        let elsewhere = addr("192.0.2.66:1");
+        r.handle(elsewhere, &data(61), now, 0);
+        assert_eq!(
+            r.handle(addr(PHONE), &data(42), now, 0),
+            Outcome::Forward(addr(HOME))
+        );
+        let mut members = relay();
+        handshake(&mut members, "203.0.113.5:50000", now, 11, 22);
+        members.handle(elsewhere, &data(22), now, 0);
+        assert_eq!(
+            members.handle(addr(PUBLIC), &data(11), now, 0),
+            Outcome::Forward(addr("203.0.113.5:50000"))
+        );
+    }
+
+    /// A device that uses a socket per peer, or handshakes again within the rate limit, is not held
+    /// up: each session goes back to where its handshake came from.
+    #[test]
+    fn a_device_with_a_socket_per_peer_is_served() {
+        let mut r = device_relay();
+        let now = Instant::now();
+        probe_from(&mut r, HOME, 10_000);
+        device_session(&mut r, now);
+        let second = "198.51.100.77:51999";
+        r.handle(addr(second), &initiation(62, &A), now, 0);
+        assert_eq!(
+            r.handle(addr(PUBLIC), &response(12, 62, &P), now, 0),
+            Outcome::Forward(addr(second))
+        );
+        assert_eq!(
+            r.handle(addr(HOME), &data(61), now, 0),
+            Outcome::Forward(addr(PHONE))
+        );
+    }
+
+    /// Hard rule 4: a device's traffic reaches only the machines its links name, and a link that goes
+    /// takes its session along at once, as a removed device takes all of its.
+    #[test]
+    fn a_device_is_forwarded_only_over_its_links() {
+        let now = Instant::now();
+        let (members, links) = device_assignment(&[(A, D), (P, A)]);
+        let mut r = Relay::new(&members, &links).expect("assignment");
+        probe_from(&mut r, HOME, 10_000);
+        r.handle(addr(PHONE), &initiation(61, &D), now, 0);
+        assert_eq!(
+            r.handle(addr(HOME), &response(42, 61, &P), now, 0),
+            Outcome::Drop(Drop::NotAssigned)
+        );
+
+        let mut r = device_relay();
+        probe_from(&mut r, HOME, 10_000);
+        device_session(&mut r, now);
+        r.handle(addr(PHONE), &initiation(62, &A), now, 0);
+        r.handle(addr(PUBLIC), &response(12, 62, &P), now, 0);
+        r.reassign(&members, &links).expect("assignment");
+        for (from, index) in [(PHONE, 42), (HOME, 61)] {
+            assert_eq!(
+                r.handle(addr(from), &data(index), now, 0),
+                Outcome::Drop(Drop::UnknownIndex)
+            );
+        }
+        assert_eq!(
+            r.handle(addr(PHONE), &data(12), now, 0),
+            Outcome::Forward(addr(PUBLIC))
+        );
+        r.reassign(&members[..2], &links[..1]).expect("assignment");
+        assert_eq!(r.table_sizes(), (0, 0));
+    }
+
+    /// Where the members are and which session is whose survive a new assignment and a restart,
+    /// following the device included.
+    #[test]
+    fn a_devices_session_survives_a_restart() {
+        let mut r = device_relay();
+        let now = Instant::now();
+        probe_from(&mut r, HOME, 10_000);
+        device_session(&mut r, now);
+        let (members, links) = device_assignment(&[(A, D), (P, A), (P, D)]);
+        r.reassign(&members, &links).expect("assignment");
+        let text = serde_json::to_string(&r.snapshot(now)).expect("serialize");
+        let mut restarted = device_relay();
+        restarted.restore(&serde_json::from_str(&text).expect("parse"), now);
+        let new = "192.0.2.200:40000";
+        assert_eq!(
+            restarted.handle(addr(new), &data(42), now, 0),
+            Outcome::Forward(addr(HOME))
+        );
+        assert_eq!(
+            restarted.handle(addr(HOME), &data(61), now, 0),
+            Outcome::ForwardEach(vec![addr(PHONE), addr(new)])
+        );
+        probe_from(&mut restarted, "192.0.2.66:1", 9_000);
+        assert_eq!(
+            restarted.handle(addr(new), &initiation(65, &D), now, 0),
+            Outcome::Forward(addr(HOME)),
+            "a probe from before the restart moves nothing"
         );
     }
 }

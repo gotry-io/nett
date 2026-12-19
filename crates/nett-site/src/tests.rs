@@ -1882,31 +1882,49 @@ fn lan_paths_leave_the_relays_their_room() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A site with edge-vps as the mobile gateway, an own device `phone` and a limited device `work`.
+fn new_device(k: u8, relay: Option<&str>, dns: Option<&str>) -> NewDevice {
+    let (device_id, credential_id) = new_device_ids().expect("ids");
+    NewDevice {
+        device_id,
+        credential_id,
+        public_key: X25519PublicKey::from_bytes([k; 32]),
+        relay: relay.map(name),
+        dns: dns.map(name),
+    }
+}
+
+/// Runs a UDP relay on `n`.
+fn run_relay(state: &mut State, n: &str) {
+    state
+        .set_relay(
+            &name(n),
+            Some(crate::state::RelayRole {
+                port: crate::state::DEFAULT_RELAY_PORT,
+                tls_port: None,
+                fingerprint: None,
+                proxy: None,
+                obfs_port: None,
+            }),
+            crate::state::RelayKey([7; 32]),
+            PADDING,
+        )
+        .expect("relay");
+}
+
+/// A site whose edge-vps relays, with the devices `phone` and `work` and no rule for either.
 fn device_site(dir: &Path) -> (SiteDir, State) {
     let (site, mut state) = site(dir);
-    for (n, limited, k) in [("phone", false, 0x51), ("work", true, 0x52)] {
-        let (device_id, credential_id) = new_device_ids().expect("ids");
+    run_relay(&mut state, "edge-vps");
+    for (n, k) in [("phone", 0x51), ("work", 0x52)] {
         state
-            .add_device(
-                name(n),
-                NewDevice {
-                    device_id,
-                    credential_id,
-                    public_key: X25519PublicKey::from_bytes([k; 32]),
-                    limited,
-                    dns: false,
-                    // The first names it, the second reuses it
-                    gateway: (n == "phone").then(|| name("edge-vps")),
-                },
-            )
+            .add_device(name(n), new_device(k, None, None))
             .expect("add device");
     }
     signed(&site, &mut state);
     (site, state)
 }
 
-/// The devices a machine's desired state carries, as the mesh verifies them.
+/// The devices a machine's desired state names, as the mesh verifies them.
 fn devices_of(state: &State, n: &str) -> nett_mesh::devices::Devices {
     let doc = desired(state, &name(n)).expect("composed").expect("signed");
     let desired = DesiredMesh::from_doc(doc).expect("valid");
@@ -1930,75 +1948,145 @@ fn devices_of(state: &State, n: &str) -> nett_mesh::devices::Devices {
     devices
 }
 
+/// The machines with a WireGuard peer for a device, by name.
+fn linked(state: &State, device: &str) -> Vec<String> {
+    let address = state.devices[&name(device)].credential.addresses;
+    state
+        .machines
+        .keys()
+        .filter(|n| {
+            devices_of(state, n.as_str())
+                .linked()
+                .any(|d| d.addresses == address)
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// A device is admitted everywhere and reaches nothing: linked with its relay's machine only, named
+/// by no signed rule, and its relay's machine has no role for it (ADR 0008)
 #[test]
-fn devices_are_signed_and_carried_by_their_gateway() {
+fn a_device_without_rules_reaches_nothing() {
     let (_tmp, dir) = temp_dir("devices");
     let (_site, state) = device_site(&dir);
-    let gateway = admitted(&state, "edge-vps");
+    for n in ["edge-vps", "mac", "nas"] {
+        assert_eq!(devices_of(&state, n).all().count(), 2, "{n}");
+    }
+    assert_eq!(linked(&state, "phone"), ["edge-vps"]);
+    assert!(expand_rules(&state).expect("expanded").is_empty());
+    assert!(state.access_rules.is_none());
     let edge = state.machine(&name("edge-vps")).expect("edge-vps");
     assert!(
-        gateway.members()[&edge.node_id]
+        admitted(&state, "edge-vps").members()[&edge.node_id]
             .roles
-            .contains(&nett_trust::payload::Role::Gateway)
+            .is_empty()
     );
-    for n in ["edge-vps", "mac", "nas"] {
-        let devices = devices_of(&state, n);
-        assert_eq!(devices.served_by(&edge.node_id).count(), 2, "{n}");
-    }
     // Addresses come from the same counter as machines, after them
     let phone = &state.devices[&name("phone")];
     assert_eq!(phone.credential.addresses.ipv4.to_string(), "100.88.0.4");
-    // The gateway connects to every machine, since phone reaches every machine
-    let pairs = connections(&state);
-    for m in ["mac", "nas"] {
-        let other = &state.machine(&name(m)).expect("m").node_id;
-        let pair = if edge.node_id < *other {
-            (edge.node_id.clone(), other.clone())
-        } else {
-            (other.clone(), edge.node_id.clone())
-        };
-        assert!(pairs.contains(&pair), "{m}");
-    }
 }
 
+/// A rule links the device with the machines it names, in either direction and by their routes, and
+/// the relay's assignment follows; the machines' own connections stay as they were
 #[test]
-fn own_devices_reach_everything_and_limited_ones_only_their_rules() {
+fn a_rule_links_a_device_with_its_machines() {
     let (_tmp, dir) = temp_dir("device-rules");
     let (site, mut state) = device_site(&dir);
-    let phone = state.devices[&name("phone")].credential.addresses;
-    let work = state.devices[&name("work")].credential.addresses;
-    let rules = expand_rules(&state).expect("expanded");
-    assert_eq!(rules.len(), 1);
-    assert!(
-        rules[0]
-            .from
-            .contains(&nett_core::prefix::IpPrefix::host(phone.ipv4.into()))
-    );
-    assert!(
-        !rules[0]
-            .from
-            .contains(&nett_core::prefix::IpPrefix::host(work.ipv4.into()))
-    );
-    assert!(rules[0].to.contains(&state.prefixes.ipv4));
-    assert!(rules[0].ports.is_empty());
-
+    let pairs = connections(&state);
+    state
+        .set_routes(&name("nas"), vec!["192.0.2.0/24".parse().expect("prefix")])
+        .expect("routes");
     state
         .allow(
             &["work".into()],
-            &["edge-vps".into()],
-            vec![tcp(8081)],
+            &["nas.routes".into()],
+            vec![tcp(80)],
             None,
         )
         .expect("allow");
+    state
+        .allow(&["mac".into()], &["work".into()], vec![tcp(22)], None)
+        .expect("allow");
     signed(&site, &mut state);
+    assert_eq!(linked(&state, "work"), ["edge-vps", "mac", "nas"]);
+    assert_eq!(linked(&state, "phone"), ["edge-vps"]);
+    assert_eq!(connections(&state), pairs);
+
+    let host = |n: &str| {
+        nett_core::prefix::IpPrefix::host(state.devices[&name(n)].credential.addresses.ipv4.into())
+    };
     let rules = expand_rules(&state).expect("expanded");
     assert_eq!(rules.len(), 2);
+    assert!(rules[0].from.contains(&host("work")) && rules[0].ports == [tcp(80)]);
+    assert!(rules[1].to.contains(&host("work")) && rules[1].ports == [tcp(22)]);
     assert!(
-        rules[1]
-            .from
-            .contains(&nett_core::prefix::IpPrefix::host(work.ipv4.into()))
+        !rules
+            .iter()
+            .any(|r| r.from.contains(&host("phone")) || r.to.contains(&host("phone")))
     );
-    assert_eq!(rules[1].ports, vec![tcp(8081)]);
+
+    // The relay forwards between each device and the machines linked with it
+    let id = |n: &str| state.machine(&name(n)).expect("machine").node_id.clone();
+    let relay = desired(&state, &name("edge-vps"))
+        .expect("composed")
+        .expect("signed")
+        .relay
+        .expect("relays");
+    let links = |device: &str| {
+        let credential = &state.devices[&name(device)].credential.id;
+        let found = relay.devices.iter().find(|d| d.credential == *credential);
+        let links = &found.expect("in the assignment").links;
+        links
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(links("work"), [id("edge-vps"), id("mac"), id("nas")].into());
+    assert_eq!(links("phone"), [id("edge-vps")].into());
+
+    // A `dial-only` machine linked with a device probes the relay, with the token the relay has for
+    // it; the relay's machine is `public` and does not
+    for n in ["mac", "nas"] {
+        let doc = desired(&state, &name(n))
+            .expect("composed")
+            .expect("signed");
+        let [probed] = doc.device_relays.as_slice() else {
+            panic!("{n}: {:?}", doc.device_relays);
+        };
+        assert_eq!(probed.relay, id("edge-vps"));
+        assert_eq!(
+            probed.endpoint,
+            "203.0.113.10:41822".parse().expect("address")
+        );
+        let member = relay.members.iter().find(|m| m.node == id(n));
+        assert_eq!(member.expect("a member of the relay").token, probed.token);
+    }
+    let own = desired(&state, &name("edge-vps"))
+        .expect("composed")
+        .expect("signed");
+    assert!(own.device_relays.is_empty());
+
+    // For a machine on a release that does not know device links, the Hub leaves them out
+    let plain = own.without_device_links().expect("has links");
+    assert!(plain.devices.iter().all(|d| !d.linked));
+    assert!(plain.relay.as_ref().is_some_and(|r| r.devices.is_empty()));
+    assert!(plain.without_device_links().is_none());
+    let text = serde_json::to_string(&plain).expect("json");
+    assert!(
+        !text.contains("linked") && !text.contains("device_relays"),
+        "{text}"
+    );
+}
+
+#[test]
+fn devices_do_not_reach_each_other() {
+    let (_tmp, dir) = temp_dir("device-to-device");
+    let (_site, mut state) = device_site(&dir);
+    let before = state.clone();
+    for to in [vec!["work".to_owned()], vec!["nas".into(), "work".into()]] {
+        assert!(state.allow(&["phone".into()], &to, vec![], None).is_err());
+    }
+    assert_eq!(state, before);
 }
 
 #[test]
@@ -2029,12 +2117,17 @@ fn removing_a_device_revokes_it_and_strips_its_rules() {
             })
     );
     assert_eq!(doc.devices.len(), 1);
+    assert!(
+        doc.device_relays.is_empty(),
+        "nothing to probe the relay for"
+    );
 }
 
+/// The machine whose relay a device uses stays in the site, `public` and relaying
 #[test]
-fn a_gateway_is_a_gateway_while_devices_come_through_it() {
-    let (_tmp, dir) = temp_dir("device-gateway");
-    let (site_dir, mut state) = device_site(&dir);
+fn the_relay_devices_use_stays() {
+    let (_tmp, dir) = temp_dir("device-relay");
+    let (_site, mut state) = device_site(&dir);
     assert!(state.remove(&name("edge-vps")).is_err());
     assert!(
         state
@@ -2047,30 +2140,61 @@ fn a_gateway_is_a_gateway_while_devices_come_through_it() {
             )
             .is_err()
     );
-    // The last device gone, the role goes with it
-    let mut last = state.clone();
-    last.remove_device(&name("phone")).expect("phone");
-    last.remove_device(&name("work")).expect("work");
-    signed(&site_dir, &mut last);
-    let edge = last
-        .machine(&name("edge-vps"))
-        .expect("edge-vps")
-        .node_id
-        .clone();
-    assert!(!last.is_gateway(&edge));
+    let stop = |state: &mut State| {
+        state.set_relay(
+            &name("edge-vps"),
+            None,
+            crate::state::RelayKey([7; 32]),
+            PADDING,
+        )
+    };
+    let refused = stop(&mut state).expect_err("in use").to_string();
     assert!(
-        !admitted(&last, "edge-vps").members()[&edge]
-            .roles
-            .contains(&nett_trust::payload::Role::Gateway)
+        refused.contains("nett site device remove phone"),
+        "{refused}"
     );
-    let lines = describe(&state, &last);
+    for n in ["phone", "work"] {
+        state.remove_device(&name(n)).expect("removed");
+    }
+    stop(&mut state).expect("no device uses it");
+}
+
+/// The relay a new device uses: the one given, the one in use, or the only one
+#[test]
+fn a_device_uses_one_relay() {
+    let (_tmp, dir) = temp_dir("device-relay-choice");
+    let (_site, mut state) = relay_site(&dir);
+    let refused = |state: &mut State, relay: Option<&str>| {
+        state
+            .add_device(name("phone"), new_device(9, relay, None))
+            .expect_err("refused")
+            .to_string()
+    };
+    assert!(refused(&mut state, None).contains("--relay"), "two relays");
+    for other in ["mac", "edge-vps"] {
+        assert!(refused(&mut state, Some(other)).contains("runs no relay"));
+    }
+    let relay_of = |state: &State, n: &str| {
+        let id = &state.devices[&name(n)].relay;
+        state.name_of(id).expect("in the site").to_string()
+    };
+    state
+        .add_device(name("phone"), new_device(9, Some("r2"), None))
+        .expect("r2 relays");
+    state
+        .add_device(name("tablet"), new_device(10, None, None))
+        .expect("the one in use");
+    assert_eq!(relay_of(&state, "tablet"), "r2");
+    state
+        .add_device(name("laptop"), new_device(11, Some("r1"), None))
+        .expect("r1 relays");
     assert!(
-        lines
-            .iter()
-            .any(|l| l == "~ edge-vps: no longer a mobile gateway"),
-        "{lines:?}"
+        state
+            .add_device(name("watch"), new_device(12, None, None))
+            .is_err(),
+        "two in use"
     );
-    // Names are shared between machines and devices, and a device needs a gateway
+    // Names are shared between machines and devices
     assert!(
         state
             .add(
@@ -2080,41 +2204,11 @@ fn a_gateway_is_a_gateway_while_devices_come_through_it() {
             )
             .is_err()
     );
-    let (_tmp2, dir2) = temp_dir("device-no-gateway");
+
+    let (_tmp2, dir2) = temp_dir("device-no-relay");
     let (_site2, mut plain) = site(&dir2);
-    let (device_id, credential_id) = new_device_ids().expect("ids");
-    assert!(
-        plain
-            .add_device(
-                name("phone"),
-                NewDevice {
-                    device_id,
-                    credential_id,
-                    public_key: X25519PublicKey::from_bytes([9; 32]),
-                    limited: false,
-                    dns: false,
-                    gateway: None,
-                },
-            )
-            .is_err()
-    );
-    // A dial-only machine cannot be a gateway
-    let (device_id, credential_id) = new_device_ids().expect("ids");
-    assert!(
-        plain
-            .add_device(
-                name("phone"),
-                NewDevice {
-                    device_id,
-                    credential_id,
-                    public_key: X25519PublicKey::from_bytes([9; 32]),
-                    limited: false,
-                    dns: false,
-                    gateway: Some(name("mac")),
-                },
-            )
-            .is_err()
-    );
+    let refused = refused(&mut plain, None);
+    assert!(refused.contains("nett site relay"), "{refused}");
 }
 
 #[test]
@@ -2129,48 +2223,131 @@ fn a_site_without_devices_serializes_as_before() {
     assert!(!json.contains("aliases"));
 }
 
+/// `--dns` adds an ordinary rule to that machine's DNS port, which goes with the device
 #[test]
-fn a_limited_device_with_dns_gets_a_rule_to_its_gateway() {
+fn a_device_with_dns_gets_a_rule_to_that_machine() {
     let (_tmp, dir) = temp_dir("device-dns");
     let (site, mut state) = site(&dir);
-    for (n, limited, k) in [("phone", false, 0x61), ("work", true, 0x62)] {
-        let (device_id, credential_id) = new_device_ids().expect("ids");
+    run_relay(&mut state, "edge-vps");
+    assert!(
         state
-            .add_device(
-                name(n),
-                NewDevice {
-                    device_id,
-                    credential_id,
-                    public_key: X25519PublicKey::from_bytes([k; 32]),
-                    limited,
-                    dns: true,
-                    gateway: Some(name("edge-vps")),
-                },
-            )
-            .expect("add device");
-    }
+            .add_device(name("phone"), new_device(0x61, None, Some("gone")))
+            .is_err()
+    );
+    state
+        .add_device(name("phone"), new_device(0x61, None, Some("nas")))
+        .expect("add device");
     signed(&site, &mut state);
-    // phone reaches every machine already; work only by rules
     assert_eq!(state.rules.len(), 1, "{:?}", state.rules);
-    let rule = state.rules.values().next().expect("rule");
     let dns = PortRange {
         protocol: Protocol::Udp,
         first: 53,
         last: 53,
     };
-    assert_eq!(rule.ports, vec![dns]);
     let rules = expand_rules(&state).expect("expanded");
-    let work = state.devices[&name("work")].credential.addresses.ipv4;
-    let gateway = state.machine(&name("edge-vps")).expect("gateway").mesh.ipv4;
-    let r = &rules[1];
-    assert!(
-        r.from
-            .contains(&nett_core::prefix::IpPrefix::host(work.into()))
-    );
-    assert!(r.to.contains(&nett_core::prefix::IpPrefix::host(gateway.into())));
-    // It goes with the device
-    state.remove_device(&name("work")).expect("removed");
+    let host = |ip: std::net::Ipv4Addr| nett_core::prefix::IpPrefix::host(ip.into());
+    let phone = state.devices[&name("phone")].credential.addresses.ipv4;
+    let nas = state.machine(&name("nas")).expect("nas").mesh.ipv4;
+    assert_eq!(rules[0].ports, [dns]);
+    assert!(rules[0].from.contains(&host(phone)));
+    assert!(rules[0].to.contains(&host(nas)));
+    assert_eq!(linked(&state, "phone"), ["edge-vps", "nas"]);
+    state.remove_device(&name("phone")).expect("removed");
     assert!(state.rules.is_empty());
+}
+
+/// A site a release up to 0.15 signed: its devices came through a gateway and reached every machine
+/// unless limited. It reads as devices without access, keeps working as signed until the next
+/// change, which withdraws the gateway role and the access, and is written so that such a release
+/// gives the devices no access either (design/devices.md section 9)
+#[test]
+fn a_site_from_before_device_links_loses_the_gateways_access() {
+    use nett_trust::payload::{
+        AccessRule, AccessRuleSet, Artifact, Payload, PayloadDoc, Role, RuleAction,
+    };
+    use nett_trust::signing::PayloadSigner as _;
+    let (_tmp, dir) = temp_dir("device-migration");
+    let (site, mut state) = device_site(&dir);
+    state
+        .allow(&["work".into()], &["edge-vps".into()], vec![tcp(80)], None)
+        .expect("allow");
+    signed(&site, &mut state);
+    let key = site.recovery().expect("recovery");
+    // What that release signed: the role, and a rule ahead of the site's own
+    let resign = |payload: &[u8], change: &dyn Fn(&mut Artifact)| {
+        let PayloadDoc::EnrollmentPolicy {
+            v,
+            mut artifacts,
+            expires_at,
+        } = Payload::parse(payload).expect("payload").doc().clone()
+        else {
+            panic!("a policy");
+        };
+        artifacts.iter_mut().for_each(change);
+        let doc = PayloadDoc::EnrollmentPolicy {
+            v,
+            artifacts,
+            expires_at,
+        };
+        key.sign_payload(doc.to_canonical().expect("canonical"))
+            .expect("signed")
+    };
+    let edge = state
+        .machines
+        .get_mut(&name("edge-vps"))
+        .and_then(|m| m.policy.as_mut())
+        .expect("policy");
+    edge.input = nett_trust::encoding::Sha256Digest::of(b"with the role");
+    edge.material.policy = resign(&edge.material.policy.payload, &|a| {
+        if let Artifact::NodePolicy(p) = a {
+            p.roles = vec![Role::Gateway];
+        }
+    });
+    let phone = state.devices[&name("phone")].credential.addresses.ipv4;
+    let mesh = state.prefixes.ipv4;
+    let rules = state.access_rules.as_mut().expect("rules");
+    rules.input = nett_trust::encoding::Sha256Digest::of(b"with the rule");
+    rules.signed = resign(&rules.signed.payload, &|a| {
+        if let Artifact::AccessRuleSet(AccessRuleSet { rules, .. }) = a {
+            rules.insert(
+                0,
+                AccessRule {
+                    action: RuleAction::Allow,
+                    from: vec![nett_core::prefix::IpPrefix::host(phone.into())],
+                    to: vec![mesh],
+                    ports: Vec::new(),
+                },
+            );
+        }
+    });
+    let mut json = serde_json::to_value(&state).expect("json");
+    json["devices"]["phone"]
+        .as_object_mut()
+        .expect("device")
+        .remove("limited");
+    let old = State::from_json(json.to_string().as_bytes()).expect("read");
+    assert_eq!(old, state);
+    admitted(&old, "mac");
+
+    let mut new = old.clone();
+    signed(&site, &mut new);
+    assert_eq!(
+        describe(&old, &new),
+        [
+            "- edge-vps: the gateway role, with which it sent from the addresses of devices"
+                .to_owned(),
+            "Access rules v1 -> v2:".to_owned(),
+            format!("  - phone ({phone}) -> every machine and route  all ports"),
+        ]
+    );
+    let json = serde_json::to_value(&new).expect("json");
+    for device in ["phone", "work"] {
+        assert_eq!(json["devices"][device]["limited"], true);
+        assert_eq!(
+            json["devices"][device]["gateway"],
+            json["machines"]["edge-vps"]["node_id"]
+        );
+    }
 }
 
 #[test]
@@ -2225,20 +2402,10 @@ fn aliases_point_at_machines_and_routed_addresses_only() {
             )
             .is_err()
     );
-    let (device_id, credential_id) = new_device_ids().expect("ids");
+    run_relay(&mut state, "edge-vps");
     assert!(
         state
-            .add_device(
-                name("printer"),
-                NewDevice {
-                    device_id,
-                    credential_id,
-                    public_key: X25519PublicKey::from_bytes([0x71; 32]),
-                    limited: false,
-                    dns: false,
-                    gateway: Some(name("edge-vps")),
-                },
-            )
+            .add_device(name("printer"), new_device(0x71, None, None))
             .is_err()
     );
     // Every machine's desired state carries them, and the mesh accepts it
@@ -2380,7 +2547,7 @@ fn served_ports_are_signed_listed_with_who_reaches_them_and_bounded() {
         vec![ServedPort::tcp(3000), ServedPort::tcp(8080)]
     );
 
-    // Who reaches a newly served port: the rules to the machine that cover it, and the devices
+    // Who reaches a newly served port: the rules to the machine that cover it
     state
         .allow(
             &["edge-vps.edge".into()],

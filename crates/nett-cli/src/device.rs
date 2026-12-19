@@ -2,8 +2,9 @@
 //! configuration, written with mode `0600` without overwriting a file, and its QR code on a terminal.
 //! The device's private key exists only in these, and in memory, where it is zeroed.
 
+use std::fmt::Write as _;
 use std::io::Write as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
@@ -13,43 +14,14 @@ use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_mesh::dataplane::MESH_MTU;
 use nett_mesh::key::PrivateKey;
+use nett_site::compose::device_endpoint;
 use nett_site::state::{Machine, State};
+use nett_trust::payload::MeshAddresses;
 use zeroize::Zeroizing;
 
-/// Keepalive the device sends, so the NAT in front of a phone keeps its mapping.
+/// Keepalive the device sends to its relay's machine, so the NAT in front of a phone keeps its
+/// mapping, which every peer shares (design/devices.md section 8).
 const KEEPALIVE_SECS: u16 = 25;
-
-/// The gateway a new device comes through, chosen as `nett site device add` chooses it and checked
-/// before anything is signed: it has joined, so its key is known, and has a public address.
-pub fn gateway_for<'a>(
-    state: &'a State,
-    chosen: Option<&NodeName>,
-) -> anyhow::Result<(&'a NodeName, &'a Machine)> {
-    let in_use: std::collections::BTreeSet<&nett_core::id::NodeId> =
-        state.devices.values().map(|d| &d.gateway).collect();
-    let (name, m) = match (chosen, in_use.len()) {
-        (Some(c), _) => state
-            .machines
-            .get_key_value(c)
-            .with_context(|| format!("there is no machine `{c}`"))?,
-        (None, 1) => state
-            .machines
-            .iter()
-            .find(|(_, m)| in_use.contains(&m.node_id))
-            .context("the gateway in use is not in the site")?,
-        (None, 0) => {
-            bail!("name the public machine the first device joins through with --gateway <machine>")
-        }
-        (None, _) => bail!("devices come through more than one gateway; choose one with --gateway"),
-    };
-    if m.keys.is_none() {
-        bail!("gateway `{name}` has not joined yet, so its key is not known");
-    }
-    endpoint(m, state.listen_port).with_context(|| {
-        format!("gateway `{name}` has no known public address; give it with `nett site set {name} --ipv4 <address>`")
-    })?;
-    Ok((name, m))
-}
 
 /// The file the configuration goes into, refused when it exists already.
 pub struct Files {
@@ -69,108 +41,155 @@ impl Files {
     }
 }
 
-/// Writes the configurations of device `name`, already added to `state`, and prints where they went
-/// and, on a terminal, the QR code. With `dns`, the device uses its gateway as its DNS server
-/// (design/devices.md section 3).
+/// Writes the configuration of device `name`, already added to `state`, and prints where it went and,
+/// on a terminal of `width` columns, its QR code. With `dns`, the device uses that machine as its DNS
+/// server (design/devices.md section 3).
 pub fn export(
     state: &State,
     name: &NodeName,
     key: &PrivateKey,
-    dns: bool,
+    dns: Option<&NodeName>,
     files: &Files,
-    terminal: bool,
+    width: Option<u16>,
 ) -> anyhow::Result<()> {
     let device = state
         .devices
         .get(name)
         .with_context(|| format!("there is no device `{name}`"))?;
-    let gateway = state
-        .by_id(&device.gateway)
-        .context("the device's gateway is not in the site")?;
-    let gateway_key = gateway.keys.context("the gateway has not joined yet")?.mesh;
-    let endpoint =
-        endpoint(gateway, state.listen_port).context("the gateway has no known public address")?;
-    let config = Config {
-        private_key: Zeroizing::new(STANDARD.encode(key.as_bytes())),
-        ipv4: device.credential.addresses.ipv4.into(),
-        ipv6: device.credential.addresses.ipv6.into(),
-        gateway_key: STANDARD.encode(gateway_key.as_bytes()),
-        endpoint,
-        allowed: allowed_ips(state),
-        dns: dns.then_some(gateway.mesh.ipv4),
-    };
-    let wireguard = config.wireguard();
+    let peers = peers(state, name)?;
+    let wireguard = configuration(
+        key,
+        device.credential.addresses,
+        dns.map(|d| state.machine(d))
+            .transpose()?
+            .map(|m| m.mesh.ipv4),
+        &peers,
+    );
     write_new(&files.wireguard, &wireguard)?;
-    outln!("Wrote {} (WireGuard).", files.wireguard.display());
+    outln!(
+        "Wrote {} (WireGuard), with a peer for {}.",
+        files.wireguard.display(),
+        match peers.len() {
+            1 => "1 machine".to_owned(),
+            n => format!("each of {n} machines"),
+        }
+    );
     outln!("It holds the device's private key, and nett keeps no copy: import it, then delete it.");
-    if terminal {
-        out!("{}", qr(&wireguard)?.as_str());
+    outln!("{name} reaches what rules allow: nett site allow {name} <machine> <ports>");
+    if let Some(width) = width {
+        match qr(&wireguard) {
+            Some(code) if code.columns <= usize::from(width) => out!("{}", code.text.as_str()),
+            Some(code) => outln!(
+                "The QR code needs a terminal {} columns wide; this one has {width}.",
+                code.columns
+            ),
+            None => outln!("The configuration is too long for a QR code; import the file."),
+        }
     }
     Ok(())
 }
 
-/// Where a device connects to its gateway: the public IPv4 address when there is one, which more
-/// networks reach, otherwise the IPv6 one.
-fn endpoint(m: &Machine, default_port: u16) -> Option<SocketAddr> {
-    let port = m.listen_port(default_port)?;
-    let ip = m
-        .public_ipv4()
-        .map(IpAddr::V4)
-        .or_else(|| m.public_ipv6().map(IpAddr::V6))?;
-    Some(SocketAddr::new(ip, port))
+/// One machine as a peer in a device's configuration.
+pub struct Peer {
+    public_key: String,
+    endpoint: SocketAddr,
+    allowed: Vec<IpPrefix>,
+    keepalive: bool,
 }
 
-/// The mesh prefixes and every advertised route: the rule set decides what passes, so the
-/// configuration stays valid when rules change (design/devices.md section 8).
-fn allowed_ips(state: &State) -> Vec<IpPrefix> {
-    [state.prefixes.ipv4, state.prefixes.ipv6]
-        .into_iter()
-        .chain(
-            state
-                .machines
-                .values()
-                .flat_map(|m| m.routes.iter().copied()),
+/// The peers of a device's configuration (design/devices.md section 8): every machine that has
+/// joined, each through the device's relay, the relay's own machine first with the only keepalive.
+/// The rules decide which of them answer, so the configuration stays valid when rules change.
+pub fn peers(state: &State, device: &NodeName) -> anyhow::Result<Vec<Peer>> {
+    let device = state
+        .devices
+        .get(device)
+        .with_context(|| format!("there is no device `{device}`"))?;
+    let name = state
+        .name_of(&device.relay)
+        .context("the machine whose relay the device uses is not in the site")?;
+    let relay = state.machine(name)?;
+    if relay.relay.is_none() {
+        bail!(
+            "`{name}` runs no relay, which the device connects through: `nett site relay {name}` \
+             runs one"
+        );
+    }
+    if relay.keys.is_none() {
+        bail!("`{name}` has not joined yet, so its key is not known");
+    }
+    let endpoint = device_endpoint(relay).with_context(|| {
+        format!(
+            "`{name}` has no known public address; give it with `nett site set {name} --ipv4 \
+             <address>`"
         )
+    })?;
+    let others = state
+        .machines
+        .values()
+        .filter(|m| m.node_id != relay.node_id);
+    Ok(std::iter::once(relay)
+        .chain(others)
+        .filter_map(|m| {
+            Some(Peer {
+                public_key: STANDARD.encode(m.keys?.mesh.as_bytes()),
+                endpoint,
+                allowed: allowed_ips(m),
+                keepalive: m.node_id == relay.node_id,
+            })
+        })
+        .collect())
+}
+
+/// What a machine's sessions carry: its mesh address, its Edge address and the routes it advertises.
+fn allowed_ips(m: &Machine) -> Vec<IpPrefix> {
+    std::iter::once(m.mesh)
+        .chain(m.edge.iter().map(|e| e.addresses))
+        .flat_map(|a| [IpPrefix::host(a.ipv4.into()), IpPrefix::host(a.ipv6.into())])
+        .chain(m.routes.iter().copied())
         .collect()
 }
 
-struct Config {
-    private_key: Zeroizing<String>,
-    ipv4: IpAddr,
-    ipv6: IpAddr,
-    gateway_key: String,
-    endpoint: SocketAddr,
-    allowed: Vec<IpPrefix>,
-    dns: Option<Ipv4Addr>,
+/// The `[Peer]` sections of `peers`, an empty line between them.
+pub fn peer_sections(peers: &[Peer]) -> String {
+    let sections: Vec<String> = peers
+        .iter()
+        .map(|p| {
+            let allowed: Vec<String> = p.allowed.iter().map(ToString::to_string).collect();
+            let mut text = format!(
+                "[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}\n",
+                p.public_key,
+                p.endpoint,
+                allowed.join(", ")
+            );
+            if p.keepalive {
+                writeln!(text, "PersistentKeepalive = {KEEPALIVE_SECS}").ok();
+            }
+            text
+        })
+        .collect();
+    sections.join("\n")
 }
 
-impl Config {
-    fn allowed_list(&self) -> String {
-        self.allowed
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    fn wireguard(&self) -> Zeroizing<String> {
-        Zeroizing::new(format!(
-            "[Interface]\nPrivateKey = {}\nAddress = {}/32, {}/128\nMTU = {MESH_MTU}\n{}\n\
-             [Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}\nPersistentKeepalive = {KEEPALIVE_SECS}\n",
-            self.private_key.as_str(),
-            self.ipv4,
-            self.ipv6,
-            self.dns
-                // An entry that is not an address is a search domain to WireGuard clients
-                .map_or_else(String::new, |d| format!(
-                    "DNS = {d}, {}\n",
-                    nett_mesh::dns::SUFFIX
-                )),
-            self.gateway_key,
-            self.endpoint,
-            self.allowed_list(),
-        ))
-    }
+fn configuration(
+    key: &PrivateKey,
+    addresses: MeshAddresses,
+    dns: Option<Ipv4Addr>,
+    peers: &[Peer],
+) -> Zeroizing<String> {
+    let private_key = Zeroizing::new(STANDARD.encode(key.as_bytes()));
+    Zeroizing::new(format!(
+        "[Interface]\nPrivateKey = {}\nAddress = {}/32, {}/128\nMTU = {MESH_MTU}\n{}\n{}",
+        private_key.as_str(),
+        addresses.ipv4,
+        addresses.ipv6,
+        // An entry that is not an address is a search domain to WireGuard clients
+        dns.map_or_else(String::new, |d| format!(
+            "DNS = {d}, {}\n",
+            nett_mesh::dns::SUFFIX
+        )),
+        peer_sections(peers),
+    ))
 }
 
 /// A new file with mode `0600`; fails when it exists.
@@ -189,13 +208,18 @@ fn write_new(path: &Path, text: &str) -> anyhow::Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// The QR code of `text` in half blocks, two modules per character cell. Light modules are drawn,
-/// as `qrencode -t UTF8` does, for a terminal with light text on a dark background.
-fn qr(text: &str) -> anyhow::Result<Zeroizing<String>> {
+struct Code {
+    text: Zeroizing<String>,
+    columns: usize,
+}
+
+/// The QR code of `text` in half blocks, two modules per character cell; `None` when the text does
+/// not fit one. Light modules are drawn, as `qrencode -t UTF8` does, for a terminal with light text
+/// on a dark background.
+fn qr(text: &str) -> Option<Code> {
     use qrcodegen::{QrCode, QrCodeEcc};
     const QUIET: i32 = 2;
-    let code = QrCode::encode_text(text, QrCodeEcc::Low)
-        .map_err(|e| anyhow::anyhow!("the configuration does not fit a QR code: {e:?}"))?;
+    let code = QrCode::encode_text(text, QrCodeEcc::Low).ok()?;
     let size = code.size();
     let light = |x: i32, y: i32| {
         !(0..size).contains(&x) || !(0..size).contains(&y) || !code.get_module(x, y)
@@ -214,49 +238,68 @@ fn qr(text: &str) -> anyhow::Result<Zeroizing<String>> {
         out.push('\n');
         y += 2;
     }
-    Ok(out)
+    Some(Code {
+        text: out,
+        columns: usize::try_from(size + 2 * QUIET).ok()?,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn config() -> Config {
-        Config {
-            private_key: Zeroizing::new(STANDARD.encode([7u8; 32])),
-            ipv4: "100.88.0.9".parse().expect("ip"),
-            ipv6: "fd00:88::9".parse().expect("ip"),
-            gateway_key: STANDARD.encode([1u8; 32]),
-            endpoint: "203.0.113.10:41820".parse().expect("endpoint"),
-            allowed: vec![
-                "100.88.0.0/16".parse().expect("prefix"),
-                "fd00:88::/48".parse().expect("prefix"),
-            ],
-            dns: None,
+    fn peer(k: u8, allowed: &[&str], keepalive: bool) -> Peer {
+        Peer {
+            public_key: STANDARD.encode([k; 32]),
+            endpoint: "203.0.113.10:41822".parse().expect("endpoint"),
+            allowed: allowed.iter().map(|p| p.parse().expect("prefix")).collect(),
+            keepalive,
         }
     }
 
-    #[test]
-    fn the_wireguard_configuration_names_the_device_and_its_gateway() {
-        let text = config().wireguard();
-        assert!(text.contains(&format!("PrivateKey = {}\n", STANDARD.encode([7u8; 32]))));
-        assert!(text.contains("Address = 100.88.0.9/32, fd00:88::9/128\n"));
-        assert!(text.contains("MTU = 1280\n"));
-        assert!(text.contains(&format!("PublicKey = {}\n", STANDARD.encode([1u8; 32]))));
-        assert!(text.contains("Endpoint = 203.0.113.10:41820\n"));
-        assert!(text.contains("AllowedIPs = 100.88.0.0/16, fd00:88::/48\n"));
-        assert!(text.contains("PersistentKeepalive = 25\n"));
-        assert!(!text.contains("DNS ="));
+    fn config(dns: Option<&str>, peers: &[Peer]) -> Zeroizing<String> {
+        configuration(
+            &PrivateKey::from_bytes([7; 32]),
+            MeshAddresses {
+                ipv4: "100.88.0.9".parse().expect("ip"),
+                ipv6: "fd00:88::9".parse().expect("ip"),
+            },
+            dns.map(|d| d.parse().expect("ip")),
+            peers,
+        )
     }
 
     #[test]
-    fn with_dns_the_device_asks_its_gateway() {
-        let text = Config {
-            dns: Some("100.88.0.2".parse().expect("ip")),
-            ..config()
-        }
-        .wireguard();
-        assert!(text.contains("MTU = 1280\nDNS = 100.88.0.2, nett.internal\n\n[Peer]\n"));
+    fn the_configuration_has_a_peer_per_machine_and_one_keepalive() {
+        let peers = [
+            peer(1, &["100.88.0.2/32", "fd00:88::2/128"], true),
+            peer(
+                2,
+                &["100.88.0.4/32", "fd00:88::4/128", "192.0.2.0/24"],
+                false,
+            ),
+        ];
+        let key = |k: u8| STANDARD.encode([k; 32]);
+        let private = STANDARD.encode(PrivateKey::from_bytes([7; 32]).as_bytes());
+        assert_eq!(
+            config(None, &peers).as_str(),
+            format!(
+                "[Interface]\nPrivateKey = {private}\nAddress = 100.88.0.9/32, fd00:88::9/128\n\
+                 MTU = 1280\n\n\
+                 [Peer]\nPublicKey = {}\nEndpoint = 203.0.113.10:41822\n\
+                 AllowedIPs = 100.88.0.2/32, fd00:88::2/128\nPersistentKeepalive = 25\n\n\
+                 [Peer]\nPublicKey = {}\nEndpoint = 203.0.113.10:41822\n\
+                 AllowedIPs = 100.88.0.4/32, fd00:88::4/128, 192.0.2.0/24\n",
+                key(1),
+                key(2)
+            )
+        );
+    }
+
+    #[test]
+    fn with_dns_the_device_asks_that_machine() {
+        let text = config(Some("100.88.0.4"), &[peer(1, &["100.88.0.2/32"], true)]);
+        assert!(text.contains("MTU = 1280\nDNS = 100.88.0.4, nett.internal\n\n[Peer]\n"));
     }
 
     #[test]
@@ -277,10 +320,16 @@ mod tests {
 
     #[test]
     fn the_qr_code_is_square_with_a_quiet_zone() {
-        let code = qr(&config().wireguard()).expect("qr");
-        let lines: Vec<&str> = code.lines().collect();
-        let width = lines[0].chars().count();
-        assert!(lines.iter().all(|l| l.chars().count() == width));
+        let one = [peer(1, &["100.88.0.2/32", "fd00:88::2/128"], true)];
+        let code = qr(&config(None, &one)).expect("fits");
+        let lines: Vec<&str> = code.text.lines().collect();
+        assert!(lines.iter().all(|l| l.chars().count() == code.columns));
         assert!(lines[0].chars().all(|c| c == '█'));
+
+        // A site of some size no longer fits one
+        let many: Vec<Peer> = (0..40)
+            .map(|k| peer(k, &["100.88.0.2/32", "fd00:88::2/128"], k == 0))
+            .collect();
+        assert!(qr(&config(None, &many)).is_none());
     }
 }

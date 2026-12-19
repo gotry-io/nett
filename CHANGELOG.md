@@ -10,6 +10,26 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   the same.
 - `nett doctor` run without root, which cannot read ufw's rules, says to run it with `sudo` to check
   them, where it reported that ufw drops the mesh.
+- A device, a phone or computer with a standard WireGuard client, is trusted and permitted like a
+  machine (ADR 0008). It has a WireGuard session of its own with each machine it talks to, through a
+  relay that forwards ciphertext, so no machine on the way can read its traffic or act as it; up to
+  0.15 one machine, its mobile gateway, could do both. It reaches only what rules allow: the rule
+  that let devices reach every machine and route is gone, and so are `--gateway`, `--limited` and
+  the `gateway` role. A machine opens a connection to a device only when a rule allows it.
+- `nett site device add <name>` takes `--relay <machine>`, left out when the site has one relay or
+  its devices use one, and `--dns <machine>`, any machine, which adds a rule for `53/udp`. The
+  exported configuration has a peer for each machine, all with the relay's endpoint.
+  `nett site device peers <name>` prints those peers as they are now, for machines and routes added
+  since.
+- A change of networks interrupts a device's connections for a moment: the relay follows the
+  device's data instead of waiting for its next handshake.
+- To upgrade a site with devices: upgrade the Hub and the machines first, then the computer that
+  signs. Its next change lists what goes: the `gateway` role, and the access of devices to every
+  machine. Add the rules the devices need (`nett site allow <device> <machine> <ports>`), and start a
+  relay (`nett site relay <machine>`) on the machine that was their gateway when it has none. Then
+  replace the one peer in each device's configuration with those `nett site device peers` prints; the
+  device keeps its key and address. Until then it reaches only its former gateway's machine, as rules
+  allow.
 
 ## [0.15.0] - 2026-12-14
 

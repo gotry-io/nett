@@ -74,7 +74,7 @@ pub fn whois(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     )
                 },
             );
-            format!("{address} is device {device}, through {node}")
+            format!("{address} is device {device}, through the relay on {node}")
         }
         _ => format!("{address} belongs to no member this machine has verified"),
     };

@@ -119,7 +119,8 @@ prefixed_id!(
     "chg"
 );
 prefixed_id!(
-    /// Device ID: a phone or computer that joins through a mobile gateway (design/devices.md).
+    /// Device ID: a phone or computer that joins with a standard WireGuard configuration
+    /// (design/devices.md).
     DeviceId,
     "dev"
 );

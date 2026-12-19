@@ -470,7 +470,21 @@ async fn removed_machines_stay_removed() {
 
 #[tokio::test]
 async fn device_credentials_are_verified_and_revocations_kept() {
-    let (_hub, app, token, site, mut state, _linked_tmp) = linked("devices", URL).await;
+    let (hub, app, token, site, mut state, _linked_tmp) = linked("devices", URL).await;
+    state
+        .set_relay(
+            &name("edge-vps"),
+            Some(nett_site::state::RelayRole {
+                port: nett_site::state::DEFAULT_RELAY_PORT,
+                tls_port: None,
+                fingerprint: None,
+                proxy: None,
+                obfs_port: None,
+            }),
+            nett_site::state::RelayKey([7; 32]),
+            nett_mesh::config::ObfsPadding { min: 8, max: 64 },
+        )
+        .expect("relay");
     let (device_id, credential_id) = nett_site::dir::new_device_ids().expect("ids");
     state
         .add_device(
@@ -479,15 +493,39 @@ async fn device_credentials_are_verified_and_revocations_kept() {
                 device_id,
                 credential_id,
                 public_key: nett_trust::keys::X25519PublicKey::from_bytes([0x51; 32]),
-                limited: false,
-                dns: false,
-                gateway: Some("edge-vps".parse().expect("name")),
+                relay: None,
+                dns: None,
             },
         )
         .expect("device");
+    state
+        .allow(&["phone".into()], &["mac".into()], vec![tcp(22)], None)
+        .expect("allow");
     resign(&site, &mut state);
     let (status, body) = push(&app, &token, &state).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // A machine whose release does not know device links would refuse the whole desired state: it
+    // gets the same one without them, and its desired state stays valid (design/devices.md section 9)
+    let current = hub.site().await.expect("site");
+    for machine in ["edge-vps", "mac"] {
+        let documents = &current.desired[&state.machine(&name(machine)).expect("machine").node_id];
+        let doc = |version: &str| -> nett_mesh::config::DesiredMeshDoc {
+            serde_json::from_slice(documents.for_version(version)).expect("desired")
+        };
+        let full = nett_site::compose::desired(&state, &name(machine))
+            .expect("composed")
+            .expect("signed");
+        for new in ["0.16.0", "1.0.0", env!("CARGO_PKG_VERSION")] {
+            assert_eq!(doc(new), full, "{machine} on {new}");
+        }
+        for old in ["0.14.0", "unknown"] {
+            let plain = doc(old);
+            assert_eq!(Some(&plain), full.without_device_links().as_ref());
+            assert_eq!(plain.devices.len(), 1);
+            nett_mesh::config::DesiredMesh::from_doc(plain).expect("valid");
+        }
+    }
 
     // A credential whose signed content is not the device's
     let mut forged = state.clone();
@@ -501,6 +539,7 @@ async fn device_credentials_are_verified_and_revocations_kept() {
     // A device gone without a revocation
     let mut gone = state.clone();
     gone.devices.clear();
+    gone.rules.clear();
     resign(&site, &mut gone);
     let (status, body) = push(&app, &token, &gone).await;
     assert_eq!(status, StatusCode::CONFLICT, "gone without revocation");

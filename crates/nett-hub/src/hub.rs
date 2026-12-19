@@ -7,10 +7,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nett_core::id::NodeId;
+use nett_mesh::config::DesiredMeshDoc;
 use nett_site::state::{Learned, NodeKeys, State};
 use nett_site::updates::{LearnedFor, Updates};
 use nett_trust::admission::{AdmissionMaterial, AdmissionProof, AdmissionProofDoc};
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
+use nett_trust::release::Version;
 use nett_trust::revocation::{Revocation, Revocations};
 use nett_trust::signed::{SignedPayload, Signer};
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
@@ -56,10 +58,40 @@ struct SignedPush {
 pub struct Site {
     pub generation: u64,
     pub state: State,
-    pub desired: HashMap<NodeId, Vec<u8>>,
+    pub desired: HashMap<NodeId, Desired>,
     /// A machine's identity public key → node ID: used to recognize a node when it connects.
     pub by_identity: HashMap<[u8; 32], NodeId>,
     pub revoked: HashSet<NodeId>,
+}
+
+/// A machine's desired state as the `mesh` partition carries it.
+pub struct Desired {
+    full: Vec<u8>,
+    /// The same without device links, when it has any: a release before [`DEVICE_LINKS_SINCE`]
+    /// refuses a document with a field it does not know (design/devices.md section 9).
+    without_device_links: Option<Vec<u8>>,
+}
+
+/// The first release that knows the links of devices.
+const DEVICE_LINKS_SINCE: Version = Version {
+    major: 0,
+    minor: 16,
+    patch: 0,
+};
+
+impl Desired {
+    /// The document for a node that runs `version`. A development build carries the version of the
+    /// release before it, as the Hub built with it does.
+    pub fn for_version(&self, version: &str) -> &[u8] {
+        let knows_links = version == env!("CARGO_PKG_VERSION")
+            || version
+                .parse::<Version>()
+                .is_ok_and(|v| v >= DEVICE_LINKS_SINCE);
+        match &self.without_device_links {
+            Some(plain) if !knows_links => plain,
+            _ => &self.full,
+        }
+    }
 }
 
 impl Site {
@@ -70,8 +102,17 @@ impl Site {
             if let Some(doc) =
                 nett_site::compose::desired(&state, name).map_err(|e| e.to_string())?
             {
-                let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
-                desired.insert(m.node_id.clone(), bytes);
+                let bytes =
+                    |doc: &DesiredMeshDoc| serde_json::to_vec(doc).map_err(|e| e.to_string());
+                let documents = Desired {
+                    full: bytes(&doc)?,
+                    without_device_links: doc
+                        .without_device_links()
+                        .as_ref()
+                        .map(bytes)
+                        .transpose()?,
+                };
+                desired.insert(m.node_id.clone(), documents);
             }
             if let Some(keys) = m.keys {
                 by_identity.insert(*keys.identity.as_bytes(), m.node_id.clone());
@@ -129,7 +170,7 @@ pub struct Hub {
 /// A release the Hub holds: the manifest as fetched, already checked.
 #[derive(Debug)]
 pub struct Release {
-    pub version: nett_trust::release::Version,
+    pub version: Version,
     pub manifest: nett_trust::release::Manifest,
     pub bytes: Vec<u8>,
 }
@@ -137,7 +178,7 @@ pub struct Release {
 /// The release the Hub upgrades itself to (design/release.md section 7).
 #[derive(Debug, Clone)]
 pub struct SelfUpgrade {
-    pub version: nett_trust::release::Version,
+    pub version: Version,
     /// The release signature of the Hub's program, kept next to it.
     pub minisig: String,
 }

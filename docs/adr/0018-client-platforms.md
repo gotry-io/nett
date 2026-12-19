@@ -9,7 +9,7 @@ Laptops and phones are the end devices personal users use most, and the places w
 
 - An end device must be a **full member** to choose paths on its own, roam with the user, and be reached directly by other members. A full member runs the mesh on the device, verifies admission material itself, and measures, selects paths and switches;
 - A container on a Mac that runs nett's image (ADR 0016) is a member of its own for the services that share its network; it gives the Mac itself no access to the mesh, and laptops that do not run Docker could not join that way;
-- When a phone uses a standard WireGuard client (ADR 0008), it reaches the mesh through the mobile gateway only, and WireGuard takes the phone's only VPN slot, so a proxy app cannot run beside it;
+- When a phone uses a standard WireGuard client (ADR 0008), it reaches the mesh through one relay only, and WireGuard takes the phone's only VPN slot, so a proxy app cannot run beside it;
 - Windows is also a common end device.
 
 The user decided: the macOS native member is completed in M1; the phone app and Windows must be built, scheduled for M3.

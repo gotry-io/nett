@@ -657,6 +657,32 @@ pub struct TcpStats {
     pub kbps: u64,
 }
 
+/// The longest time the long-lived connection's receiver got nothing new, from `from_ms` until
+/// `to_ms`; the whole time when it got nothing at all.
+pub fn tcp_longest_stall(file: &Path, from_ms: u64, to_ms: u64) -> anyhow::Result<u64> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    Ok(longest_stall(&text, from_ms, to_ms))
+}
+
+fn longest_stall(samples: &str, from_ms: u64, to_ms: u64) -> u64 {
+    let (mut total, mut grew_at, mut longest) = (0, from_ms, 0);
+    for line in samples.lines() {
+        let mut parts = line.split_whitespace().map(str::parse::<u64>);
+        let (Some(Ok(t)), Some(Ok(bytes))) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if bytes > total && t <= to_ms {
+            if t >= from_ms {
+                longest = longest.max(t - grew_at);
+                grew_at = t;
+            }
+            total = bytes;
+        }
+    }
+    longest.max(to_ms.saturating_sub(grew_at))
+}
+
 pub fn tcp_stats(file: &Path, from_ms: u64, to_ms: u64) -> anyhow::Result<TcpStats> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
@@ -710,6 +736,15 @@ mod tests {
             [0, 0]
         );
         assert!(dns_reply(&query[..20], Ipv4Addr::LOCALHOST).is_none());
+    }
+
+    #[test]
+    fn the_longest_stall_counts_the_windows_edges() {
+        let samples = "1000 10\n1100 20\n1200 20\n1900 20\n2000 30\n2100 40\nend 9000 eof\n";
+        assert_eq!(longest_stall(samples, 1000, 2100), 900);
+        assert_eq!(longest_stall(samples, 2000, 5000), 2900, "nothing since");
+        assert_eq!(longest_stall(samples, 1500, 2100), 500, "from the start");
+        assert_eq!(longest_stall("", 100, 400), 300);
     }
 
     #[test]

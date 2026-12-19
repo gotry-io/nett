@@ -156,8 +156,4 @@ impl Platform for LinuxTun {
     fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
         super::apply_ingress(ingress)
     }
-
-    fn ipv6_forwarding(&self) -> Option<bool> {
-        super::ipv6_forwarding()
-    }
 }

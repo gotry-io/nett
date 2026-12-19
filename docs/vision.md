@@ -37,7 +37,7 @@ The reverse proxy at the entry node (Edge) is run by the user and can be any imp
 | **Transports** | UDP, TLS, QUIC and obfuscated transports; automatic fallback to other transports when UDP is blocked |
 | **Relay** | Nodes reachable from outside run nett-relay, which only forwards encrypted packets and does not decrypt mesh traffic |
 | **LAN access** | LAN smart gateway: other hosts at home join the mesh through the smart gateway without installing nett |
-| **Phone access** | Through the mobile gateway with any WireGuard client, from the standard configuration; direct paths to home with the phone app |
+| **Phone access** | End to end with each machine, through a relay, with any WireGuard client, from the standard configuration; direct paths to home with the phone app |
 | **Hostnames and access control** | Node hostnames and aliases; identity lookup (`whois`); access rules: default deny, allow by rule |
 | **Authentication and authorization** | The user signs authorizations on their own computer, with passkeys later; API tokens; raising privileges and mesh admission must both be signed by the user |
 | **Origin identity** | The user's reverse proxy (Edge) sends origin traffic encrypted through the mesh; traffic from Edge uses a dedicated mesh address that other processes on the machine cannot spoof; services that need the real IP trust only requests forwarded by Edge, so they see the visitor's real IP and can tell visitors from the user's own devices |
@@ -52,7 +52,7 @@ The reverse proxy at the entry node (Edge) is run by the user and can be any imp
 
 ## What counts as "usable"
 
-When M1 is done: hand-written tunnels, home broadband port forwarding and existing mesh tools can be retired; all reverse proxy origin traffic goes through the mesh, and services that need the real IP can identify the visitor's address; a phone away from home can connect directly to home and can also reach other nodes through the mobile gateway; nett uses fewer resources than the tools it replaces.
+When M1 is done: hand-written tunnels, home broadband port forwarding and existing mesh tools can be retired; all reverse proxy origin traffic goes through the mesh, and services that need the real IP can identify the visitor's address; a phone away from home reaches home and the other nodes through a relay that cannot read its traffic; nett uses fewer resources than the tools it replaces.
 
 ## API first
 

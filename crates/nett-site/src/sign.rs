@@ -13,8 +13,8 @@ use nett_trust::encoding::Timestamp;
 use nett_trust::keys::Ed25519PublicKey;
 use nett_trust::payload::{
     AccessRule, AccessRuleSet, AdvertisedRoutes, Artifact, DeviceCredential, EdgeSources,
-    MAX_RULE_PREFIXES, MeshAddresses, Module, NodeAddresses, NodePolicy, Payload, PayloadDoc, Role,
-    RuleAction, ServedPort,
+    MeshAddresses, Module, NodeAddresses, NodePolicy, Payload, PayloadDoc, Role, RuleAction,
+    ServedPort,
 };
 use nett_trust::signed::{SignedPayload, Signer};
 use nett_trust::signing::{EnrollmentKeyPair, PayloadSigner};
@@ -98,11 +98,8 @@ fn sign_with(
         ));
     }
     let expires_at = Timestamp::from_unix_seconds(now.unix_seconds() + PAYLOAD_VALIDITY_SECS);
-    let gateways: std::collections::BTreeSet<NodeId> =
-        state.devices.values().map(|d| d.gateway.clone()).collect();
     for m in state.machines.values_mut() {
-        let gateway = gateways.contains(&m.node_id);
-        if let Some(input) = policy_input(m, gateway) {
+        if let Some(input) = policy_input(m) {
             let hash = hash_of(&input)?;
             let keep = m.policy.as_ref().is_some_and(|p| {
                 p.input == hash
@@ -125,7 +122,7 @@ fn sign_with(
             // token changes the enrollment key
             let input = PendingInput {
                 enrollment_key: e.public_key,
-                roles: roles(m, gateway),
+                roles: roles(m),
                 edge_sources: m.edge.as_ref().map(|e| EdgeSources {
                     containers: e.containers.clone(),
                 }),
@@ -216,12 +213,12 @@ fn sign_with(
     Ok(())
 }
 
-fn policy_input(m: &Machine, gateway: bool) -> Option<PolicyInput> {
+fn policy_input(m: &Machine) -> Option<PolicyInput> {
     let keys = m.keys?;
     Some(PolicyInput {
         mesh_key: keys.mesh,
         identity_key: keys.identity,
-        roles: roles(m, gateway),
+        roles: roles(m),
         edge_sources: m.edge.as_ref().map(|e| EdgeSources {
             containers: e.containers.clone(),
         }),
@@ -232,13 +229,12 @@ fn policy_input(m: &Machine, gateway: bool) -> Option<PolicyInput> {
 }
 
 /// Roles in the node policy: `edge` when there is an Edge, `subnet_router` when there are
-/// advertised routes, `gateway` when devices come through it.
-fn roles(m: &Machine, gateway: bool) -> Vec<Role> {
+/// advertised routes.
+fn roles(m: &Machine) -> Vec<Role> {
     m.edge
         .iter()
         .map(|_| Role::Edge)
         .chain((!m.routes.is_empty()).then_some(Role::SubnetRouter))
-        .chain(gateway.then_some(Role::Gateway))
         .collect()
 }
 
@@ -357,38 +353,11 @@ fn sign_routes(
 
 /// Access rules expanded into prefixes (design/mesh.md section 12), ordered by number: a machine is
 /// its mesh address, `<machine>.edge` is its Edge address, `<machine>.routes` is the routes it
-/// advertises, and a device is its credential's addresses. Devices that are not limited come first,
-/// allowed to the mesh prefixes and every advertised route (design/devices.md section 5).
+/// advertises, and a device is its credential's addresses.
 pub fn expand_rules(state: &State) -> Result<Vec<AccessRule>, SiteError> {
     let host =
         |a: MeshAddresses| vec![IpPrefix::host(a.ipv4.into()), IpPrefix::host(a.ipv6.into())];
     let mut rules = Vec::new();
-    let own: Vec<IpPrefix> = state
-        .devices
-        .values()
-        .filter(|d| !d.limited)
-        .flat_map(|d| host(d.credential.addresses))
-        .collect();
-    let everything: Vec<IpPrefix> = [state.prefixes.ipv4, state.prefixes.ipv6]
-        .into_iter()
-        .chain(
-            state
-                .machines
-                .values()
-                .flat_map(|m| m.routes.iter().copied()),
-        )
-        .collect();
-    // A rule lists at most MAX_RULE_PREFIXES on each side
-    for from in own.chunks(MAX_RULE_PREFIXES) {
-        for to in everything.chunks(MAX_RULE_PREFIXES) {
-            rules.push(AccessRule {
-                action: RuleAction::Allow,
-                from: from.to_vec(),
-                to: to.to_vec(),
-                ports: Vec::new(),
-            });
-        }
-    }
     let prefixes = |s: &Selector| -> Result<Vec<IpPrefix>, SiteError> {
         let (node, part) = match s {
             Selector::Machine(m) => (&m.node, m.part),

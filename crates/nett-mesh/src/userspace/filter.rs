@@ -1,6 +1,6 @@
 //! In-process stateful filtering (design/userspace.md section 5): the same [`FilterSpec`] as on Linux,
-//! applied only to new connections coming in from the tunnel and addressed to this machine, rejecting
-//! those no rule allows (ADR 0023).
+//! applied only to new connections coming in from the tunnel and addressed to this machine, and to
+//! those this machine opens to a device, rejecting those no rule allows (ADR 0023).
 //!
 //! State is recorded only for UDP flows and ICMP echo: a new TCP connection is a packet with SYN and
 //! without ACK, and other TCP packets that belong to no connection are dropped or reset by this
@@ -56,9 +56,11 @@ impl Filter {
         self.local = local;
     }
 
-    /// Packets this machine sends through the tunnel: records UDP flows and echo requests, so that their
-    /// return packets pass.
-    pub fn outbound(&mut self, ip: &Ip, now: Instant) {
+    /// Whether a packet this machine sends through the tunnel is allowed: a device filters nothing
+    /// itself, so a new connection to one needs a rule. Records UDP flows and echo requests, so that
+    /// their return packets pass.
+    pub fn outbound(&mut self, ip: &Ip, now: Instant) -> bool {
+        let to_device = self.is_device(ip.dst);
         let flow = match ip.transport {
             Transport::Udp { src_port, dst_port } => Flow::Udp {
                 local: (ip.src, src_port),
@@ -69,8 +71,27 @@ impl Filter {
                 remote: ip.dst,
                 id,
             },
-            _ => return,
+            Transport::Tcp { syn, ack, .. } => {
+                return !to_device || !syn || ack || self.allowed(ip);
+            }
+            Transport::IcmpOther | Transport::Other => return !to_device || self.allowed(ip),
+            // Answers to what came in, and the rest of a packet whose beginning was decided on
+            Transport::Echo { request: false, .. }
+            | Transport::IcmpError { .. }
+            | Transport::Fragment => return true,
         };
+        if to_device && !self.flows.contains_key(&flow) && !self.allowed(ip) {
+            return false;
+        }
+        self.record(flow, now);
+        true
+    }
+
+    fn is_device(&self, address: IpAddr) -> bool {
+        self.rules.devices.iter().any(|d| d.contains(address))
+    }
+
+    fn record(&mut self, flow: Flow, now: Instant) {
         if self.flows.len() >= MAX_FLOWS && !self.flows.contains_key(&flow) {
             let oldest = self.flows.iter().min_by_key(|(_, seen)| **seen);
             if let Some(oldest) = oldest.map(|(flow, _)| *flow) {
@@ -80,7 +101,8 @@ impl Filter {
         self.flows.insert(flow, now);
     }
 
-    /// Whether a packet coming in from the tunnel and addressed to this machine is allowed.
+    /// Whether a packet coming in from the tunnel and addressed to this machine is allowed. Records a
+    /// device's UDP flows, so that this machine's answers to it pass.
     pub fn inbound(&mut self, ip: &Ip, now: Instant) -> bool {
         let flow = match ip.transport {
             Transport::Tcp { syn, ack, .. } => {
@@ -110,7 +132,11 @@ impl Filter {
             *seen = now;
             return true;
         }
-        self.allowed(ip)
+        let allowed = self.allowed(ip);
+        if allowed && matches!(flow, Flow::Udp { .. }) && self.is_device(ip.src) {
+            self.record(flow, now);
+        }
+        allowed
     }
 
     /// Deletes entries idle for longer than [`FLOW_IDLE`].
@@ -174,9 +200,16 @@ mod tests {
         ip("100.88.0.2")
     }
 
+    fn device() -> IpAddr {
+        ip("100.88.0.9")
+    }
+
     fn filter(rules: Vec<FilterRule>) -> Filter {
         let mut f = Filter::default();
-        f.set_rules(FilterSpec { rules });
+        f.set_rules(FilterSpec {
+            rules,
+            devices: vec![IpPrefix::host(device()), IpPrefix::host(ip("fd00:88::9"))],
+        });
         f.set_local(vec![me(), ip("fd00:88::1")]);
         f
     }
@@ -242,18 +275,69 @@ mod tests {
     fn replies_to_outbound_udp_and_echo_pass() {
         let now = Instant::now();
         let mut f = filter(vec![]);
-        f.outbound(&p(&build::udp(me(), 5353, peer(), 53)), now);
+        assert!(f.outbound(&p(&build::udp(me(), 5353, peer(), 53)), now));
         assert!(f.inbound(&p(&build::udp(peer(), 53, me(), 5353)), now));
         assert!(!f.inbound(&p(&build::udp(peer(), 54, me(), 5353)), now));
         assert!(!f.inbound(&p(&build::udp(ip("100.88.0.3"), 53, me(), 5353)), now));
 
-        f.outbound(&p(&build::echo(me(), peer(), true, 9)), now);
+        assert!(f.outbound(&p(&build::echo(me(), peer(), true, 9)), now));
         assert!(f.inbound(&p(&build::echo(peer(), me(), false, 9)), now));
         assert!(!f.inbound(&p(&build::echo(peer(), me(), false, 10)), now));
 
         let v6 = (ip("fd00:88::1"), ip("fd00:88::2"));
-        f.outbound(&p(&build::udp(v6.0, 1000, v6.1, 2000)), now);
+        assert!(f.outbound(&p(&build::udp(v6.0, 1000, v6.1, 2000)), now));
         assert!(f.inbound(&p(&build::udp(v6.1, 2000, v6.0, 1000)), now));
+    }
+
+    #[test]
+    fn a_connection_to_a_device_needs_a_rule() {
+        let now = Instant::now();
+        let mut f = filter(vec![]);
+        // A member filters what reaches it: this machine sends it anything
+        assert!(f.outbound(&p(&build::tcp(me(), 40000, peer(), 22, SYN)), now));
+        for opening in [
+            build::tcp(me(), 40000, device(), 22, SYN),
+            build::udp(me(), 40000, device(), 53),
+            build::echo(me(), device(), true, 1),
+            build::udp(ip("fd00:88::1"), 40000, ip("fd00:88::9"), 53),
+        ] {
+            assert!(!f.outbound(&p(&opening), now));
+        }
+        // Refused, it is not recorded as a flow either
+        assert!(!f.inbound(&p(&build::udp(device(), 53, me(), 40000)), now));
+        // The answers to a device's own connections pass: its packets came in by a rule
+        assert!(f.outbound(&p(&build::tcp(me(), 22, device(), 40000, SYN | ACK)), now));
+        assert!(f.outbound(&p(&build::tcp(me(), 22, device(), 40000, ACK)), now));
+        assert!(f.outbound(&p(&build::echo(me(), device(), false, 1)), now));
+
+        let mut f = filter(vec![
+            FilterRule {
+                matches: vec![
+                    Match::Source(IpPrefix::host(device())),
+                    Match::Destination(IpPrefix::host(me())),
+                ],
+                accept: true,
+            },
+            FilterRule {
+                matches: vec![
+                    Match::Source(IpPrefix::host(me())),
+                    Match::Destination(IpPrefix::host(device())),
+                    Match::Port(PortRange {
+                        protocol: Protocol::Tcp,
+                        first: 22,
+                        last: 22,
+                    }),
+                ],
+                accept: true,
+            },
+        ]);
+        assert!(f.outbound(&p(&build::tcp(me(), 40000, device(), 22, SYN)), now));
+        assert!(!f.outbound(&p(&build::tcp(me(), 40000, device(), 23, SYN)), now));
+        // A UDP answer passes once the device has asked, and only to where it asked from
+        assert!(!f.outbound(&p(&build::udp(me(), 53, device(), 5353)), now));
+        assert!(f.inbound(&p(&build::udp(device(), 5353, me(), 53)), now));
+        assert!(f.outbound(&p(&build::udp(me(), 53, device(), 5353)), now));
+        assert!(!f.outbound(&p(&build::udp(me(), 53, device(), 5354)), now));
     }
 
     #[test]
@@ -278,12 +362,12 @@ mod tests {
         let mut f = filter(vec![]);
         for port in 0..u16::try_from(MAX_FLOWS).expect("fits") {
             let at = start + Duration::from_millis(u64::from(port));
-            f.outbound(&p(&build::udp(me(), 10000 + port, peer(), 53)), at);
+            assert!(f.outbound(&p(&build::udp(me(), 10000 + port, peer(), 53)), at));
         }
         assert_eq!(f.flows(), MAX_FLOWS);
         // Full: the least recently used one is evicted (port 10000)
         let later = start + Duration::from_secs(10);
-        f.outbound(&p(&build::udp(me(), 9999, peer(), 53)), later);
+        assert!(f.outbound(&p(&build::udp(me(), 9999, peer(), 53)), later));
         assert_eq!(f.flows(), MAX_FLOWS);
         assert!(!f.inbound(&p(&build::udp(peer(), 53, me(), 10000)), later));
         assert!(f.inbound(&p(&build::udp(peer(), 53, me(), 10001)), later));

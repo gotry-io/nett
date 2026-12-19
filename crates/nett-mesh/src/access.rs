@@ -39,53 +39,59 @@ pub struct FilterRule {
     pub accept: bool,
 }
 
-/// Filter rules for new connections entering this machine from the mesh interface (established
-/// connections and related packets are allowed directly): matched in order, the first matching rule
-/// decides allow or reject; when none match, reject (ADR 0023). Enforced by the data plane backend.
+/// Filter rules for new connections entering this machine from the mesh interface, and for those it
+/// sends there to a device (established connections and related packets are allowed directly): matched
+/// in order, the first matching rule decides allow or reject; when none match, reject (ADR 0023).
+/// Enforced by the data plane backend.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FilterSpec {
     pub rules: Vec<FilterRule>,
+    /// The addresses of devices. A member filters what reaches it; a device runs plain WireGuard and
+    /// filters nothing, so the machine that opens a connection to it applies the rules
+    /// (design/devices.md section 5).
+    pub devices: Vec<IpPrefix>,
 }
 
 impl FilterSpec {
-    /// Rejects all new inbound connections (with no rules this is the same as reject): used when the rules
-    /// cannot be expanded or fail to install (hard rule 6).
-    pub fn deny_all() -> Self {
-        Self::default()
+    /// Rejects all new inbound connections and all to `devices` (with no rules this is the same as
+    /// reject): used when the rules cannot be expanded or fail to install (hard rule 6).
+    pub fn deny_all(devices: Vec<IpPrefix>) -> Self {
+        Self {
+            rules: Vec::new(),
+            devices,
+        }
+    }
+
+    /// The rules that decide on new connections to the devices.
+    pub fn to_devices(&self) -> impl Iterator<Item = &FilterRule> {
+        self.rules.iter().filter(|r| {
+            r.matches.iter().all(|m| match m {
+                Match::Destination(to) => self.devices.iter().any(|d| to.overlaps(d)),
+                Match::Source(_) | Match::Port(_) => true,
+            })
+        })
     }
 }
 
 /// Traffic this machine forwards from the mesh interface, after the access filter has let it in on
 /// its original destination. As a smart gateway (design/mesh.md section 10): to the prefixes it
 /// advertises, out of another interface, with the source replaced by this machine's address there,
-/// whatever member, device or Edge sent it. As a mobile gateway (design/devices.md section 6): back
-/// out of the mesh interface, from or to a device it carries. To this machine's own containers, which
-/// the system's destination NAT sends there (published ports). Other forwarding from the mesh
-/// interface is dropped, except replies to connections already established, such as those this
-/// machine's containers open into the mesh.
+/// whatever member, device or Edge sent it. To this machine's own containers, which the system's
+/// destination NAT sends there (published ports). Other forwarding from the mesh interface is
+/// dropped, except replies to connections already established, such as those this machine's
+/// containers open into the mesh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressSpec {
     /// The prefixes this machine advertises.
     pub routes: Vec<IpPrefix>,
-    /// The addresses of the devices this machine carries.
-    pub devices: Vec<IpAddr>,
 }
 
 impl IngressSpec {
-    /// Forwards only when this machine advertises prefixes or carries devices.
-    pub fn of(own_routes: &[IpPrefix], devices: Vec<IpAddr>) -> Option<Self> {
-        (!own_routes.is_empty() || !devices.is_empty()).then(|| Self {
+    /// Forwards only when this machine advertises prefixes.
+    pub fn of(own_routes: &[IpPrefix]) -> Option<Self> {
+        (!own_routes.is_empty()).then(|| Self {
             routes: own_routes.to_vec(),
-            devices,
         })
-    }
-
-    pub fn carries_devices(&self) -> bool {
-        !self.devices.is_empty()
-    }
-
-    pub fn advertises(&self) -> bool {
-        !self.routes.is_empty()
     }
 }
 
@@ -245,11 +251,12 @@ impl AccessRules {
     /// 2. The rules in the rule set, expanded in order.
     ///
     /// All other new connections are rejected (ADR 0023), including those from the Edge address to prefixes
-    /// advertised by this machine.
+    /// advertised by this machine, and those this machine opens to one of `devices`.
     pub fn filter(
         &self,
         own: &NodeId,
         members: &BTreeMap<NodeId, Member>,
+        devices: Vec<IpPrefix>,
     ) -> Result<FilterSpec, AccessError> {
         let mut rules = Vec::new();
         let own_addrs = members.get(own).map(|m| mesh_addrs(&m.addresses));
@@ -296,7 +303,7 @@ impl AccessRules {
         if rules.len() > MAX_FILTER_RULES {
             return Err(AccessError::TooManyRules);
         }
-        Ok(FilterSpec { rules })
+        Ok(FilterSpec { rules, devices })
     }
 }
 
@@ -396,6 +403,51 @@ mod tests {
     }
 
     #[test]
+    fn rules_that_name_a_device_as_destination_decide_on_connections_to_it() {
+        let mesh = Mesh::new(&[1, 2, 3]);
+        let members = members(&mesh);
+        let mut access = AccessRules::default();
+        let mut d = mesh.desired(
+            2,
+            vec![
+                mesh.edge_material(1, 1),
+                mesh.material(2, 1),
+                mesh.material(3, 1),
+            ],
+        );
+        let to_device = allow_8686("100.88.0.2/32", "100.88.0.9/32");
+        let to_all = allow_8686("100.88.0.3/32", "100.88.0.0/16");
+        d.access_rules = Some(mesh.sign(&rule_set(
+            1,
+            vec![
+                allow_8686("100.88.0.9/32", "100.88.0.2/32"),
+                to_device.clone(),
+                to_all.clone(),
+            ],
+        )));
+        access.apply(&validated(d), &mut VecSink::default());
+        let device = vec![p("100.88.0.9/32"), p("fd00:88::9/128")];
+        let spec = access
+            .filter(&node_id(2), &members, device.clone())
+            .expect("filter");
+        assert_eq!(spec.devices, device);
+        let chosen: Vec<_> = spec.to_devices().map(|r| r.matches.clone()).collect();
+        let want = [to_device, to_all].map(|r| {
+            vec![
+                Match::Source(r.from[0]),
+                Match::Destination(r.to[0]),
+                Match::Port(r.ports[0]),
+            ]
+        });
+        assert_eq!(chosen, want);
+        // Without devices nothing is decided on the way out
+        let spec = access
+            .filter(&node_id(2), &members, vec![])
+            .expect("filter");
+        assert_eq!(spec.to_devices().count(), 0);
+    }
+
+    #[test]
     fn filter_puts_control_rules_before_the_rule_set() {
         let mesh = Mesh::new(&[1, 2, 3]);
         let members = members(&mesh);
@@ -421,7 +473,9 @@ mod tests {
             ],
         )));
         access.apply(&validated(d), &mut VecSink::default());
-        let spec = access.filter(&node_id(2), &members).expect("filter");
+        let spec = access
+            .filter(&node_id(2), &members, vec![])
+            .expect("filter");
         let r = &spec.rules;
         // In-tunnel probes of members 1 and 3 (one each for IPv4 and IPv6) come first; after them only the rule
         // set, and anything no rule matches is rejected
@@ -484,7 +538,7 @@ mod tests {
             set.members().clone()
         };
         assert_eq!(
-            access.filter(&node_id(2), &members),
+            access.filter(&node_id(2), &members, vec![]),
             Err(AccessError::TooManyRules)
         );
     }

@@ -252,7 +252,7 @@ Each step is usable on its own once done.
 | **H4 Runtime coordination** | Relays (`nett site relay`, site.md section 4.1): relay candidates and assignments composed for every connection, nett-relay as a service that fetches its assignment from the nett daemon (status.md section 3.1), the TLS transport in the daemon (mesh.md section 5.3), TLS certificate fingerprints learned by the Hub; LAN direct candidates from the LAN addresses in each machine's status; when both ends are `dial-only`, the switch is relayed through the Hub (`PathSwitch`, mesh.md section 8.4) | Machines that cannot reach each other directly connect through a relay, and over TLS when UDP is blocked; machines on the same LAN connect over it; failed relays are bypassed faster |
 | **H5 Availability and multiple devices** | The Hub's encrypted backup pulled by nodes, rebuild manual (architecture.md section 12.3, protocol.md section 6.4); the site state moves to the Hub, and several signing computers each use their own key (ADR 0036, trust anchor update, auth.md section 11.2) | A broken Hub host can be rebuilt; more than one computer can sign |
 
-Later: the web console and passkeys (ADR 0024), after the site state moves to the Hub (H5), as another frontend on the same API, modifying the same site data as the command line; phone configuration after device credentials and the mobile gateway are implemented (mesh.md section 13), with the `nett site` commands generating the configuration file and QR code (ADR 0008).
+Later: the web console and passkeys (ADR 0024), after the site state moves to the Hub (H5), as another frontend on the same API, modifying the same site data as the command line.
 
 ## 10. Verification
 

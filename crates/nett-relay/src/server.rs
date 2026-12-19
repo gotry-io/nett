@@ -429,7 +429,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address,
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         let relay = Relay::new(
             &[
@@ -528,7 +528,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address,
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         let relay = Relay::new(
             &[
@@ -673,13 +673,13 @@ mod tests {
                     public_key: X25519PublicKey::from_bytes(a),
                     address: None,
                     obfs: false,
-                    token: ProbeToken([1; 32]),
+                    token: Some(ProbeToken([1; 32])),
                 },
                 AssignedMember {
                     public_key: X25519PublicKey::from_bytes(c),
                     address: Some(c_port),
                     obfs: true,
-                    token: ProbeToken([3; 32]),
+                    token: Some(ProbeToken([3; 32])),
                 },
             ],
             &[(
@@ -796,7 +796,7 @@ mod tests {
             public_key: X25519PublicKey::from_bytes(k),
             address,
             obfs: false,
-            token: ProbeToken([k[0]; 32]),
+            token: Some(ProbeToken([k[0]; 32])),
         };
         let relay = Relay::new(
             &[

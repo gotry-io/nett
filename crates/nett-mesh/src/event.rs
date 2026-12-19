@@ -38,7 +38,7 @@ pub enum Event {
     /// A device credential passed verification and is used (design/devices.md section 4).
     DeviceAdded {
         credential_id: CredentialId,
-        gateway: NodeId,
+        relay: NodeId,
     },
     /// A device credential failed verification and is not used. Empty when the credential cannot be
     /// read.
@@ -231,8 +231,8 @@ pub fn log_event(event: &Event) {
         }
         Event::DeviceAdded {
             credential_id,
-            gateway,
-        } => tracing::info!(%credential_id, %gateway, "device credential added"),
+            relay,
+        } => tracing::info!(%credential_id, %relay, "device credential added"),
         Event::DeviceRejected {
             credential_id,
             reason,

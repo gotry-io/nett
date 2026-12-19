@@ -60,7 +60,7 @@ const RESTART_NOTICE_TRANSIT_MS: u64 = 1_000;
 /// then after twice as long each time, up to [`RETRY_MAX`] (design/mesh.md section 15).
 pub(crate) const RETRY_FIRST: Duration = Duration::from_secs(1);
 pub(crate) const RETRY_MAX: Duration = Duration::from_secs(30);
-/// How often a mobile gateway installs its forwarding again: a firewall that started after the mesh
+/// How often a smart gateway installs its forwarding again: a firewall that started after the mesh
 /// process (Docker at boot) may have put a chain that drops forwarded traffic in front of it.
 const FORWARDING_RECHECK: Duration = Duration::from_secs(60);
 /// How often the routes to other members' prefixes are worked out again from this machine's own
@@ -343,7 +343,7 @@ impl<D: DataPlane> Engine<D> {
             return status::Whois {
                 address,
                 kind: status::WhoisKind::Device,
-                node: Some(node_ref(&d.gateway)),
+                node: Some(node_ref(&d.relay)),
                 device: Some(status::DeviceRef {
                     credential: d.credential_id.clone(),
                     name: d.name.clone(),
@@ -406,13 +406,10 @@ impl<D: DataPlane> Engine<D> {
         table
     }
 
-    /// The addresses of the devices that come through this machine: the DNS responder forwards
-    /// their queries (design/names-and-diagnostics.md section 2.1).
+    /// The addresses of the devices linked with this machine: the DNS responder forwards the queries
+    /// of those a rule lets reach it (design/names-and-diagnostics.md section 2.1).
     pub fn device_sources(&self) -> BTreeSet<IpAddr> {
-        self.devices
-            .served_by(&self.node_id)
-            .flat_map(Device::addrs)
-            .collect()
+        self.devices.linked().flat_map(Device::addrs).collect()
     }
 
     pub fn members(&self) -> &MemberSet {
@@ -746,6 +743,7 @@ impl<D: DataPlane> Engine<D> {
                 peer_obfs: (!inline).then(|| desired.peer_obfs_endpoints()),
             },
         );
+        prober.monitor_device_relays(&desired.device_relays);
         // A transport's loopback port nobody uses is guarded, TLS and obfuscated UDP alike
         let peer_obfs = desired.peer_obfs_endpoints().values().filter(|_| !inline);
         self.tls_endpoints = desired
@@ -773,13 +771,20 @@ impl<D: DataPlane> Engine<D> {
                 peer_spec(
                     m,
                     self.routes.of(&m.node_id),
-                    self.devices.served_by(&m.node_id),
                     desired.reachability,
                     endpoint,
                 )
             })
             .collect();
-        peers.extend(self.devices.served_by(&self.node_id).map(device_peer));
+        peers.extend(self.devices.linked().map(|d| {
+            // Where a `dial-only` machine reaches the device before its first handshake; from then
+            // on WireGuard's roaming keeps the relay's address
+            let relay = desired
+                .device_relays
+                .iter()
+                .find(|r| r.relay == d.relay && !self.configured.contains(&d.public_key));
+            device_peer(d, relay.map(|r| r.endpoint))
+        }));
         self.sync_peers(peers, events);
         self.update_routes(Instant::now(), events);
         self.guard_idle_tls(events);
@@ -788,12 +793,7 @@ impl<D: DataPlane> Engine<D> {
     /// When this machine advertises prefixes, installs the smart gateway forwarding rules (design/mesh.md
     /// section 10). On failure, retried on the next desired state.
     fn apply_ingress(&mut self, events: &mut impl EventSink) {
-        let devices = self
-            .devices
-            .served_by(&self.node_id)
-            .flat_map(Device::addrs)
-            .collect();
-        let ingress = IngressSpec::of(self.routes.of(&self.node_id), devices);
+        let ingress = IngressSpec::of(self.routes.of(&self.node_id));
         if self.ingress.as_ref() == Some(&ingress) {
             return;
         }
@@ -845,19 +845,13 @@ impl<D: DataPlane> Engine<D> {
 
     /// The prefixes advertised by other members that this machine routes into the mesh
     /// (design/mesh.md section 10): those an allow rule lets one of its sources reach (its mesh
-    /// addresses, its Edge address, the devices it carries), outside the networks of its own
-    /// interfaces.
+    /// addresses, its Edge address), outside the networks of its own interfaces.
     fn wanted_routes(&self) -> Vec<IpPrefix> {
         let Some(me) = self.members.get(&self.node_id) else {
             return Vec::new();
         };
         let mut sources = mesh_addrs(me);
         sources.extend(edge_addrs(me));
-        sources.extend(
-            self.devices
-                .served_by(&self.node_id)
-                .flat_map(Device::addrs),
-        );
         let mesh: Vec<IpPrefix> = self
             .interface
             .iter()
@@ -901,7 +895,7 @@ impl<D: DataPlane> Engine<D> {
 
     /// Verifies the rule set and installs this machine's filter rules and Edge settings (design/mesh.md
     /// section 12, ADR 0015). When the rules cannot be expanded or fail to install, installs rules that
-    /// reject all new inbound connections instead; returns `false` when even that cannot be installed or
+    /// reject all new connections they decide on instead; returns `false` when even that cannot be installed or
     /// the Edge settings fail, and the caller adds no peers.
     fn apply_access(
         &mut self,
@@ -922,14 +916,20 @@ impl<D: DataPlane> Engine<D> {
                 }
             }
         }
+        let devices: Vec<IpPrefix> = self
+            .devices
+            .all()
+            .flat_map(Device::addrs)
+            .map(IpPrefix::host)
+            .collect();
         let filter = self
             .access
-            .filter(&self.node_id, self.members.members())
+            .filter(&self.node_id, self.members.members(), devices.clone())
             .unwrap_or_else(|e| {
                 events.emit(Event::AccessRulesRejected {
                     reason: e.to_string(),
                 });
-                FilterSpec::deny_all()
+                FilterSpec::deny_all(devices.clone())
             });
         if self.filter.as_ref() == Some(&filter) {
             return true;
@@ -943,7 +943,7 @@ impl<D: DataPlane> Engine<D> {
                 reason: e.to_string(),
             }),
         }
-        let deny = FilterSpec::deny_all();
+        let deny = FilterSpec::deny_all(devices);
         match self.dataplane.apply_filter(&deny) {
             Ok(()) => {
                 self.filter = Some(deny);
@@ -986,8 +986,9 @@ impl<D: DataPlane> Engine<D> {
     }
 
     /// The relay assignment for nett-relay (design/mesh.md section 5.2): members resolved to their mesh
-    /// public keys from the verified admission material; members that are not admitted are left out with
-    /// their links, so the relay forwards only between admitted members (hard rule 4).
+    /// public keys from the verified admission material, and devices to theirs from the verified
+    /// credentials; those that are not admitted are left out with their links, so the relay forwards
+    /// only between admitted members and devices (hard rule 4).
     fn update_relay(&mut self, desired: &DesiredMesh, events: &mut impl EventSink) {
         // This machine's WireGuard is reached on loopback: a peer that reaches the relay, over UDP
         // or TLS, then needs no path to this machine's WireGuard port (section 5.1)
@@ -997,6 +998,14 @@ impl<D: DataPlane> Engine<D> {
             .map(|i| SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), i.listen_port));
         let assignment = desired.relay.as_ref().map(|doc| {
             let key = |id: &NodeId| self.members.get(id).map(|m| m.mesh_public_key);
+            let devices: Vec<(X25519PublicKey, &[NodeId])> = doc
+                .devices
+                .iter()
+                .filter_map(|d| {
+                    let device = self.devices.get(&d.credential)?;
+                    Some((device.public_key, d.links.as_slice()))
+                })
+                .collect();
             RelayAssignment {
                 port: doc.port,
                 tls_port: doc.tls_port,
@@ -1009,15 +1018,24 @@ impl<D: DataPlane> Engine<D> {
                         Some(AssignedMember {
                             public_key: key(&m.node)?,
                             address: if this { own } else { m.address },
-                            token: m.token.clone(),
+                            token: Some(m.token.clone()),
                             obfs: m.obfs.clone().filter(|_| !this),
                         })
                     })
+                    .chain(devices.iter().map(|(public_key, _)| AssignedMember {
+                        public_key: *public_key,
+                        address: None,
+                        token: None,
+                        obfs: None,
+                    }))
                     .collect(),
                 links: doc
                     .links
                     .iter()
                     .filter_map(|[a, b]| Some([key(a)?, key(b)?]))
+                    .chain(devices.iter().flat_map(|(device, links)| {
+                        links.iter().filter_map(|n| Some([*device, key(n)?]))
+                    }))
                     .collect(),
                 obfs: doc.obfs.clone(),
             }
@@ -1317,7 +1335,6 @@ impl<D: DataPlane> Engine<D> {
                         let spec = peer_spec(
                             member,
                             self.routes.of(&switch.peer),
-                            self.devices.served_by(&switch.peer),
                             self.reachability,
                             Some(switch.to.endpoint()),
                         );
@@ -1370,10 +1387,10 @@ impl<D: DataPlane> Engine<D> {
             .retain(|key, _| stats.iter().any(|s| s.public_key == *key));
         for stat in stats {
             let Some(id) = by_key.get(&stat.public_key) else {
-                // A device this machine carries: only its traffic is recorded, for the status
+                // A device linked with this machine: only its traffic is recorded, for the status
                 if self
                     .devices
-                    .served_by(&self.node_id)
+                    .linked()
                     .any(|d| d.public_key == stat.public_key)
                 {
                     let traffic = self.traffic.entry(stat.public_key).or_default();
@@ -1642,13 +1659,17 @@ impl<D: DataPlane> Engine<D> {
         });
         let devices: Vec<status::DeviceStatus> = self
             .devices
-            .served_by(&self.node_id)
+            .linked()
             .map(|d| {
                 let traffic = self.traffic.get(&d.public_key);
                 status::DeviceStatus {
                     credential: d.credential_id.clone(),
                     name: d.name.clone(),
                     mesh: d.addrs().to_vec(),
+                    relay: NodeRef {
+                        id: d.relay.clone(),
+                        name: self.names.get(&d.relay).cloned(),
+                    },
                     endpoint: traffic.and_then(|t| t.endpoint),
                     last_handshake: traffic
                         .and_then(|t| t.last_handshake)
@@ -1658,16 +1679,12 @@ impl<D: DataPlane> Engine<D> {
                 }
             })
             .collect();
-        let gateway = (!devices.is_empty()).then(|| status::GatewayStatus {
-            ipv6_forwarding: self.dataplane.ipv6_forwarding(),
-            devices,
-        });
         StatusDoc {
             v: status::VERSION,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             node,
             relay,
-            gateway,
+            devices,
             config: ConfigStatus {
                 applied_at: self.applied_at.map(|t| status::wall_time(now, wall, t)),
                 access_rules_version: self.access.version(),
@@ -1761,21 +1778,19 @@ fn handshake_since(last_handshake: Option<SystemTime>, rehandshaked_ms: Option<u
     matches!((done_ms, rehandshaked_ms), (Some(done), Some(at)) if done >= at)
 }
 
-fn peer_spec<'a>(
+fn peer_spec(
     member: &Member,
     routes: &[IpPrefix],
-    devices: impl Iterator<Item = &'a Device>,
     own: Reachability,
     endpoint: Option<SocketAddr>,
 ) -> PeerSpec {
-    // The mesh address, the Edge address when there is an `edge` role, the addresses of the devices it
-    // carries as a mobile gateway, and the prefixes it advertises (design/mesh.md section 4)
+    // The mesh address, the Edge address when there is an `edge` role, and the prefixes it advertises
+    // (design/mesh.md section 4)
     let edge = member.edge.iter().map(|e| e.addresses);
     PeerSpec {
         public_key: member.mesh_public_key,
         allowed_ips: std::iter::once(member.addresses)
             .chain(edge)
-            .chain(devices.map(|d| d.addresses))
             .flat_map(|a| [IpAddr::V4(a.ipv4), IpAddr::V6(a.ipv6)])
             .map(IpPrefix::host)
             .chain(routes.iter().copied())
@@ -1785,14 +1800,13 @@ fn peer_spec<'a>(
     }
 }
 
-/// A device this machine carries as a mobile gateway (design/devices.md section 6): the device connects,
-/// and WireGuard keeps the address it connects from; it is not a member, so it gets no keepalive and
-/// the path layer leaves it alone.
-fn device_peer(device: &Device) -> PeerSpec {
+/// A device linked with this machine (design/devices.md section 6): WireGuard keeps the address its
+/// packets come from; it is not a member, so it gets no keepalive and the path layer leaves it alone.
+fn device_peer(device: &Device, endpoint: Option<SocketAddr>) -> PeerSpec {
     PeerSpec {
         public_key: device.public_key,
         allowed_ips: device.addrs().into_iter().map(IpPrefix::host).collect(),
-        endpoint: None,
+        endpoint,
         persistent_keepalive: None,
     }
 }
@@ -1838,59 +1852,166 @@ mod tests {
             .collect()
     }
 
+    /// A device is a WireGuard peer of the machines its links name, and of no other: no machine
+    /// decrypts its traffic for another, and no member's peer carries its addresses (ADR 0008)
     #[test]
-    fn a_gateway_carries_its_devices_and_others_route_them_to_it() {
-        let mesh = Mesh::new(&[1, 2]);
-        let mut doc = mesh.desired(1, vec![mesh.gateway_material(1, 1), mesh.material(2, 1)]);
-        doc.devices = vec![mesh.device(9, 1)];
+    fn a_linked_device_is_a_peer_of_its_own() {
+        let mesh = Mesh::new(&[1, 2, 3]);
+        let materials = || {
+            vec![
+                mesh.gateway_material(1, 1),
+                mesh.material(2, 1),
+                mesh.material(3, 1),
+            ]
+        };
         let device = crate::testutil::device_addresses(9);
-        let device_v4 = IpPrefix::host(IpAddr::V4(device.ipv4));
+        let hosts = [
+            IpPrefix::host(IpAddr::V4(device.ipv4)),
+            IpPrefix::host(IpAddr::V6(device.ipv6)),
+        ];
+        let peers_of = |me: u8, linked: bool| {
+            let mut doc = mesh.desired(me, materials());
+            doc.devices = vec![if linked {
+                mesh.linked_device(9, 1)
+            } else {
+                mesh.device(9, 1)
+            }];
+            let mut e = engine(me);
+            e.apply(&validated(doc), &mut VecSink::default())
+                .expect("accepted");
+            let calls = &e.dataplane.calls;
+            let filter_at = calls.iter().position(|c| *c == "apply_filter");
+            let peers_at = calls.iter().position(|c| *c == "sync_peers");
+            assert!(filter_at < peers_at, "{calls:?}");
+            assert!(e.dataplane.ingress.is_none(), "nothing is forwarded for it");
+            // A device filters nothing, so this machine applies the rules to what it opens to one
+            let filter = e.dataplane.filter.clone().expect("filter");
+            assert_eq!(filter.devices, hosts);
+            assert_eq!(
+                e.whois(IpAddr::V4(device.ipv4)).kind,
+                status::WhoisKind::Device
+            );
+            assert_eq!(e.device_sources().is_empty(), !linked);
+            e.dataplane.peers.clone().expect("peers")
+        };
+        let is_device = |p: &&PeerSpec| p.public_key == crate::testutil::device_key(9);
+        // The relay's machine, and another one
+        for me in [1, 2] {
+            let peers = peers_of(me, true);
+            assert_eq!(peers.len(), 3);
+            let peer = peers.iter().find(is_device).expect("device peer");
+            assert_eq!(peer.allowed_ips, hosts);
+            assert_eq!((peer.endpoint, peer.persistent_keepalive), (None, None));
+            assert!(
+                peers
+                    .iter()
+                    .filter(|p| !is_device(p))
+                    .all(|p| hosts.iter().all(|h| !p.allowed_ips.contains(h)))
+            );
+        }
+        // A machine not linked with it has no peer for it
+        let peers = peers_of(3, false);
+        assert_eq!(peers.len(), 2);
+        assert!(!peers.iter().any(|p| is_device(&p)));
+        assert!(
+            peers
+                .iter()
+                .all(|p| hosts.iter().all(|h| !p.allowed_ips.contains(h)))
+        );
+    }
 
-        // The gateway: the device is a peer with its own addresses and no endpoint, after the filter
-        // rules, and the forwarding rules carry its addresses
-        let mut gateway = engine(1);
-        gateway
-            .apply(&validated(doc.clone()), &mut VecSink::default())
+    /// Nothing dials a `dial-only` machine, so it probes the relay of the devices linked with it, and
+    /// starts with that relay as their endpoint; afterwards WireGuard's roaming keeps the endpoint
+    /// (design/devices.md sections 6 and 7)
+    #[test]
+    fn a_dial_only_machine_reaches_its_devices_through_their_relay() {
+        use crate::config::{DeviceRelayDoc, ProbeToken};
+        let mesh = Mesh::new(&[1, 2]);
+        let relay: SocketAddr = "192.0.2.1:41822".parse().expect("addr");
+        let mut doc = mesh.desired(2, vec![mesh.material(1, 1), mesh.material(2, 1)]);
+        doc.devices = vec![mesh.linked_device(9, 1)];
+        doc.device_relays = vec![DeviceRelayDoc {
+            relay: node_id(1),
+            endpoint: relay,
+            token: ProbeToken([7; 32]),
+        }];
+        let mut e = engine(2);
+        let mut events = VecSink::default();
+        e.apply(&validated(doc.clone()), &mut events)
             .expect("accepted");
-        let peers = gateway.dataplane.peers.as_ref().expect("peers");
-        let peer = peers
+        let endpoint = |e: &Engine<FakeDataPlane>| {
+            let peers = e.dataplane.peers.as_ref().expect("peers");
+            peers
+                .iter()
+                .find(|p| p.public_key == crate::testutil::device_key(9))
+                .expect("device peer")
+                .endpoint
+        };
+        assert_eq!(endpoint(&e), Some(relay));
+        let out = e.tick(Instant::now(), 0, &mut events);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Outgoing::WgPort { to, .. } if *to == relay)),
+            "the relay is probed from the WireGuard port"
+        );
+        // Applied again, the endpoint is left to WireGuard
+        e.apply(&validated(doc), &mut events).expect("accepted");
+        assert_eq!(endpoint(&e), None);
+    }
+
+    /// The relay gets the keys of the devices whose credentials this machine verified, without a
+    /// probe token or address; a link of one it did not verify goes with it (hard rule 4)
+    #[test]
+    fn the_relay_assignment_names_only_verified_devices() {
+        use crate::config::{ProbeToken, RelayDeviceDoc, RelayDoc, RelayMemberDoc};
+        use crate::testutil::{credential_id, device_key};
+        let mesh = Mesh::new(&[1, 2]);
+        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
+        doc.devices = vec![mesh.linked_device(9, 1), mesh.forged_device(10, 1)];
+        let device = |n: u8| RelayDeviceDoc {
+            credential: credential_id(n),
+            links: vec![node_id(1), node_id(2)],
+        };
+        doc.relay = Some(RelayDoc {
+            port: 41822,
+            tls_port: None,
+            proxied: None,
+            members: [1, 2]
+                .map(|n| RelayMemberDoc {
+                    node: node_id(n),
+                    address: None,
+                    token: ProbeToken([n; 32]),
+                    obfs: None,
+                })
+                .into(),
+            links: vec![[node_id(1), node_id(2)]],
+            devices: vec![device(9), device(10)],
+            obfs: None,
+        });
+        let mut e = engine(1);
+        e.apply(&validated(doc), &mut VecSink::default())
+            .expect("accepted");
+        let assignment = e.relay_assignment().expect("this machine relays");
+        let devices: Vec<_> = assignment
+            .members
             .iter()
-            .find(|p| p.public_key == crate::testutil::device_key(9))
-            .expect("device peer");
-        assert!(peer.allowed_ips.contains(&device_v4));
-        assert_eq!(peer.endpoint, None);
-        assert_eq!(peer.persistent_keepalive, None);
-        let ingress = gateway.dataplane.ingress.as_ref().expect("ingress");
-        assert!(ingress.carries_devices());
-        assert!(ingress.devices.contains(&IpAddr::V4(device.ipv4)));
-        assert!(!ingress.advertises());
-        let calls = &gateway.dataplane.calls;
-        let filter_at = calls.iter().position(|c| *c == "apply_filter");
-        let peers_at = calls.iter().position(|c| *c == "sync_peers");
-        assert!(filter_at < peers_at, "{calls:?}");
-
-        // Another member: the device's addresses are on the gateway's peer, and there is no device peer
-        let mut doc2 = doc;
-        doc2.node_id = node_id(2);
-        doc2.paths = mesh.desired(2, vec![]).paths;
-        let mut member = engine(2);
-        member
-            .apply(&validated(doc2), &mut VecSink::default())
-            .expect("accepted");
-        let peers = member.dataplane.peers.as_ref().expect("peers");
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].public_key, mesh_key(1));
-        assert!(peers[0].allowed_ips.contains(&device_v4));
-        assert!(member.dataplane.ingress.is_none());
+            .filter(|m| m.token.is_none())
+            .map(|m| (m.public_key, m.address))
+            .collect();
+        assert_eq!(devices, [(device_key(9), None)]);
         assert_eq!(
-            member.whois(IpAddr::V4(device.ipv4)).kind,
-            status::WhoisKind::Device
+            assignment.links,
+            [
+                [mesh_key(1), mesh_key(2)],
+                [device_key(9), mesh_key(1)],
+                [device_key(9), mesh_key(2)],
+            ]
         );
     }
 
     /// Devices and aliases resolve only to what this machine verified, and an alias never hides a
-    /// member or a device (design/names-and-diagnostics.md section 2); the gateway forwards for its
-    /// own devices only (section 2.1)
+    /// member or a device (design/names-and-diagnostics.md section 2); a machine forwards the queries
+    /// of the devices linked with it only (section 2.1)
     #[test]
     fn devices_and_aliases_resolve_to_what_was_verified() {
         use crate::config::AliasTarget;
@@ -1899,13 +2020,13 @@ mod tests {
         let mut doc = mesh.desired(
             1,
             vec![
-                mesh.gateway_material(1, 1),
+                mesh.material(1, 1),
                 mesh.router_material(2, 1),
                 mesh.material(3, 1),
             ],
         );
         doc.advertised_routes = vec![mesh.sign(&mesh.routes_doc(2, 1, &["192.0.2.0/24"]))];
-        doc.devices = vec![mesh.device(20, 1)];
+        doc.devices = vec![mesh.linked_device(20, 1)];
         let alias = |n: &str| -> NodeName { n.parse().expect("name") };
         doc.aliases = [
             (alias("grafana"), AliasTarget::Node(node_id(2))),
@@ -1922,17 +2043,13 @@ mod tests {
             (alias("device-20"), AliasTarget::Node(node_id(3))),
         ]
         .into();
-        let mut gateway = engine(1);
-        gateway
+        let mut linked = engine(1);
+        linked
             .apply(&validated(doc.clone()), &mut VecSink::default())
             .expect("accepted");
-        let names = gateway.name_table();
+        let names = linked.name_table();
         let addrs = |n: u8| {
-            let m = gateway
-                .members()
-                .get(&node_id(n))
-                .expect("member")
-                .addresses;
+            let m = linked.members().get(&node_id(n)).expect("member").addresses;
             Addrs::both(m.ipv4, m.ipv6)
         };
         let device = crate::testutil::device_addresses(20);
@@ -1954,25 +2071,26 @@ mod tests {
             "the device keeps its name"
         );
         assert_eq!(
-            gateway.device_sources(),
+            linked.device_sources(),
             [IpAddr::V4(device.ipv4), IpAddr::V6(device.ipv6)].into()
         );
 
         let mut other = doc;
         other.node_id = node_id(3);
+        other.devices = vec![mesh.device(20, 1)];
         let mut member = engine(3);
         member
             .apply(&validated(other), &mut VecSink::default())
             .expect("accepted");
-        assert!(member.device_sources().is_empty(), "not its devices");
+        assert!(member.device_sources().is_empty(), "not linked with it");
         assert_eq!(member.name_table().get("grafana"), Some(&addrs(2)));
     }
 
     #[test]
     fn a_gateway_whose_forwarding_breaks_lists_it_until_a_retry_succeeds() {
         let mesh = Mesh::new(&[1, 2]);
-        let mut doc = mesh.desired(1, vec![mesh.gateway_material(1, 1), mesh.material(2, 1)]);
-        doc.devices = vec![mesh.device(9, 1)];
+        let mut doc = mesh.desired(1, vec![mesh.router_material(1, 1), mesh.material(2, 1)]);
+        doc.advertised_routes = vec![mesh.sign(&mesh.routes_doc(1, 1, &["192.0.2.0/24"]))];
         let mut e = engine(1);
         let mut events = VecSink::default();
         e.apply(&validated(doc), &mut events).expect("accepted");
@@ -2048,7 +2166,7 @@ mod tests {
     #[test]
     fn a_revoked_credential_stays_revoked_after_a_restart() {
         let mesh = Mesh::new(&[1, 2]);
-        let mut doc = mesh.desired(1, vec![mesh.gateway_material(1, 1), mesh.material(2, 1)]);
+        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
         doc.revocations = vec![nett_trust::revocation::Revocation::DeviceCredential {
             credential_id: crate::testutil::credential_id(9),
         }];
@@ -2059,7 +2177,7 @@ mod tests {
         // Restarted, and given the credential without the revocation: it is still refused
         let mut e = engine(1).with_trust_store(TrustStore::open(Box::new(backend)));
         doc.revocations.clear();
-        doc.devices = vec![mesh.device(9, 1)];
+        doc.devices = vec![mesh.linked_device(9, 1)];
         let mut events = VecSink::default();
         e.apply(&validated(doc), &mut events).expect("accepted");
         assert!(
@@ -2159,6 +2277,7 @@ mod tests {
                 })
                 .into(),
             links: vec![[node_id(1), node_id(2)]],
+            devices: vec![],
             obfs: None,
         });
         let mut events = VecSink::default();
@@ -2250,7 +2369,7 @@ mod tests {
         let mut events = VecSink::default();
         let doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
         e.apply(&validated(doc), &mut events).expect("accepted");
-        assert_eq!(e.dataplane.filter, Some(FilterSpec::deny_all()));
+        assert_eq!(e.dataplane.filter, Some(FilterSpec::deny_all(vec![])));
         assert_eq!(peer_keys(&e), [2]);
         assert!(
             events
@@ -2487,7 +2606,7 @@ mod tests {
     /// Every member installed a route for every advertised prefix, also one no rule let it reach:
     /// its traffic to that prefix, which went over its LAN before, went into the mesh and was
     /// dropped at the gateway. A member routes a prefix when an allow rule names one of its sources:
-    /// its mesh addresses, its Edge address, the devices it carries (design/mesh.md section 10)
+    /// its mesh addresses, its Edge address (design/mesh.md section 10)
     #[test]
     fn a_member_routes_only_the_prefixes_its_rules_let_it_reach() {
         let mesh = Mesh::new(&[1, 2, 3, 4, 5]);
@@ -2495,7 +2614,7 @@ mod tests {
             mesh.material(1, 1),
             mesh.router_material(2, 1),
             mesh.material(3, 1),
-            mesh.gateway_material(4, 1),
+            mesh.material(4, 1),
             mesh.edge_material(5, 1),
         ];
         let (lan, host, other): (IpPrefix, IpPrefix, IpPrefix) = (
@@ -2507,7 +2626,7 @@ mod tests {
             let mut d = mesh.desired(me, members.clone());
             d.advertised_routes =
                 vec![mesh.sign(&mesh.routes_doc(2, 1, &["192.0.2.0/24", "198.51.100.10/32"]))];
-            d.devices = vec![mesh.device(9, 4)];
+            d.devices = vec![mesh.linked_device(9, 4)];
             d.access_rules = Some(mesh.sign(&mesh.rules_doc(
                 1,
                 vec![
@@ -2539,7 +2658,11 @@ mod tests {
         };
         assert_eq!(routes(1), [lan], "its mesh address reaches {host}");
         assert_eq!(routes(3), [], "no rule names the prefixes");
-        assert_eq!(routes(4), [other], "the device it carries reaches it");
+        assert_eq!(
+            routes(4),
+            [],
+            "a rule for a device linked with it is not its own"
+        );
         assert_eq!(routes(5), [other], "its Edge address reaches it");
     }
 
@@ -3412,6 +3535,7 @@ mod tests {
                 })
                 .into(),
             links: vec![[node_id(1), node_id(2)]],
+            devices: vec![],
             obfs: None,
         });
         e.apply(&validated(doc), &mut events).expect("accepted");

@@ -9,14 +9,14 @@ use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_core::transport::TlsCheck;
 use nett_mesh::config::{
-    Candidate, DesiredMesh, DesiredMeshDoc, DeviceDoc, ObfsPortDoc, ObfsSecret, PathDoc,
-    ProbeToken, Reachability, RelayDoc, RelayMemberDoc,
+    Candidate, DesiredMesh, DesiredMeshDoc, DeviceDoc, DeviceRelayDoc, ObfsPortDoc, ObfsSecret,
+    PathDoc, ProbeToken, Reachability, RelayDeviceDoc, RelayDoc, RelayMemberDoc,
 };
 use nett_mesh::path::is_decider;
 use nett_trust::revocation::Revocation;
 
 use crate::SiteError;
-use crate::state::{Machine, RelayKey, RelayRole, Selector, State};
+use crate::state::{Device, Machine, RelayKey, RelayRole, Selector, State};
 
 /// Most candidate paths of one connection besides its LAN direct paths (design/mesh.md section 6).
 pub const MAX_CANDIDATES: usize = 6;
@@ -24,11 +24,10 @@ pub const MAX_CANDIDATES: usize = 6;
 /// A pair of machines that need a connection, sorted by node ID.
 pub type Pair = (NodeId, NodeId);
 
-/// Which machines get connections: every pair involved in an access rule, a device counting as its
-/// gateway, plus every `dial-only` member with all `public` members (to determine NAT type and mapped
-/// address, and as redundancy on failure, design/mesh.md section 6.1, architecture.md section 12.3).
-/// A gateway that carries devices reaching every machine connects to every machine
-/// (design/devices.md section 7).
+/// Which machines get connections: every pair involved in an access rule, plus every `dial-only`
+/// member with all `public` members (to determine NAT type and mapped address, and as redundancy on
+/// failure, design/mesh.md section 6.1, architecture.md section 12.3). Devices have links of their
+/// own ([`device_links`]).
 pub fn connections(state: &State) -> BTreeSet<Pair> {
     let mut pairs = BTreeSet::new();
     let mut add = |a: &NodeId, b: &NodeId| {
@@ -40,22 +39,11 @@ pub fn connections(state: &State) -> BTreeSet<Pair> {
             });
         }
     };
-    let node = |s: &Selector| match s {
-        Selector::Machine(m) => Some(m.node.clone()),
-        Selector::Device(d) => state
-            .device_by_id(&d.device)
-            .map(|(_, d)| d.gateway.clone()),
-    };
     for rule in state.rules.values() {
-        for f in rule.from.iter().filter_map(node) {
-            for t in rule.to.iter().filter_map(node) {
-                add(&f, &t);
+        for (f, _) in rule.from.iter().filter_map(Selector::node) {
+            for (t, _) in rule.to.iter().filter_map(Selector::node) {
+                add(f, t);
             }
-        }
-    }
-    for d in state.devices.values().filter(|d| !d.limited) {
-        for m in state.machines.values() {
-            add(&d.gateway, &m.node_id);
         }
     }
     let public: Vec<&Machine> = state
@@ -73,6 +61,43 @@ pub fn connections(state: &State) -> BTreeSet<Pair> {
         }
     }
     pairs
+}
+
+/// The machines a device is linked with (design/devices.md section 6): the one whose relay it uses,
+/// and every machine a rule names together with it, in either direction.
+pub fn device_links(state: &State, device: &Device) -> BTreeSet<NodeId> {
+    let names = |side: &[Selector]| side.iter().any(|s| s.device() == Some(&device.device_id));
+    let mut links = BTreeSet::from([device.relay.clone()]);
+    for rule in state.rules.values() {
+        for (side, other) in [(&rule.from, &rule.to), (&rule.to, &rule.from)] {
+            if names(side) {
+                links.extend(
+                    other
+                        .iter()
+                        .filter_map(Selector::node)
+                        .map(|(n, _)| n.clone()),
+                );
+            }
+        }
+    }
+    links
+}
+
+/// Where a device reaches the relay it uses, and a machine linked with one probes it: the relay's
+/// plain UDP port at its machine's public address, IPv4 when there is one. `None` while the address
+/// is not known or the machine runs no relay.
+pub fn device_endpoint(relay: &Machine) -> Option<SocketAddr> {
+    Some(SocketAddr::new(
+        public_ip(relay)?,
+        relay.relay.as_ref()?.port,
+    ))
+}
+
+/// The public address others use where one is enough: IPv4, or IPv6 without one.
+fn public_ip(m: &Machine) -> Option<IpAddr> {
+    m.public_ipv4()
+        .map(IpAddr::V4)
+        .or_else(|| m.public_ipv6().map(IpAddr::V6))
 }
 
 /// Candidate paths from this machine to a peer (design/site.md section 6): the LAN paths, then
@@ -171,11 +196,7 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
         .filter(|r| r.node_id != a.node_id && r.node_id != b.node_id && r.policy.is_some())
         .filter_map(|r| {
             let role = r.relay.as_ref()?;
-            let ip = r
-                .public_ipv4()
-                .map(IpAddr::V4)
-                .or_else(|| r.public_ipv6().map(IpAddr::V6))?;
-            Some((r, ip, role))
+            Some((r, public_ip(r)?, role))
         })
         .collect();
     relays.sort_by(|x, y| x.0.node_id.cmp(&y.0.node_id));
@@ -192,13 +213,7 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
         let relay = state
             .by_id(&host.node_id)
             .filter(|_| decides)
-            .and_then(|r| {
-                let ip = r
-                    .public_ipv4()
-                    .map(IpAddr::V4)
-                    .or_else(|| r.public_ipv6().map(IpAddr::V6))?;
-                Some((r, ip, r.relay.as_ref()?))
-            });
+            .and_then(|r| Some((r, public_ip(r)?, r.relay.as_ref()?)));
         let ways: Vec<RelayPath> = relay
             .into_iter()
             .flat_map(|(r, ip, role)| {
@@ -308,8 +323,9 @@ fn token(key: &RelayKey, relay: &NodeId, member: &NodeId) -> ProbeToken {
     ProbeToken(out)
 }
 
-/// The relay section of a machine that runs a relay: the connections that list it, and their ends
-/// (design/mesh.md section 5.2).
+/// The relay section of a machine that runs a relay: the connections that list it and their ends
+/// (design/mesh.md section 5.2), and the devices that use it with the machines each is linked with
+/// (design/devices.md section 7).
 fn relay_doc(state: &State, me: &Machine) -> Option<RelayDoc> {
     let role = me.relay.as_ref()?;
     let key = state.relay_key.as_ref()?;
@@ -328,16 +344,26 @@ fn relay_doc(state: &State, me: &Machine) -> Option<RelayDoc> {
             links.push([a, b]);
         }
     }
+    let devices: Vec<RelayDeviceDoc> = state
+        .devices
+        .values()
+        .filter(|d| d.relay == me.node_id && d.credential.signed.is_some())
+        .map(|d| RelayDeviceDoc {
+            credential: d.credential.id.clone(),
+            links: device_links(state, d)
+                .into_iter()
+                .filter(|n| state.by_id(n).is_some_and(|m| m.policy.is_some()))
+                .collect(),
+        })
+        .collect();
+    ends.extend(devices.iter().flat_map(|d| d.links.iter().cloned()));
     let members = ends
         .into_iter()
         .filter_map(|id| {
             let m = state.by_id(&id)?;
-            let address = m.listen_port(state.listen_port).and_then(|port| {
-                m.public_ipv4()
-                    .map(IpAddr::V4)
-                    .or_else(|| m.public_ipv6().map(IpAddr::V6))
-                    .map(|ip| SocketAddr::new(ip, port))
-            });
+            let address = m
+                .listen_port(state.listen_port)
+                .and_then(|port| Some(SocketAddr::new(public_ip(m)?, port)));
             // A relay that offers obfuscated UDP reaches a member's own obfuscated port, so neither
             // leg through it is plain (design/obfuscation.md section 2)
             let obfs = own_obfs(state, m).filter(|_| role.obfs_port.is_some());
@@ -363,8 +389,36 @@ fn relay_doc(state: &State, me: &Machine) -> Option<RelayDoc> {
         proxied: me.relay_proxied(),
         members,
         links,
+        devices,
         obfs,
     })
+}
+
+/// The relays a `dial-only` machine probes for the devices linked with it, so that each relay knows
+/// where the machine is (design/devices.md section 7).
+fn device_relays(state: &State, me: &Machine) -> Vec<DeviceRelayDoc> {
+    let Some(key) = &state.relay_key else {
+        return Vec::new();
+    };
+    if me.reachability != Reachability::DialOnly {
+        return Vec::new();
+    }
+    let relays: BTreeSet<&NodeId> = state
+        .devices
+        .values()
+        .filter(|d| device_links(state, d).contains(&me.node_id))
+        .map(|d| &d.relay)
+        .collect();
+    relays
+        .into_iter()
+        .filter_map(|relay| {
+            Some(DeviceRelayDoc {
+                relay: relay.clone(),
+                endpoint: device_endpoint(state.by_id(relay)?)?,
+                token: token(key, relay, &me.node_id),
+            })
+        })
+        .collect()
 }
 
 /// The machine's own obfuscated port, with its key and the site's padding range (ADR 0031).
@@ -424,10 +478,7 @@ fn direct_obfs(state: &State, me: &Machine, peer: &Machine) -> Option<Candidate>
     ) {
         return None;
     }
-    let ip = peer
-        .public_ipv4()
-        .map(IpAddr::V4)
-        .or_else(|| peer.public_ipv6().map(IpAddr::V6))?;
+    let ip = public_ip(peer)?;
     Some(Candidate::DirectObfs {
         endpoint: SocketAddr::new(ip, port),
         key: obfs_key(
@@ -536,11 +587,13 @@ pub fn desired(state: &State, name: &NodeName) -> Result<Option<DesiredMeshDoc>,
             .filter_map(|(name, d)| {
                 Some(DeviceDoc {
                     credential: d.credential.signed.clone()?,
-                    gateway: d.gateway.clone(),
+                    relay: d.relay.clone(),
+                    linked: device_links(state, d).contains(&me.node_id),
                     name: Some(name.clone()),
                 })
             })
             .collect(),
+        device_relays: device_relays(state, me),
         names,
         aliases: state.aliases.clone(),
         relay: relay_doc(state, me),

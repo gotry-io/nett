@@ -3,13 +3,14 @@
 //! members added or removed; widened items are marked with `+`, narrowed items with `-`, other
 //! changes with `~`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_mesh::config::{AliasTarget, Reachability};
 use nett_mesh::dns::SUFFIX;
-use nett_trust::payload::{PortRange, Protocol, ServedPort};
+use nett_trust::payload::{Payload, PortRange, Protocol, Role, ServedPort};
 
 use crate::compose::{Pair, connections, relay_paths};
 use crate::state::{Learned, Machine, Part, Rule, Selector, State};
@@ -139,11 +140,11 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
         }
     }
     for (name, m) in &new.machines {
-        let (was, is) = (old.is_gateway(&m.node_id), new.is_gateway(&m.node_id));
-        if is && !was {
-            lines.push(format!("~ {name}: mobile gateway for devices"));
-        } else if was && !is {
-            lines.push(format!("~ {name}: no longer a mobile gateway"));
+        let before = old.machines.get(name);
+        if before.is_some_and(had_gateway_role) && !had_gateway_role(m) {
+            lines.push(format!(
+                "- {name}: the gateway role, with which it sent from the addresses of devices"
+            ));
         }
     }
     for (name, d) in &new.devices {
@@ -152,12 +153,11 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
             .get(name)
             .is_none_or(|o| o.device_id != d.device_id)
         {
-            let gateway = new
-                .name_of(&d.gateway)
-                .map_or_else(|| d.gateway.to_string(), ToString::to_string);
-            let access = if d.limited { ", limited" } else { "" };
+            let relay = new
+                .name_of(&d.relay)
+                .map_or_else(|| d.relay.to_string(), ToString::to_string);
             lines.push(format!(
-                "+ {name} (device{access}), {}, through {gateway}",
+                "+ {name} (device), {}, through the relay on {relay}",
                 d.credential.addresses.ipv4
             ));
         }
@@ -196,26 +196,10 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
         }
     }
 
+    let version = |s: &State| s.access_rules.as_ref().map(|r| r.version);
     let mut rules = Vec::new();
-    // Devices that are not limited reach every machine through one expanded rule (design/devices.md
-    // section 5): list who joins or leaves it
-    let own = |s: &State| -> BTreeMap<NodeName, String> {
-        s.devices
-            .iter()
-            .filter(|(_, d)| !d.limited)
-            .map(|(n, d)| (n.clone(), d.credential.addresses.ipv4.to_string()))
-            .collect()
-    };
-    let (own_old, own_new) = (own(old), own(new));
-    for (name, address) in &own_new {
-        if !own_old.contains_key(name) {
-            rules.push(format!(
-                "  + {name} ({address}) -> every machine and route  all ports"
-            ));
-        }
-    }
-    for (name, address) in &own_old {
-        if !own_new.contains_key(name) {
+    if version(old) != version(new) {
+        for (name, address) in devices_allowed_everywhere(old) {
             rules.push(format!(
                 "  - {name} ({address}) -> every machine and route  all ports"
             ));
@@ -233,7 +217,6 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
             rules.push(format!("  - {id}  {}", rule_text(old, o)));
         }
     }
-    let version = |s: &State| s.access_rules.as_ref().map(|r| r.version);
     if !rules.is_empty() || version(old) != version(new) {
         lines.push(match (version(old), version(new)) {
             (Some(a), Some(b)) if a != b => format!("Access rules v{a} -> v{b}:"),
@@ -273,6 +256,44 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
     lines
 }
 
+/// Whether the machine's signed node policy has the role a release up to 0.15 gave the machine that
+/// carried devices (design/devices.md section 9).
+fn had_gateway_role(m: &Machine) -> bool {
+    m.policy
+        .as_ref()
+        .and_then(|p| Payload::parse(&p.material.policy.payload).ok())
+        .is_some_and(|p| {
+            p.node_policy(&m.node_id)
+                .is_some_and(|(_, policy)| policy.has_role(Role::Gateway))
+        })
+}
+
+/// The devices that the signed access rules of `state` let reach every machine, with their address: a
+/// release up to 0.15 signed that ahead of the site's own rules (design/devices.md section 9).
+fn devices_allowed_everywhere(state: &State) -> Vec<(&NodeName, Ipv4Addr)> {
+    let Some(signed) = state
+        .access_rules
+        .as_ref()
+        .and_then(|r| Payload::parse(&r.signed.payload).ok())
+    else {
+        return Vec::new();
+    };
+    let rules = signed
+        .access_rule_set()
+        .map_or(&[][..], |(_, set)| set.rules.as_slice());
+    let extra = &rules[..rules.len().saturating_sub(state.rules.len())];
+    state
+        .devices
+        .iter()
+        .map(|(name, d)| (name, d.credential.addresses.ipv4))
+        .filter(|(_, ip)| {
+            extra
+                .iter()
+                .any(|r| r.from.iter().any(|p| p.contains((*ip).into())))
+        })
+        .collect()
+}
+
 /// A machine's served ports changed (ADR 0028): what it serves now, and who reaches each port it
 /// newly serves, since every one of them gets the trust the service gives to `127.0.0.1`.
 fn serve_lines(state: &State, name: &NodeName, old: &[ServedPort], m: &Machine) -> Vec<String> {
@@ -297,13 +318,13 @@ fn serve_lines(state: &State, name: &NodeName, old: &[ServedPort], m: &Machine) 
     lines
 }
 
-/// Who reaches a port a machine serves: the rules that allow it, and the devices that reach every
-/// machine (design/devices.md section 5), for example `edge-vps.edge (r4) and the devices`.
+/// Who reaches a port a machine serves: the rules that allow it, for example `edge-vps.edge (r4) and
+/// phone (r7)`.
 pub fn reached_by(state: &State, m: &Machine, port: ServedPort) -> String {
     let covers = |ports: &[PortRange]| {
         ports.is_empty() || ports.iter().any(|r| r.contains(Protocol::Tcp, port.port))
     };
-    let mut who: Vec<String> = state
+    let who: Vec<String> = state
         .rules
         .iter()
         .filter(|(_, r)| {
@@ -317,9 +338,6 @@ pub fn reached_by(state: &State, m: &Machine, port: ServedPort) -> String {
             format!("{} ({id})", from.join(", "))
         })
         .collect();
-    if state.devices.values().any(|d| !d.limited) {
-        who.push("the devices".to_owned());
-    }
     let name = state
         .name_of(&m.node_id)
         .map_or_else(|| m.node_id.to_string(), ToString::to_string);

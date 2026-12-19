@@ -67,7 +67,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - A relay keeps a `public` member at the address its assignment gives and moves it, with the sessions that went there, only when the assignment does; a handshake the member starts through the relay from another socket says where that session goes, not where the other members reach it. It restores a saved binding only for a member whose address it learns and while the assignment still gives the address it gave when saved, obfuscated addresses as UDP ones; the relay's own machine stays on loopback over saved and learned bindings (mesh.md sections 5.1 and 5.2);
 - On Linux, the probes on the WireGuard port move with the port when it changes (mesh.md section 5.4);
-- A desired state whose application hit a data plane failure is applied again, after 1 second and then twice as long each time up to 30 seconds, until it succeeds; the probe sockets and the DNS responder follow an interface that comes up later, and are retried the same way, as is a failure the mobile gateway's periodic check of its forwarding finds (mesh.md section 15, devices.md section 6);
+- A desired state whose application hit a data plane failure is applied again, after 1 second and then twice as long each time up to 30 seconds, until it succeeds; the probe sockets and the DNS responder follow an interface that comes up later, and are retried the same way, as is a failure a smart gateway's periodic check of its forwarding finds (mesh.md sections 10.1 and 15);
 - After an upgrade settles, and after `sudo nett install` brings a new program, the relay restarts on it, once; after an upgrade the nett service rewrites a unit or launchd configuration that differs from its program's, starts again with its own changed unit on Linux, and launchd reads the rewritten configuration when it next loads the service. The relay moves to a unit an upgrade rewrote in that same restart once the version has settled, and to one that differs outside an upgrade at once (release.md sections 4 and 7);
 - A transport's loopback port that failed to open is opened again with backoff, without waiting for a configuration change, on the TLS and the obfuscated transport alike (mesh.md section 5.3);
 - A record of a blocked endpoint ends once no candidate leads to that endpoint, so a peer that moved to another address or port is tried there (obfuscation.md section 5);
@@ -78,7 +78,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett site status` lists the problems of a machine that applied the latest push from the status it reports every 15 seconds, not from the reason it gave when applying, which describes that moment only (hub.md section 3.4);
 - launchd keeps the configuration it loaded: `sudo nett install` compares the fingerprint the loaded service carries with the current configuration, not the file, which the service itself rewrites after an upgrade (release.md section 7);
 - On Linux the data plane follows the desired state: the daemon starts on the userspace data plane when the desired state it starts from gives the machine an obfuscated port and on kernel WireGuard otherwise, and an accepted desired state that needs the other one is saved and the daemon exits to start on it; the userspace data plane takes over the interface and probe copy rules kernel WireGuard left (userspace.md section 4.2);
-- The DNS responder judges each query by the names and the devices in effect once the query has arrived, also among the queries it reads in one batch: a device's query sent after its gateway learned the device is forwarded (names-and-diagnostics.md section 2.1);
+- The DNS responder judges each query by the names and the devices in effect once the query has arrived, also among the queries it reads in one batch: a device's query sent after the machine learned the device is forwarded (names-and-diagnostics.md section 2.1);
 - A member is a WireGuard peer only while the desired state connects the pair, and goes with its learned endpoint, session and keepalive when the connection does (mesh.md section 4).
 
 **Guards**
@@ -109,7 +109,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:the_loaded_service_shows_the_fingerprint_of_its_configuration`
 - `ci:Full flow of sudo nett install (needs root)` (an older configuration loaded with the file current is loaded again)
 - `nett-mesh:a_desired_state_for_the_other_data_plane_is_saved_and_asks_for_a_restart`
-- `nett-mesh:a_gateway_forwards_for_its_devices_only` (a query sent right after the gateway learned its device)
+- `nett-mesh:a_machine_forwards_for_its_devices_only` (a query sent right after the machine learned its device)
 - `nett-mesh:a_peer_goes_with_its_connection`
 - `lab:port-change`, `lab:relay-restart`, `lab:machine-obfs`
 
@@ -243,7 +243,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Calls into the C library are built for musl, which releases link, as well as for glibc, which the tests and the lab run on: the two declare some arguments differently, such as the flags of `recvmmsg` (userspace.md section 4);
 - On macOS the nett service runs without the allocator's nano zone, which keeps a page per size and CPU it has used and held megabytes for kilobytes of live objects; the running service is checked for it, since only the system shows which zones a process uses (architecture.md section 13.1);
 - On macOS the allocator keeps the heap pages a burst freed, counted in the footprint, until it is told to let them go: the nett service hands them back every 30 seconds, and a test measures the footprint fall to what is still in use (architecture.md section 13.1);
-- On a Docker host a container's connection into the mesh leaves behind Docker's masquerade, and its replies arrive on `nett0` to be forwarded to the container; a drop in any base chain is final, whatever accepts other tables hold, so nett's forwarding chain passes connections already established before it drops anything, and the lab runs containers behind a smart and a mobile gateway (mesh.md section 10.1);
+- On a Docker host a container's connection into the mesh leaves behind Docker's masquerade, and its replies arrive on `nett0` to be forwarded to the container; a drop in any base chain is final, whatever accepts other tables hold, so nett's forwarding chain passes connections already established before it drops anything, and the lab runs containers behind a smart gateway and on a member beside it (mesh.md section 10.1);
 - nett's rules in the system's `filter FORWARD` chain are written as `iptables-nft` writes them, the state of a connection with the xtables `conntrack` match: iptables, and Docker through it, cannot read a chain that holds nftables' own `ct state`, and the lab reads the chain with iptables (mesh.md section 10.1).
 
 **Guards**
@@ -276,10 +276,17 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A `dial-only` follower probes its TLS relays every 5 seconds, which keeps the standby connections authenticated (mesh.md section 5.3);
 - A machine without an upgrader (set up with `nett join` under another service manager) applies a release it already runs and reports a newer one as available;
 - The Hub and the container cannot replace the program they are started from, and upgrade through their state directory instead, with the same verification and rollback as machines (ADR 0026);
-- On Linux the userspace data plane applies the kernel data plane's nftables rules on its TUN, so a machine on it keeps its filter, Edge and forwarding, and hands the kernel what it decrypts only once those rules are in place (userspace.md section 4.2).
+- On Linux the userspace data plane applies the kernel data plane's nftables rules on its TUN, so a machine on it keeps its filter, Edge and forwarding, and hands the kernel what it decrypts only once those rules are in place (userspace.md section 4.2);
+- A device runs plain WireGuard, so it has neither the filter every member applies to what reaches it nor the path layer: the machine that opens a connection to a device applies the rules as it leaves, the relay follows a device's data when it changes networks, and a `dial-only` machine's probes tell the relay where its devices' handshakes go (devices.md sections 5 to 7).
 
 **Guards**
 
+- `nett-mesh:a_connection_to_a_device_needs_a_rule`
+- `nett-mesh:rules_that_name_a_device_as_destination_decide_on_connections_to_it`
+- `nett-mesh:a_linked_device_is_a_peer_of_its_own`
+- `nett-mesh:a_dial_only_machine_reaches_its_devices_through_their_relay`
+- `nett-relay:a_device_reaches_a_dial_only_member_where_its_probes_come_from`
+- `nett-relay:a_roaming_devices_sessions_follow_its_data`
 - `nett-mesh:the_dial_only_follower_keeps_its_tls_relays_authenticated`
 - `nett-mesh:with_netfilter_the_kernel_decides_what_comes_in`
 - `lab:access`, `lab:devices` (each also on the userspace data plane)
@@ -529,7 +536,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Where it holds**
 
-- A member routes an advertised prefix only when an allow rule names one of its sources (its mesh addresses, its Edge address, the devices it carries) and an address in the prefix; the gateway's peer keeps every advertised prefix in its `AllowedIPs` (mesh.md section 10);
+- A member routes an advertised prefix only when an allow rule names one of its sources (its mesh addresses, its Edge address) and an address in the prefix; the gateway's peer keeps every advertised prefix in its `AllowedIPs` (mesh.md section 10);
 - A member reads its interfaces when it applies a desired state and every 10 seconds, and routes no prefix on their networks (mesh.md section 10);
 - On Linux nett's routes are added only where the main table has no route with the same prefix and priority, and only the routes on the mesh interface with protocol `static` are listed and removed; on macOS a destination the kernel already routes is never counted as nett's; a prefix held back by the system's route is tried again at each check (mesh.md section 10).
 

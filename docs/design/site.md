@@ -37,7 +37,8 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site serve <machine>` | Set the ports this machine serves to its services on `127.0.0.1` (section 5.3) |
 | `nett site alias <name> <machine or address>` | Add or change an alias under `nett.internal`, or remove it with `--none` (section 4.2) |
 | `nett site aliases` | List aliases |
-| `nett site device add <name>` | Add a device, which joins through the `public` machine `--gateway` names, and export its configuration, with `--dns` naming the gateway as its DNS server; `nett site device remove <name>` revokes it (devices.md section 3) |
+| `nett site device add <name>` | Add a device, which connects through the relay of the machine `--relay` names, and export its configuration, with `--dns <machine>` naming its DNS server; `nett site device remove <name>` revokes it (devices.md section 3) |
+| `nett site device peers <name>` | Print the peers of a device's configuration as they are now |
 | `nett site devices` | List devices |
 | `nett site allow` | Add an access rule (section 5.1) |
 | `nett site rules` | List access rules; `nett site rules remove <number>` deletes one |
@@ -189,7 +190,7 @@ $ nett site routes mac-app 172.30.0.10/32
 ```
 
 - **Edge**: give the address of the container where the Edge runs (ADR 0015, local-signing.md section 6). This machine's node policy gets the `edge` role, and a pair of Edge addresses is assigned;
-- **Advertised routes**: this machine's node policy gets the `subnet_router` role, and the routes are signed separately as a versioned artifact (auth.md section 10.5). Routes cannot overlap the mesh prefixes or the routes advertised by other machines. Advertise the hosts that need reaching, each as its own address, rather than the whole LAN. The user's devices reach them unless limited, and others what a rule names; the hosts there see every connection come from this machine's LAN address (mesh.md section 10), so a host that trusts that address or its LAN trusts all of it;
+- **Advertised routes**: this machine's node policy gets the `subnet_router` role, and the routes are signed separately as a versioned artifact (auth.md section 10.5). Routes cannot overlap the mesh prefixes or the routes advertised by other machines. Advertise the hosts that need reaching, each as its own address, rather than the whole LAN. Members and devices reach what a rule names; the hosts there see every connection come from this machine's LAN address (mesh.md section 10), so a host that trusts that address or its LAN trusts all of it;
 - Each time, the machine's complete list is written; `--none` removes it. The node policy and the advertised routes are then signed with a new version (section 7), and when removed, the rules that reference it are cleaned up according to section 5.1.
 
 ### 5.3 Served ports
@@ -197,12 +198,12 @@ $ nett site routes mac-app 172.30.0.10/32
 ```
 $ nett site serve mac 8080/tcp
 + mac serves 8080/tcp to 127.0.0.1
-    8080/tcp is reached by edge-vps.edge (r4) and the devices; the service sees 127.0.0.1
+    8080/tcp is reached by edge-vps.edge (r4); the service sees 127.0.0.1
 Sign? [y/N] y
 ```
 
 - **What it is for**: a service on the machine that listens only on `127.0.0.1`. The mesh on the machine listens on the port on its mesh address and forwards each connection to `127.0.0.1` on the same port (ADR 0028, mesh.md section 12.1). A service that listens on all addresses needs no serving;
-- **Who reaches it** is decided by the access rules, as for any other port of the machine (section 5.1), for example `nett site allow edge-vps.edge mac 8080/tcp`; the listing names the rules that reach each port and whether the devices do, or says that nothing does yet;
+- **Who reaches it** is decided by the access rules, as for any other port of the machine (section 5.1), for example `nett site allow edge-vps.edge mac 8080/tcp`; the listing names the rules that reach each port, or says that nothing does yet;
 - **The service sees `127.0.0.1`** for every connection: a service that skips authentication or grants more to local connections is not to be served, because everything that reaches the port gets that trust;
 - **Ports**: `<port>/tcp`, several separated by spaces, at most 16. Each time, the machine's complete list is written; `--none` removes it. The node policy is then signed with a new version (section 7).
 
@@ -212,7 +213,8 @@ When the desired state is composed (with a Hub, the Hub composes it with the sam
 
 1. **Every pair of machines involved in an access rule**: each selector on either side of a rule corresponds to one machine (`<machine>`, `<machine>.edge` and `<machine>.routes` all correspond to the machine itself), a connection is established between each pair across the two sides, except a machine with itself;
 2. **Every `dial-only` member with all `public` members**: used to determine the NAT type and mapped address (mesh.md section 6.1), and also redundancy on failure (architecture.md section 12.3);
-3. The candidate paths of each connection are generated per mesh.md section 6: when one end is `public`, the other end connects directly to its public address (generated separately when there are IPv4 and IPv6 addresses); when both ends are `dial-only`, hole punching is used for a direct connection; with a Hub, a LAN direct path to each LAN address the other end reports (mesh.md section 6), which do not count toward the 6 candidates; when the other end offers an obfuscated port, the deciding end's path to it, after the LAN paths and before all others, so the first handshake is already obfuscated (design/obfuscation.md section 5); then, when one end runs a relay and the other end decides the path (mesh.md section 8.3), that relay for the deciding end, over the obfuscated UDP it serves, UDP and the TLS it serves, which keeps the two connected when only the relay's port or only TCP passes between them (mesh.md section 5.1); and through every relay other than the two ends (section 4.1), in the order of the relays' node IDs, obfuscated UDP before UDP before TLS, until the connection has 6 candidates, of which one stays a TLS candidate when any relay serves TLS (design/obfuscation.md section 5). Both ends get the same relays, except that an end never gets a path through its own relay, and each relay gets the connections that list it.
+3. The candidate paths of each connection are generated per mesh.md section 6: when one end is `public`, the other end connects directly to its public address (generated separately when there are IPv4 and IPv6 addresses); when both ends are `dial-only`, hole punching is used for a direct connection; with a Hub, a LAN direct path to each LAN address the other end reports (mesh.md section 6), which do not count toward the 6 candidates; when the other end offers an obfuscated port, the deciding end's path to it, after the LAN paths and before all others, so the first handshake is already obfuscated (design/obfuscation.md section 5); then, when one end runs a relay and the other end decides the path (mesh.md section 8.3), that relay for the deciding end, over the obfuscated UDP it serves, UDP and the TLS it serves, which keeps the two connected when only the relay's port or only TCP passes between them (mesh.md section 5.1); and through every relay other than the two ends (section 4.1), in the order of the relays' node IDs, obfuscated UDP before UDP before TLS, until the connection has 6 candidates, of which one stays a TLS candidate when any relay serves TLS (design/obfuscation.md section 5). Both ends get the same relays, except that an end never gets a path through its own relay, and each relay gets the connections that list it;
+4. **A device and the machines it is linked with**: those a rule names together with it, and the machine whose relay it uses. The device has no candidate paths: that relay carries every link of it (devices.md sections 6 and 7).
 
 - A connection is only a channel: access is still decided by the rules, denied by default (ADR 0023). There is no connection between two machines that no rule involves, neither is a WireGuard peer of the other (mesh.md section 4), and in `nett status` this pair is `no path`. When a change of rules removes the connection between two machines, what is open between them ends with it;
 - A connection with both ends `dial-only` and no relay in the site connects only over a LAN: hole punching starts through a tunnel over a relay (mesh.md section 6.1). The change listing says `punch only; connects over a LAN, or once a relay is added: nett site relay <machine>` for such a connection;

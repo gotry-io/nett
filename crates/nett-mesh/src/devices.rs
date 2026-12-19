@@ -1,8 +1,7 @@
 //! Device credentials (design/devices.md section 4). Each credential in the desired state is verified on
 //! its own before it is used: the signature, the ID not revoked, the addresses inside the mesh prefixes
-//! and taken by no member or other credential, the key used by no member or other credential, and the
-//! gateway an admitted member with the `gateway` role. A credential that fails is not used and is
-//! reported; the others are not affected.
+//! and taken by no member or other credential, and the key used by no member or other credential. A
+//! credential that fails is not used and is reported; the others are not affected.
 //!
 //! The desired state lists every credential in use: one it no longer lists stops being configured, which
 //! only narrows access.
@@ -14,14 +13,14 @@ use nett_core::id::{CredentialId, DeviceId, NodeId};
 use nett_core::name::NodeName;
 use nett_trust::admission::Member;
 use nett_trust::keys::X25519PublicKey;
-use nett_trust::payload::{MeshAddresses, Role};
+use nett_trust::payload::MeshAddresses;
 use nett_trust::revocation::Revocations;
 
 use crate::config::DesiredMesh;
 use crate::event::{Event, EventSink};
 use crate::members::addresses;
 
-/// A verified device credential and the gateway that carries it.
+/// A verified device credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub credential_id: CredentialId,
@@ -29,7 +28,10 @@ pub struct Device {
     pub name: Option<NodeName>,
     pub public_key: X25519PublicKey,
     pub addresses: MeshAddresses,
-    pub gateway: NodeId,
+    /// The member whose relay it uses.
+    pub relay: NodeId,
+    /// This machine is a WireGuard peer of it.
+    pub linked: bool,
 }
 
 impl Device {
@@ -95,7 +97,8 @@ impl Devices {
                 name: doc.name.clone(),
                 public_key: credential.public_key,
                 addresses: credential.addresses,
-                gateway: doc.gateway.clone(),
+                relay: doc.relay.clone(),
+                linked: doc.linked,
             };
             let in_prefixes = device.addrs().iter().all(|a| match a {
                 IpAddr::V4(_) => desired.prefixes.ipv4.contains(*a),
@@ -104,23 +107,6 @@ impl Devices {
             if !in_prefixes {
                 events.emit(reject("the addresses are outside the mesh prefixes".into()));
                 continue;
-            }
-            match members.get(&device.gateway) {
-                Some(m) if m.roles.contains(&Role::Gateway) => {}
-                Some(_) => {
-                    events.emit(reject(format!(
-                        "its gateway {} has no gateway role in its node policy",
-                        device.gateway
-                    )));
-                    continue;
-                }
-                None => {
-                    events.emit(reject(format!(
-                        "its gateway {} is not an admitted member",
-                        device.gateway
-                    )));
-                    continue;
-                }
             }
             // WireGuard allows each key one peer and each address one peer's AllowedIPs
             let taken = device.addrs();
@@ -153,7 +139,7 @@ impl Devices {
             if !self.devices.contains_key(id) {
                 events.emit(Event::DeviceAdded {
                     credential_id: id.clone(),
-                    gateway: device.gateway.clone(),
+                    relay: device.relay.clone(),
                 });
             }
         }
@@ -171,9 +157,13 @@ impl Devices {
         self.devices.values()
     }
 
-    /// The credentials a gateway carries.
-    pub fn served_by<'a>(&'a self, gateway: &'a NodeId) -> impl Iterator<Item = &'a Device> + 'a {
-        self.devices.values().filter(move |d| d.gateway == *gateway)
+    /// The devices that are WireGuard peers of this machine (design/devices.md section 6).
+    pub fn linked(&self) -> impl Iterator<Item = &Device> {
+        self.devices.values().filter(|d| d.linked)
+    }
+
+    pub fn get(&self, credential: &CredentialId) -> Option<&Device> {
+        self.devices.get(credential)
     }
 
     /// The credential an address belongs to.
@@ -210,18 +200,23 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_carried_by_a_gateway_is_used() {
+    fn a_signed_credential_is_used_and_linked_only_where_the_desired_state_says() {
         let mesh = Mesh::new(&[1, 2]);
-        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.gateway_material(2, 1)]);
-        doc.devices = vec![mesh.device(9, 2)];
+        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
+        doc.devices = vec![mesh.linked_device(9, 2), mesh.device(10, 2)];
         let (mut devices, mut events) = (Devices::default(), VecSink::default());
         apply_to(&mut devices, doc, &mut events);
         assert!(rejected(&events).is_empty(), "{:?}", events.0);
-        let gateway = node_id(2);
-        let served: Vec<_> = devices.served_by(&gateway).collect();
-        assert_eq!(served.len(), 1);
-        assert_eq!(served[0].addresses, device_addresses(9));
-        assert!(devices.find(IpAddr::V4(device_addresses(9).ipv4)).is_some());
+        assert_eq!(devices.all().count(), 2);
+        let linked: Vec<_> = devices.linked().collect();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].addresses, device_addresses(9));
+        assert_eq!(linked[0].relay, node_id(2));
+        assert!(
+            devices
+                .find(IpAddr::V4(device_addresses(10).ipv4))
+                .is_some()
+        );
     }
 
     #[test]
@@ -231,16 +226,12 @@ mod tests {
             1,
             vec![
                 mesh.material(1, 1),
-                mesh.gateway_material(2, 1),
+                mesh.material(2, 1),
                 mesh.material(3, 1),
             ],
         );
         doc.devices = vec![
             mesh.device(9, 2),
-            // its gateway has no gateway role
-            mesh.device(10, 3),
-            // its gateway is not a member
-            mesh.device(11, 4),
             // the addresses of member 3
             mesh.device_at(12, 2, device_addresses(3)),
             // the addresses of the first credential
@@ -256,13 +247,13 @@ mod tests {
         let (mut devices, mut events) = (Devices::default(), VecSink::default());
         apply_to(&mut devices, doc, &mut events);
         assert_eq!(devices.all().count(), 1, "{:?}", events.0);
-        assert_eq!(rejected(&events).len(), 6, "{:?}", events.0);
+        assert_eq!(rejected(&events).len(), 4, "{:?}", events.0);
     }
 
     #[test]
     fn a_credential_dropped_from_the_desired_state_stops_being_used() {
         let mesh = Mesh::new(&[1, 2]);
-        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.gateway_material(2, 1)]);
+        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
         doc.devices = vec![mesh.device(9, 2)];
         let (mut devices, mut events) = (Devices::default(), VecSink::default());
         apply_to(&mut devices, doc.clone(), &mut events);

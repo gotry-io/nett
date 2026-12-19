@@ -43,11 +43,12 @@ mod signer;
 const OBFS_SINCE: &str = "0.10.0";
 /// The first release that knows a machine's own obfuscated port (ADR 0031).
 const MACHINE_OBFS_SINCE: &str = "0.11.0";
-/// The first release that knows aliases and forwards its devices' DNS queries (design/site.md
-/// section 4.2, names-and-diagnostics.md section 2.1).
+/// The first release that knows aliases (design/site.md section 4.2).
 const NAMES_SINCE: &str = "0.13.0";
 /// The first release that knows a relay behind a reverse proxy (design/mesh.md section 5.3).
 const PROXIED_RELAY_SINCE: &str = "0.13.0";
+/// The first release whose machines are peers of devices (design/devices.md section 9).
+const DEVICES_SINCE: &str = "0.16.0";
 const DEFAULT_ORIGIN: &str = "https://nett.invalid";
 
 pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
@@ -107,16 +108,16 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
                                        the name <name>.nett.internal for a machine, or for an
                                        address inside the routes a machine advertises
   aliases [--json]                     list the aliases
-  device add <name> [--gateway <machine>] [--limited] [--dns] [--out <dir>]
+  device add <name> [--relay <machine>] [--dns <machine>] [--out <dir>]
                                        add a phone or computer that runs no nett, and write its
-                                       WireGuard configuration. It joins through the
-                                       public Linux machine --gateway names, which the first
-                                       device needs and later ones reuse; it reaches every
-                                       machine, or with --limited only what rules allow.
-                                       --dns makes the gateway its DNS server, for names
-                                       under nett.internal
-  device remove <name>                 revoke a device; rules that name it go with it, and its
-                                       gateway stops being one when no device is left on it
+                                       WireGuard configuration. It connects to each machine
+                                       through the relay on --relay, by default the one other
+                                       devices use or the site's only one, and reaches what
+                                       rules allow. --dns names the machine it uses as its DNS
+                                       server, for names under nett.internal
+  device peers <name>                  print the peers of its WireGuard configuration as they are
+                                       now, for machines and routes added since it was exported
+  device remove <name>                 revoke a device; rules that name it go with it
   devices [--json]                     list the devices
   allow <from> <to> [<ports>] [--note <text>]
                                        allow connections: <machine>, <machine>.edge,
@@ -153,8 +154,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let (mut tls, mut no_tls, mut off, mut fingerprint) = (None::<String>, false, false, None);
     let (mut domain, mut listen) = (None::<String>, None::<String>);
     let (mut obfs, mut no_obfs, mut obfs_port) = (false, false, None::<String>);
-    let (mut limited, mut gateway, mut out) = (false, None::<String>, None::<PathBuf>);
-    let mut dns = false;
+    let (mut relay, mut dns, mut out) = (None::<String>, None::<String>, None::<PathBuf>);
     let mut hub_only = false;
     let mut recovery = None::<PathBuf>;
     while let Some(arg) = parser.next()? {
@@ -181,9 +181,8 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             lexopt::Arg::Long("fingerprint") => fingerprint = Some(parser.value()?.string()?),
             lexopt::Arg::Long("domain") => domain = Some(parser.value()?.string()?),
             lexopt::Arg::Long("listen") => listen = Some(parser.value()?.string()?),
-            lexopt::Arg::Long("limited") => limited = true,
-            lexopt::Arg::Long("dns") => dns = true,
-            lexopt::Arg::Long("gateway") => gateway = Some(parser.value()?.string()?),
+            lexopt::Arg::Long("relay") => relay = Some(parser.value()?.string()?),
+            lexopt::Arg::Long("dns") => dns = Some(parser.value()?.string()?),
             lexopt::Arg::Long("out") => out = Some(PathBuf::from(parser.value()?)),
             lexopt::Arg::Long("hub") => hub_only = true,
             lexopt::Arg::Long("recovery") => recovery = Some(PathBuf::from(parser.value()?)),
@@ -226,17 +225,17 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         ["devices"] => return devices(&dir, json),
         ["aliases"] => return aliases(&dir, json),
         ["device", "add", name] => {
-            let gateway = gateway.as_deref().map(machine).transpose()?;
+            let relay = relay.as_deref().map(machine).transpose()?;
+            let dns = dns.as_deref().map(machine).transpose()?;
             let out = out.unwrap_or_else(|| PathBuf::from("."));
-            if dns {
-                require_release(&dir, NAMES_SINCE, "a device uses its gateway for DNS")?;
-            }
-            let options = DeviceOptions {
-                limited,
-                dns,
-                gateway,
-            };
-            return device_add(&dir, machine(name)?, options, &out, yes);
+            require_release(&dir, DEVICES_SINCE, "a device is added")?;
+            return device_add(&dir, machine(name)?, relay, dns, &out, yes);
+        }
+        ["device", "peers", name] => {
+            let state = SiteDir::open(&dir)?.load()?;
+            let peers = crate::device::peers(&state, &machine(name)?)?;
+            out!("{}", crate::device::peer_sections(&peers));
+            return Ok(());
         }
         ["alias", name, rest @ ..] if rest.len() == usize::from(!none) => {
             let name = machine(name)?;
@@ -660,31 +659,17 @@ fn upgrade(dir: &Path, names: Vec<NodeName>, hub_only: bool, yes: bool) -> anyho
     Ok(())
 }
 
-struct DeviceOptions {
-    limited: bool,
-    dns: bool,
-    gateway: Option<NodeName>,
-}
-
 /// `nett site device add` (design/devices.md section 3): the key pair is generated here, the
 /// configuration is written once the signed change is saved, and the private key is kept nowhere
 /// else.
 fn device_add(
     dir: &Path,
     name: NodeName,
-    options: DeviceOptions,
+    relay: Option<NodeName>,
+    dns: Option<NodeName>,
     out: &Path,
     yes: bool,
 ) -> anyhow::Result<()> {
-    let DeviceOptions {
-        limited,
-        dns,
-        gateway,
-    } = options;
-    {
-        let state = SiteDir::open(dir)?.load()?;
-        crate::device::gateway_for(&state, gateway.as_ref())?;
-    }
     let files = crate::device::Files::new(out, &name)?;
     let key = nett_mesh::key::PrivateKey::generate()?;
     let (device_id, credential_id) = new_device_ids()?;
@@ -692,13 +677,19 @@ fn device_add(
         device_id,
         credential_id,
         public_key: key.public_key(),
-        limited,
-        dns,
-        gateway,
+        relay,
+        dns: dns.clone(),
     };
+    // The configuration can be written: checked before anything is signed
+    let mut trial = SiteDir::open(dir)?.load()?;
+    trial.add_device(name.clone(), new.clone())?;
+    crate::device::peers(&trial, &name)?;
     let target = name.clone();
-    let terminal = std::io::stdout().is_terminal();
-    let saved = |state: &State| crate::device::export(state, &name, &key, dns, &files, terminal);
+    let width = std::io::stdout()
+        .is_terminal()
+        .then(|| ratatui::crossterm::terminal::size().map_or(80, |(columns, _)| columns));
+    let saved =
+        |state: &State| crate::device::export(state, &name, &key, dns.as_ref(), &files, width);
     modify(
         dir,
         yes,
@@ -725,8 +716,8 @@ fn devices(dir: &Path, json: bool) -> anyhow::Result<()> {
                     "device_id": d.device_id,
                     "credential_id": d.credential.id,
                     "addresses": d.credential.addresses,
-                    "gateway": state.name_of(&d.gateway),
-                    "limited": d.limited,
+                    "relay": state.name_of(&d.relay),
+                    "reaches": reached_by_device(&state, &d.device_id),
                 })
             })
             .collect();
@@ -737,23 +728,39 @@ fn devices(dir: &Path, json: bool) -> anyhow::Result<()> {
         outln!("No devices. `nett site device add <name>` adds one.");
         return Ok(());
     }
-    let mut rows = vec![["NAME", "ADDRESS", "GATEWAY", "ACCESS"].map(String::from)];
+    let mut rows = vec![["NAME", "ADDRESS", "RELAY", "REACHES"].map(String::from)];
     for (name, d) in &state.devices {
+        let reaches = reached_by_device(&state, &d.device_id);
         rows.push([
             name.to_string(),
             d.credential.addresses.ipv4.to_string(),
             state
-                .name_of(&d.gateway)
-                .map_or_else(|| d.gateway.to_string(), ToString::to_string),
-            if d.limited {
-                "rules only".to_owned()
+                .name_of(&d.relay)
+                .map_or_else(|| d.relay.to_string(), ToString::to_string),
+            if reaches.is_empty() {
+                "-".to_owned()
             } else {
-                "every machine".to_owned()
+                reaches.join(", ")
             },
         ]);
     }
     out!("{}", table(&rows));
     Ok(())
+}
+
+/// What the rules let a device connect to, each once: machines, their Edges and their routes.
+fn reached_by_device(state: &State, device: &nett_core::id::DeviceId) -> Vec<String> {
+    let mut out = Vec::new();
+    for rule in state.rules.values() {
+        if rule.from.iter().any(|s| s.device() == Some(device)) {
+            for text in rule.to.iter().map(|s| state.selector_text(s)) {
+                if !out.contains(&text) {
+                    out.push(text);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn aliases(dir: &Path, json: bool) -> anyhow::Result<()> {
@@ -1305,13 +1312,7 @@ fn rules(dir: &Path, json: bool) -> anyhow::Result<()> {
         outln!("{}", serde_json::to_string_pretty(&state.rules)?);
         return Ok(());
     }
-    let own: Vec<String> = state
-        .devices
-        .iter()
-        .filter(|(_, d)| !d.limited)
-        .map(|(n, _)| n.to_string())
-        .collect();
-    if state.rules.is_empty() && own.is_empty() {
+    if state.rules.is_empty() {
         outln!(
             "No access rules: no connection is allowed. `nett site allow <from> <to> <ports>` adds one."
         );
@@ -1324,17 +1325,6 @@ fn rules(dir: &Path, json: bool) -> anyhow::Result<()> {
             .join(", ")
     };
     let mut rows = vec![["ID", "FROM", "TO", "PORTS", "NOTE"].map(String::from)];
-    // What devices that are not limited reach is part of the signed rule set (design/devices.md
-    // section 5)
-    if !own.is_empty() {
-        rows.push([
-            "-".to_owned(),
-            own.join(", "),
-            "every machine and route".to_owned(),
-            "all ports".to_owned(),
-            "devices that are not limited".to_owned(),
-        ]);
-    }
     for (id, r) in &state.rules {
         rows.push([
             id.to_string(),
@@ -1457,70 +1447,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_device_is_added_exported_and_removed() {
-        let (dir_tmp, dir) = temp_dir("devices");
+    /// A site with the public machine gw, which relays, and mac behind a NAT, without a Hub.
+    fn device_site(test: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (tmp, dir) = temp_dir(test);
         site(&dir, &["init"]).expect("init");
-        let (_, gw_keys) = keys();
+        let (_, gw) = keys();
+        let address = ["--public", "--ipv4", "203.0.113.10"];
         site(
             &dir,
-            &[
-                "add",
-                "gw",
-                "--keys",
-                &gw_keys,
-                "--public",
-                "--ipv4",
-                "203.0.113.10",
-            ],
+            &[&["add", "gw", "--keys", &gw], &address[..]].concat(),
         )
         .expect("add gw");
-        let (_, mac_keys) = keys();
-        site(&dir, &["add", "mac", "--keys", &mac_keys]).expect("add mac");
-        // The first device names its gateway, which is a public machine
-        let out = dir_tmp.path().join("out");
+        let (_, mac) = keys();
+        site(&dir, &["add", "mac", "--keys", &mac]).expect("add mac");
+        let out = tmp.path().join("out");
         std::fs::create_dir(&out).expect("out");
-        let out_arg = out.to_str().expect("utf-8");
-        assert!(site(&dir, &["device", "add", "work", "--out", out_arg]).is_err());
-        assert!(
-            site(
-                &dir,
-                &[
-                    "device",
-                    "add",
-                    "work",
-                    "--gateway",
-                    "mac",
-                    "--out",
-                    out_arg
-                ]
-            )
-            .is_err()
-        );
-        site(
-            &dir,
-            &[
-                "device",
-                "add",
-                "work",
-                "--gateway",
-                "gw",
-                "--limited",
-                "--out",
-                out_arg,
-            ],
-        )
-        .expect("device add");
+        (tmp, dir, out)
+    }
 
-        let state = SiteDir::open(&dir).expect("open").load().expect("load");
+    fn loaded(dir: &Path) -> State {
+        SiteDir::open(dir).expect("open").load().expect("load")
+    }
+
+    #[test]
+    fn a_device_is_added_exported_and_removed() {
+        let (_tmp, dir, out) = device_site("devices");
+        let out_arg = out.to_str().expect("utf-8");
+        let add = ["device", "add", "work", "--out", out_arg];
+        // Devices connect through a relay; nothing is added or written without one
+        assert!(site(&dir, &add).is_err());
+        site(&dir, &["relay", "gw", "--no-tls"]).expect("relay");
+        assert!(site(&dir, &[&add[..], &["--relay", "mac"]].concat()).is_err());
+        assert!(loaded(&dir).devices.is_empty());
+        assert_eq!(std::fs::read_dir(&out).expect("out").count(), 0);
+        site(&dir, &add).expect("device add");
+
+        let state = loaded(&dir);
         let work = &state.devices[&name("work")];
-        assert!(work.limited);
+        assert!(state.rules.is_empty());
         let conf = std::fs::read_to_string(out.join("work.conf")).expect("conf");
         let private = conf
             .lines()
             .find_map(|l| l.strip_prefix("PrivateKey = "))
             .expect("private key line");
         use base64::Engine as _;
+        let encode = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
         let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
             .decode(private)
             .expect("base64")
@@ -1530,7 +1501,19 @@ mod tests {
             PrivateKey::from_bytes(bytes).public_key(),
             work.credential.public_key
         );
-        assert!(conf.contains("Endpoint = 203.0.113.10:41820"));
+        // A peer for each machine, at the relay's UDP port, the relay's machine first with the
+        // keepalive
+        let peers: Vec<&str> = conf.split("[Peer]\n").skip(1).collect();
+        let machines = ["gw", "mac"].map(|n| &state.machines[&name(n)]);
+        assert_eq!(peers.len(), machines.len());
+        for (peer, m) in peers.iter().zip(machines) {
+            let key = encode(m.keys.expect("joined").mesh.as_bytes());
+            assert!(peer.contains(&format!("PublicKey = {key}\n")), "{peer}");
+            assert!(peer.contains("Endpoint = 203.0.113.10:41822\n"));
+            assert!(peer.contains(&format!("AllowedIPs = {}/32, ", m.mesh.ipv4)));
+        }
+        assert_eq!(conf.matches("PersistentKeepalive = 25").count(), 1);
+        assert!(peers[0].contains("PersistentKeepalive"));
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(out.join("work.conf"))
             .expect("file")
@@ -1545,68 +1528,60 @@ mod tests {
         // The site keeps no private key
         let saved = std::fs::read_to_string(dir.join("state.json")).expect("state");
         assert!(!saved.contains(private));
-        // The gateway's desired state carries the device; the same name again is refused, as is
-        // writing over the exported files
-        let doc: DesiredMeshDoc = serde_json::from_slice(
-            &std::fs::read(dir.join(NODES_DIR).join("gw").join(DESIRED_FILE)).expect("desired"),
-        )
-        .expect("doc");
-        assert_eq!(doc.devices.len(), 1);
-        assert!(site(&dir, &["device", "add", "work", "--out", out_arg]).is_err());
+        // The same name again is refused, as is writing over the exported file
+        assert!(site(&dir, &add).is_err());
 
-        site(&dir, &["allow", "work", "gw", "8081/tcp"]).expect("allow");
-        // The gateway cannot go while a device comes through it
+        // A route added later is in the peers printed now
+        let before = crate::device::peers(&state, &name("work")).expect("peers");
+        assert!(conf.ends_with(&crate::device::peer_sections(&before)));
+        site(&dir, &["routes", "mac", "192.0.2.0/24"]).expect("routes");
+        let now = crate::device::peers(&loaded(&dir), &name("work")).expect("peers");
+        assert!(crate::device::peer_sections(&now).contains(", 192.0.2.0/24\n"));
+        site(&dir, &["device", "peers", "work"]).expect("peers");
+
+        site(&dir, &["allow", "work", "mac", "8081/tcp"]).expect("allow");
+        let linked = |n: &str| {
+            let file = dir.join(NODES_DIR).join(n).join(DESIRED_FILE);
+            let doc: DesiredMeshDoc =
+                serde_json::from_slice(&std::fs::read(file).expect("desired")).expect("doc");
+            doc.devices.iter().filter(|d| d.linked).count()
+        };
+        assert_eq!((linked("gw"), linked("mac")), (1, 1));
+        let state = loaded(&dir);
+        assert_eq!(
+            reached_by_device(&state, &state.devices[&name("work")].device_id),
+            ["mac"]
+        );
+        site(&dir, &["devices"]).expect("list");
+        // The relay's machine cannot go while a device uses it
         assert!(site(&dir, &["remove", "gw"]).is_err());
         site(&dir, &["device", "remove", "work"]).expect("remove");
-        let state = SiteDir::open(&dir).expect("open").load().expect("load");
+        let state = loaded(&dir);
         assert!(state.devices.is_empty());
         assert!(state.rules.is_empty());
         assert_eq!(state.revoked_credentials.len(), 1);
-        assert!(!state.is_gateway(&state.machines[&name("gw")].node_id));
     }
 
     #[test]
-    fn a_device_with_dns_asks_its_gateway() {
-        let (dir_tmp, dir) = temp_dir("device-dns");
-        site(&dir, &["init"]).expect("init");
-        let (_, gw_keys) = keys();
-        site(
-            &dir,
-            &[
-                "add",
-                "gw",
-                "--keys",
-                &gw_keys,
-                "--public",
-                "--ipv4",
-                "203.0.113.10",
-            ],
-        )
-        .expect("add gw");
-        let out = dir_tmp.path().join("out");
-        std::fs::create_dir(&out).expect("out");
+    fn a_device_with_dns_asks_that_machine() {
+        let (_tmp, dir, out) = device_site("device-dns");
+        site(&dir, &["relay", "gw", "--no-tls"]).expect("relay");
         let out_arg = out.to_str().expect("utf-8");
         site(
             &dir,
             &[
-                "device",
-                "add",
-                "phone",
-                "--gateway",
-                "gw",
-                "--dns",
-                "--out",
-                out_arg,
+                "device", "add", "phone", "--relay", "gw", "--dns", "mac", "--out", out_arg,
             ],
         )
         .expect("device add");
-        let state = SiteDir::open(&dir).expect("open").load().expect("load");
-        let gw = state.machines[&name("gw")].mesh.ipv4;
+        let state = loaded(&dir);
+        let mac = state.machines[&name("mac")].mesh.ipv4;
         let conf = std::fs::read_to_string(out.join("phone.conf")).expect("conf");
         assert!(
-            conf.contains(&format!("\nDNS = {gw}, nett.internal\n")),
+            conf.contains(&format!("\nDNS = {mac}, nett.internal\n")),
             "{conf}"
         );
+        assert_eq!(state.rules.len(), 1, "the rule to its DNS port");
     }
 
     #[test]

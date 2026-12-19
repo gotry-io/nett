@@ -2,8 +2,8 @@
 //! the Hub and the site; g and l are members behind the same home router, whose LAN also holds a
 //! host that runs no nett, listening on ports 8080 and 2222 over IPv4 and on 8080 over IPv6. g
 //! advertises that host, IPv4 and IPv6, and its `filter FORWARD` chains drop forwarded traffic as
-//! Docker sets them. m, a public member, has a rule to the host's port 8080 and is the mobile
-//! gateway of phone, a device that reaches everything; l has a rule to the host too; n, a public
+//! Docker sets them. m, a public member, has a rule to the host's port 8080 and runs the relay of
+//! phone, a device with a rule to every port of the host; l has a rule to the host too; n, a public
 //! member, a rule to g only. Checks:
 //!
 //! - nett adds its accepts for everything from `nett0` and for replies to it at the top of g's
@@ -169,8 +169,8 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
     ] {
         run_in(&ns_g, "iptables", rule.split(' '))?;
     }
-    // m carries phone; it already routes the host's IPv6 address elsewhere, as another program
-    // might
+    // m forwards for its container; it already routes the host's IPv6 address elsewhere, as another
+    // program might
     run_in(&ns_m, "sysctl", ["-w", "net.ipv4.ip_forward=1"])?;
     run_in(&ns_m, "ip", ["link", "add", "dummy0", "type", "dummy"])?;
     run_in(&ns_m, "ip", ["link", "set", "dummy0", "up"])?;
@@ -265,25 +265,28 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
     std::fs::remove_dir_all(&configs).ok();
     std::fs::create_dir_all(&configs)?;
     let configs_arg = configs.to_string_lossy().into_owned();
+    let relayed = h.site_cmd(&["relay", "m", "--no-tls", "--yes"]);
+    report.check(
+        "relay:on-m",
+        relayed.is_ok(),
+        relayed.unwrap_or_else(|e| format!("{e:#}")),
+    );
     let mut added = Err(anyhow::anyhow!("not tried"));
     until(REACH, || {
         // The site needs m's address, which the Hub learns once m connects
-        added = h.site_cmd(&[
-            "device",
-            "add",
-            "phone",
-            "--gateway",
-            "m",
-            "--out",
-            &configs_arg,
-            "--yes",
-        ]);
+        added = h.site_cmd(&["device", "add", "phone", "--out", &configs_arg, "--yes"]);
         added.is_ok()
     });
     report.check(
         "device:phone:added",
         added.is_ok(),
         added.unwrap_or_else(|e| format!("{e:#}")),
+    );
+    let allowed = h.site_cmd(&["allow", "phone", "g.routes", "--yes"]);
+    report.check(
+        "allow:phone-to-g.routes",
+        allowed.is_ok(),
+        allowed.unwrap_or_else(|e| format!("{e:#}")),
     );
     let phone_ns = DEVICE_NETNS[0];
     add_netns(phone_ns)?;
@@ -391,7 +394,7 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
         );
     }
 
-    // phone through m and g: a device reaches every port
+    // phone through g, over m's relay: its rule names every port
     for i in [0, 1] {
         report.check(
             &format!("phone:reaches-the-host:{}", logs[i].0.port()),

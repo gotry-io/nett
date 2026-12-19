@@ -51,7 +51,8 @@ pub struct RelayAssignment {
 pub struct AssignedMember {
     pub public_key: X25519PublicKey,
     pub address: Option<SocketAddr>,
-    pub token: ProbeToken,
+    /// `None` for a device, which sends no probes (design/devices.md section 7).
+    pub token: Option<ProbeToken>,
     /// The member's own obfuscated port, at the address's IP (design/obfuscation.md section 2).
     pub obfs: Option<crate::config::ObfsPortDoc>,
 }
@@ -279,7 +280,7 @@ mod tests {
                 members: vec![AssignedMember {
                     public_key: X25519PublicKey::from_bytes([1; 32]),
                     address: None,
-                    token: ProbeToken([2; 32]),
+                    token: Some(ProbeToken([2; 32])),
                     obfs: None,
                 }],
                 links: vec![],

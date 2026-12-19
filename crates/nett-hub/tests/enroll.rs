@@ -135,7 +135,8 @@ async fn a_new_machine_joins_through_the_hub_once() {
         .node_id
         .clone();
     let mac_doc: DesiredMeshDoc =
-        serde_json::from_slice(&current.desired[&mac]).expect("mac desired");
+        serde_json::from_slice(current.desired[&mac].for_version(env!("CARGO_PKG_VERSION")))
+            .expect("mac desired");
     assert_eq!(mac_doc.members.len(), 4);
     let generation = current.generation;
 
@@ -310,7 +311,9 @@ async fn a_machine_that_leaves_is_removed_from_every_member() {
         .expect("mac")
         .node_id
         .clone();
-    let mac_doc: DesiredMeshDoc = serde_json::from_slice(&current.desired[&mac]).expect("desired");
+    let mac_doc: DesiredMeshDoc =
+        serde_json::from_slice(current.desired[&mac].for_version(env!("CARGO_PKG_VERSION")))
+            .expect("desired");
     assert_eq!(mac_doc.members.len(), 2, "edge-vps and mac");
     assert_eq!(mac_doc.revocations.len(), 1);
     // It can no longer connect
@@ -357,7 +360,9 @@ async fn learned_public_addresses_reach_the_other_members() {
     let vps = state.machine(&name("vps")).expect("vps").node_id.clone();
     let mac = state.machine(&name("mac")).expect("mac").node_id.clone();
     let candidates = |hub_site: &nett_hub::hub::Site| {
-        let doc: DesiredMeshDoc = serde_json::from_slice(&hub_site.desired[&mac]).expect("desired");
+        let doc: DesiredMeshDoc =
+            serde_json::from_slice(hub_site.desired[&mac].for_version(env!("CARGO_PKG_VERSION")))
+                .expect("desired");
         doc.paths
             .into_iter()
             .find(|p| p.peer == vps)

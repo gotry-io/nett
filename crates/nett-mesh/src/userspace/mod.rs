@@ -95,18 +95,14 @@ mod dataplane {
         fn forwards_connections(&self) -> bool {
             false
         }
-        /// Forwarding to advertised routes and for devices, which only the kernel's netfilter does.
+        /// Forwarding to advertised routes, which only the kernel's netfilter does.
         fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
             match ingress {
                 None => Ok(()),
                 Some(_) => Err(DataPlaneError::Unsupported(
-                    "forwarding to advertised routes and for devices",
+                    "forwarding to advertised routes",
                 )),
             }
-        }
-        /// Whether this machine forwards IPv6, where the platform can tell.
-        fn ipv6_forwarding(&self) -> Option<bool> {
-            None
         }
     }
 
@@ -315,16 +311,7 @@ mod dataplane {
             if !self.platform.forwards_connections() {
                 return self.platform.apply_ingress(ingress);
             }
-            let routes = match ingress {
-                // A mobile gateway forwards packets, which needs the kernel's netfilter
-                Some(i) if !i.devices.is_empty() => {
-                    return Err(DataPlaneError::Unsupported(
-                        "forwarding for devices without nftables",
-                    ));
-                }
-                Some(i) => i.routes.clone(),
-                None => Vec::new(),
-            };
+            let routes = ingress.map(|i| i.routes.clone()).unwrap_or_default();
             let forwarding = !routes.is_empty();
             self.worker()?.call(|r| Command::Forward(routes, r))?;
             if let Some(running) = &mut self.running {
@@ -340,10 +327,6 @@ mod dataplane {
 
         fn redirect_to(&mut self, port: Option<u16>) -> Result<(), DataPlaneError> {
             self.worker()?.call(|r| Command::ForwardPort(port, r))
-        }
-
-        fn ipv6_forwarding(&self) -> Option<bool> {
-            self.platform.ipv6_forwarding()
         }
 
         fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError> {
@@ -567,6 +550,7 @@ mod dataplane {
                     matches: vec![Match::Source(IpPrefix::host(n.mesh))],
                     accept: true,
                 }],
+                devices: vec![],
             }
         }
 
@@ -605,7 +589,7 @@ mod dataplane {
 
             // After the rules are narrowed, b no longer accepts a's new flows
             b.plane
-                .apply_filter(&FilterSpec::deny_all())
+                .apply_filter(&FilterSpec::deny_all(vec![]))
                 .expect("filter");
             a.host
                 .send(&build::udp(a.mesh, 4001, b.mesh, 53))
@@ -688,26 +672,18 @@ mod dataplane {
         }
 
         /// Without nftables, advertised routes are forwarded as connections, for the runtime to
-        /// open the forwarding port; devices are refused, as a mobile gateway needs nftables.
+        /// open the forwarding port.
         #[test]
         fn without_nftables_routes_are_forwarded_as_connections() {
             let mut a = node("100.88.0.1");
             a.plane.platform.forwards_connections = true;
-            let routes = |devices| IngressSpec {
+            let ingress = IngressSpec {
                 routes: vec!["192.0.2.0/24".parse().expect("prefix")],
-                devices,
             };
             assert!(a.plane.redirects().is_none());
-            a.plane
-                .apply_ingress(Some(&routes(vec![])))
-                .expect("forwarding");
+            a.plane.apply_ingress(Some(&ingress)).expect("forwarding");
             assert!(a.plane.redirects().is_some());
             a.plane.redirect_to(Some(41000)).expect("port");
-            assert!(matches!(
-                a.plane
-                    .apply_ingress(Some(&routes(vec!["100.88.200.1".parse().expect("ip")]))),
-                Err(DataPlaneError::Unsupported(_))
-            ));
             a.plane.apply_ingress(None).expect("stopped");
             assert!(a.plane.redirects().is_none());
         }
@@ -719,7 +695,6 @@ mod dataplane {
             assert!(matches!(
                 a.plane.apply_ingress(Some(&IngressSpec {
                     routes: vec!["192.0.2.0/24".parse().expect("prefix")],
-                    devices: vec![],
                 })),
                 Err(DataPlaneError::Unsupported(_))
             ));

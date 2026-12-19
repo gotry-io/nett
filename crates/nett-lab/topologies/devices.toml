@@ -1,5 +1,5 @@
-# Devices through a mobile gateway (design/devices.md): h runs the Hub and the site, g is the public
-# member made the mobile gateway, and m is a member behind NAT with the services the devices use. The
+# Devices end to end with machines (design/devices.md): h runs the Hub and the site, g is the public
+# member whose relay the devices use, and m is a member behind NAT with the services they reach. The
 # devices themselves are namespaces the scenario adds on the public network, running plain WireGuard.
 
 [mesh]

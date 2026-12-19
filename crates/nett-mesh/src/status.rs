@@ -81,10 +81,9 @@ pub struct StatusDoc {
     /// The relay on this machine (design/status.md section 6); absent when it is not a relay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayStatus>,
-    /// The devices this machine carries as a mobile gateway (design/devices.md section 6); absent when it
-    /// carries none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<GatewayStatus>,
+    /// The devices linked with this machine (design/devices.md section 6); absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceStatus>,
     pub problems: Vec<Problem>,
     pub events: Vec<EventRecord>,
 }
@@ -115,10 +114,8 @@ impl StatusDoc {
                 }
             }
         }
-        if let Some(gateway) = &mut doc.gateway {
-            for d in &mut gateway.devices {
-                (d.rx_bytes, d.tx_bytes, d.last_handshake) = (0, 0, None);
-            }
+        for d in &mut doc.devices {
+            (d.rx_bytes, d.tx_bytes, d.last_handshake) = (0, 0, None);
         }
         if let Some(relay) = &mut doc.relay {
             relay.fetched_at = None;
@@ -131,21 +128,14 @@ impl StatusDoc {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GatewayStatus {
-    /// Whether this machine forwards IPv6, where the data plane can tell; without it devices reach
-    /// other machines over IPv4 only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ipv6_forwarding: Option<bool>,
-    pub devices: Vec<DeviceStatus>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceStatus {
     pub credential: nett_core::id::CredentialId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<NodeName>,
     pub mesh: Vec<IpAddr>,
-    /// Where the device last connected from.
+    /// The machine whose relay the device uses.
+    pub relay: NodeRef,
+    /// Where the device's packets come from: that relay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<std::net::SocketAddr>,
     pub last_handshake: Option<Timestamp>,
@@ -394,7 +384,8 @@ impl EventRecord {
 pub struct Whois {
     pub address: IpAddr,
     /// `member` (a mesh address), `edge` (an Edge address), `route` (inside a prefix a member
-    /// advertises), `device` (a device credential; `node` is its gateway) or `none`.
+    /// advertises), `device` (a device credential; `node` is the machine whose relay it uses) or
+    /// `none`.
     pub kind: WhoisKind,
     pub node: Option<NodeRef>,
     /// For a device address: the credential and the device's name.
@@ -1262,7 +1253,7 @@ mod tests {
         StatusDoc {
             v: VERSION,
             version: "0.0.0".into(),
-            gateway: None,
+            devices: vec![],
             node: NodeStatus {
                 id: node(1),
                 name: Some("edge-vps".parse().expect("name")),

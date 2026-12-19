@@ -1,17 +1,15 @@
-//! The system's forwarding chain on a gateway (design/mesh.md section 10.1, design/devices.md
-//! section 6).
+//! The system's forwarding chain on a smart gateway (design/mesh.md section 10.1).
 //!
 //! Docker, and firewalls such as ufw, set the policy of the `filter FORWARD` chain to drop. An accept in
 //! nett's own table does not get past a drop in another table, so while this machine forwards for the
-//! mesh, rules at the top of that chain accept its traffic: on a mobile gateway alone, what comes from
-//! the mesh interface and goes back out of it (`-i nett0 -o nett0 -j ACCEPT`); on a smart gateway,
-//! everything from the mesh interface (`-i nett0 -j ACCEPT`) and the replies to it on connections
-//! already established (`-o nett0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT`), so the LAN
-//! opens no new connection into the mesh here. The rules are written the way `iptables-nft` writes
-//! those, so iptables, and Docker through it, keep reading the chain; nett's own forwarding chain
-//! still decides which traffic from the mesh interface passes. Each rule carries a comment nett finds
-//! it by, and goes when the machine stops forwarding and with the mesh interface. Other base chains on
-//! the forward hook that drop by default are reported, not changed.
+//! mesh, rules at the top of that chain accept its traffic: everything from the mesh interface (`-i
+//! nett0 -j ACCEPT`) and the replies to it on connections already established (`-o nett0 -m conntrack
+//! --ctstate RELATED,ESTABLISHED -j ACCEPT`), so the LAN opens no new connection into the mesh here.
+//! The rules are written the way `iptables-nft` writes those, so iptables, and Docker through it, keep
+//! reading the chain; nett's own forwarding chain still decides which traffic from the mesh interface
+//! passes. Each rule carries a comment nett finds it by, and goes when the machine stops forwarding and
+//! with the mesh interface. Other base chains on the forward hook that drop by default are reported,
+//! not changed.
 
 use rustix::net::netlink::NETFILTER;
 
@@ -28,41 +26,23 @@ use crate::dataplane::INTERFACE_NAME;
 const TABLE: &str = "filter";
 const CHAIN: &str = "FORWARD";
 
-/// The gateway nett's rules in `filter FORWARD` accept traffic for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Accept {
-    /// A mobile gateway alone: its devices' traffic goes back out of the mesh interface.
-    BackToMesh,
-    /// A smart gateway, whose advertised prefixes are behind another interface.
-    FromMesh,
-}
-
-impl Accept {
-    fn rules(self) -> &'static [Rule] {
-        match self {
-            Self::BackToMesh => &[Rule::Devices],
-            Self::FromMesh => &[Rule::Forwarding, Rule::Replies],
-        }
-    }
-}
-
 /// One of nett's rules in `filter FORWARD`, found by its comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rule {
-    /// `-i nett0 -o nett0 -j ACCEPT`
-    Devices,
     /// `-i nett0 -j ACCEPT`
     Forwarding,
     /// `-o nett0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT`
     Replies,
 }
 
-const RULES: [Rule; 3] = [Rule::Devices, Rule::Forwarding, Rule::Replies];
+const RULES: [Rule; 2] = [Rule::Forwarding, Rule::Replies];
+/// The comment of the rule releases up to 0.15 added for devices (design/devices.md section 9), which
+/// is removed wherever it is found.
+const DEVICES_COMMENT: &str = "nett: devices through this mobile gateway";
 
 impl Rule {
     fn comment(self) -> &'static str {
         match self {
-            Self::Devices => "nett: devices through this mobile gateway",
             Self::Forwarding => "nett: forwarding through this smart gateway",
             Self::Replies => "nett: replies through this smart gateway",
         }
@@ -105,30 +85,31 @@ struct Chain {
     drops: bool,
 }
 
-/// Makes the rules of the gateway `want` present while the chain drops by default, and every other
-/// rule of nett's absent. Returns the other forward chains that drop by default, as `<family> <table>
-/// <chain>`, for the problem the gateway lists while it forwards.
-pub(crate) fn reconcile(want: Option<Accept>) -> Result<Vec<String>, NlError> {
+/// Makes nett's rules present while this machine forwards and the chain drops by default, and absent
+/// otherwise. Returns the other forward chains that drop by default, as `<family> <table> <chain>`,
+/// for the problem the gateway lists while it forwards.
+pub(crate) fn reconcile(forwards: bool) -> Result<Vec<String>, NlError> {
     let chains = forward_chains()?;
     for family in [NFPROTO_IPV4, NFPROTO_IPV6] {
         let drops = chains
             .iter()
             .any(|c| c.family == family && c.table == TABLE && c.name == CHAIN && c.drops);
-        let wanted = want.filter(|_| drops).map_or(&[][..], Accept::rules);
+        let wanted: &[Rule] = if forwards && drops { &RULES } else { &[] };
         let ours = our_rules(family)?;
-        for (handle, _) in ours.iter().filter(|(_, rule)| !wanted.contains(rule)) {
+        let keep = |rule: &Option<Rule>| rule.is_some_and(|r| wanted.contains(&r));
+        for (handle, _) in ours.iter().filter(|(_, rule)| !keep(rule)) {
             delete(family, *handle)?;
         }
         let missing: Vec<Rule> = wanted
             .iter()
             .copied()
-            .filter(|rule| !ours.iter().any(|(_, r)| r == rule))
+            .filter(|rule| !ours.iter().any(|(_, r)| *r == Some(*rule)))
             .collect();
         if !missing.is_empty() {
             insert(family, &missing)?;
         }
     }
-    if want.is_none() {
+    if !forwards {
         return Ok(Vec::new());
     }
     Ok(chains
@@ -141,7 +122,7 @@ pub(crate) fn reconcile(want: Option<Accept>) -> Result<Vec<String>, NlError> {
 
 /// Removes nett's rules from both families, with the mesh interface.
 pub(crate) fn remove() -> Result<(), NlError> {
-    reconcile(None).map(|_| ())
+    reconcile(false).map(|_| ())
 }
 
 fn family_name(family: u8) -> &'static str {
@@ -194,8 +175,8 @@ fn forward_chains() -> Result<Vec<Chain>, NlError> {
 }
 
 /// Handles of the rules in this family's `filter FORWARD` that carry one of nett's comments, with
-/// the rule each is.
-fn our_rules(family: u8) -> Result<Vec<(u64, Rule)>, NlError> {
+/// the rule each is; `None` for one only earlier releases add.
+fn our_rules(family: u8) -> Result<Vec<(u64, Option<Rule>)>, NlError> {
     let mut m = Message::new(nft_type(NFT_MSG_GETRULE), NLM_F_DUMP);
     m.fixed(&nfgen(family, 0));
     m.attr_str(NFTA_RULE_TABLE, TABLE);
@@ -218,7 +199,9 @@ fn our_rules(family: u8) -> Result<Vec<(u64, Rule)>, NlError> {
                 NFTA_RULE_USERDATA => {
                     rule = RULES
                         .into_iter()
-                        .find(|r| payload == userdata(*r).as_slice());
+                        .find(|r| payload == userdata(r.comment()).as_slice())
+                        .map(Some)
+                        .or_else(|| (payload == userdata(DEVICES_COMMENT)).then_some(None));
                 }
                 _ => {}
             }
@@ -247,10 +230,6 @@ fn rule_message(family: u8, kind: Rule) -> Message {
     rule.attr_str(NFTA_RULE_CHAIN, CHAIN);
     let exprs = rule.begin_nested(NFTA_RULE_EXPRESSIONS);
     match kind {
-        Rule::Devices => {
-            interface(&mut rule, NFT_META_IIFNAME);
-            interface(&mut rule, NFT_META_OIFNAME);
-        }
         Rule::Forwarding => interface(&mut rule, NFT_META_IIFNAME),
         Rule::Replies => {
             interface(&mut rule, NFT_META_OIFNAME);
@@ -265,7 +244,7 @@ fn rule_message(family: u8, kind: Rule) -> Message {
     }
     verdict(&mut rule, NF_ACCEPT);
     rule.end_nested(exprs);
-    rule.attr(NFTA_RULE_USERDATA, &userdata(kind));
+    rule.attr(NFTA_RULE_USERDATA, &userdata(kind.comment()));
     rule
 }
 
@@ -305,8 +284,7 @@ fn interface(m: &mut Message, key: u32) {
 }
 
 /// The comment as nftables stores it in rule userdata: type, length, then the text with its NUL.
-fn userdata(kind: Rule) -> Vec<u8> {
-    let comment = kind.comment();
+fn userdata(comment: &str) -> Vec<u8> {
     let mut out = vec![UDATA_RULE_COMMENT, 0];
     out.extend_from_slice(comment.as_bytes());
     out.push(0);
@@ -328,11 +306,15 @@ mod tests {
 
     #[test]
     fn the_comment_is_one_nftables_userdata_entry() {
-        for kind in RULES {
-            let data = userdata(kind);
+        for comment in RULES
+            .map(Rule::comment)
+            .into_iter()
+            .chain([DEVICES_COMMENT])
+        {
+            let data = userdata(comment);
             assert_eq!(data[0], UDATA_RULE_COMMENT);
             assert_eq!(usize::from(data[1]), data.len() - 2);
-            assert_eq!(&data[2..data.len() - 1], kind.comment().as_bytes());
+            assert_eq!(&data[2..data.len() - 1], comment.as_bytes());
             assert_eq!(data.last(), Some(&0));
         }
     }

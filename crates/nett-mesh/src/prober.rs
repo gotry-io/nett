@@ -12,7 +12,7 @@ use nett_core::id::NodeId;
 use nett_trust::admission::Member;
 use nett_trust::keys::X25519PublicKey;
 
-use crate::config::{Candidate, PeerPathConfig, ProbeToken, Reachability};
+use crate::config::{Candidate, DeviceRelayDoc, PeerPathConfig, ProbeToken, Reachability};
 use crate::event::Event;
 use crate::key::PrivateKey;
 use crate::path::{
@@ -719,6 +719,17 @@ impl Prober {
             .iter()
             .map(|(id, p)| (KeyId::of(p.public_key.as_bytes()), id.clone()))
             .collect();
+    }
+
+    /// Measures the relays of the devices linked with this `dial-only` machine too, after
+    /// [`Prober::update`]: the probes tell each relay where the machine's WireGuard port is, and hold
+    /// the NAT mapping the devices' traffic uses (design/devices.md section 7).
+    pub fn monitor_device_relays(&mut self, relays: &[DeviceRelayDoc]) {
+        for r in relays {
+            self.monitored
+                .entry((KeyId::of(r.relay.as_str().as_bytes()), Via::Udp))
+                .or_insert_with(|| (r.endpoint, ProbeKey::from_token(&r.token.0), None));
+        }
     }
 
     /// Endpoint of the current path: with path selection state it is taken from it, otherwise from the first

@@ -245,24 +245,33 @@ pub(crate) fn overview(doc: &StatusDoc, now: Timestamp) -> String {
         }
     }
 
-    if let Some(gateway) = &doc.gateway {
+    if !doc.devices.is_empty() {
         out.push('\n');
-        let mut rows =
-            vec![["DEVICE", "ADDRESS", "FROM", "HANDSHAKE", "RECEIVED", "SENT"].map(str::to_owned)];
-        for d in &gateway.devices {
+        let mut rows = vec![
+            [
+                "DEVICE",
+                "ADDRESS",
+                "RELAY",
+                "HANDSHAKE",
+                "RECEIVED",
+                "SENT",
+            ]
+            .map(str::to_owned),
+        ];
+        for d in &doc.devices {
             rows.push([
                 labelled(d.name.as_ref().map(|n| n.as_str()), d.credential.as_str()),
                 d.mesh.first().map_or_else(dash, ToString::to_string),
-                d.endpoint.map_or_else(dash, |e| e.to_string()),
+                d.relay
+                    .name
+                    .as_ref()
+                    .map_or_else(|| d.relay.id.to_string(), ToString::to_string),
                 d.last_handshake.map_or_else(dash, |t| ago(t, now)),
                 bytes(d.rx_bytes),
                 bytes(d.tx_bytes),
             ]);
         }
         out.push_str(&table(&rows));
-        if gateway.ipv6_forwarding == Some(false) {
-            out.push_str("IPv6 forwarding is off: devices reach other machines over IPv4 only.\n");
-        }
     }
 
     if !doc.problems.is_empty() {

@@ -524,7 +524,10 @@ impl<S: Sessions> Plane<S> {
         let Some(key) = self.route(ip.dst) else {
             return;
         };
-        self.filter.outbound(&ip, now);
+        // With the kernel's netfilter, the kernel has filtered this packet, as in `deliver`
+        if !self.netfilter && !self.filter.outbound(&ip, now) {
+            return;
+        }
         let mut outputs = Vec::new();
         self.sessions.send(&key, &packet[..ip.len], &mut outputs);
         self.apply(outputs, now, out);
@@ -831,6 +834,7 @@ mod tests {
                     matches: vec![Match::Source(IpPrefix::host(a.mesh))],
                     accept: true,
                 }],
+                devices: vec![],
             });
         }
         (a, b)
@@ -982,6 +986,7 @@ mod tests {
                 to_host(nett_trust::payload::Protocol::Tcp, 8080),
                 to_host(nett_trust::payload::Protocol::Udp, 53),
             ],
+            devices: vec![],
         });
         g.plane
             .set_forwarding(vec!["192.0.2.0/24".parse().expect("prefix")]);
@@ -1105,6 +1110,7 @@ mod tests {
                 matches: vec![Match::Source(IpPrefix::host(m.mesh))],
                 accept: true,
             }],
+            devices: vec![],
         });
         let direct = tcp(m.mesh, 40002, g.mesh, FORWARD_PORT, SYN);
         let out = send_raw(&mut m, &g, &direct);

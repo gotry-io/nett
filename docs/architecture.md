@@ -25,7 +25,7 @@ This document is the overall design of nett: what runs on each machine, how the 
      nett daemon (+ nett-relay) at home        (join via the smart gateway,
                                                 nothing to install)
 
-External: phone ─standard WireGuard─► mobile gateway
+External: phone ─standard WireGuard─► relay ─► each machine the rules let it reach
 ```
 
 **Three planes**
@@ -83,7 +83,6 @@ The mesh module and the following roles can be switched. Roles are written in th
 |---|---|---|
 | **mesh** module | Runs the mesh; this machine joins the mesh directly (see above) | Nodes that join the mesh directly |
 | `relay` | Relays for other nodes in the nett daemon, and runs nett-relay while the relay serves TLS (section 6.4) | `public` nodes |
-| `gateway` | Mobile gateway (section 7) | The Hub host or other `public` nodes |
 | `subnet_router` | Smart gateway; brings a LAN prefix into the mesh (section 6.6) | One per LAN |
 | `edge` | Declares that this machine runs an Edge and how to identify traffic sent by the Edge; an Edge address is allocated accordingly (section 8) | Ingress nodes |
 
@@ -201,7 +200,7 @@ Reachability is detected jointly by the node and the Hub, with IPv4 and IPv6 jud
 
 ### 6.6 LAN access
 
-A LAN needs only one host running nett as the **smart gateway** (subnet router): it brings the whole LAN prefix into the mesh, with full path selection and switchover. Other hosts on the LAN do not need any mesh software. The smart gateway forwards what the access rules allow with its own LAN address as the source, so LAN hosts need no route back to the mesh, as with Tailscale's and NetBird's subnet routers; a service that needs the visitor's real IP runs on a member instead (ADR 0015). Advertised LAN prefixes are open only to the user's devices by default, and a member routes only the prefixes its rules let it reach, never the LAN it is on (design/mesh.md section 10).
+A LAN needs only one host running nett as the **smart gateway** (subnet router): it brings the whole LAN prefix into the mesh, with full path selection and switchover. Other hosts on the LAN do not need any mesh software. The smart gateway forwards what the access rules allow with its own LAN address as the source, so LAN hosts need no route back to the mesh, as with Tailscale's and NetBird's subnet routers; a service that needs the visitor's real IP runs on a member instead (ADR 0015). Advertised LAN prefixes are closed by default, to members and devices alike, and a member routes only the prefixes its rules let it reach, never the LAN it is on (design/mesh.md section 10).
 
 ### 6.7 Fallback
 
@@ -209,15 +208,16 @@ tailscale (Headscale + derper + tailscaled) is an optional fallback: it is used 
 
 ## 7. Phone access
 
-The phone side is compatible with **any standard WireGuard client**: nett exports a standard configuration (a configuration file and a QR code) and does not pin a client; a client that takes WireGuard settings in a format of its own, such as a proxy app's WireGuard outbound, is set up from the same fields (ADR 0018). The configuration has **one entry, the mobile gateway** (ADR 0008):
+The phone side is compatible with **any standard WireGuard client**: nett exports a standard configuration (a configuration file and a QR code) and does not pin a client; a client that takes WireGuard settings in a format of its own, such as a proxy app's WireGuard outbound, is set up from the same fields (ADR 0018). The configuration has **one peer per machine, all reached through one relay** (ADR 0008):
 
 ```
-Phone ── mobile gateway (standard WireGuard) → the nodes, and the LAN prefixes advertised in the mesh;
-         beyond the gateway the path layer selects and switches paths
+Phone ══ WireGuard session with each machine ══ the machine, and the LAN prefixes it advertises
+      └─ one relay (a `public` node) forwards the ciphertext, also to machines behind NAT
 ```
 
-- At any time, each credential of a device belongs to only one mobile gateway, which advertises that credential's address on its behalf; the configuration lists the mobile gateway as its DNS server;
-- The mobile gateway is a WireGuard interface on the Hub host (or another `public` node); the path beyond the gateway is handled by the nett path layer;
+- A device is trusted and permitted like a machine: its sessions end at the machines it talks to, and it reaches only what access rules allow (ADR 0023). The relay can delay or drop its traffic, and neither reads it nor sends any as the device (design/devices.md section 7);
+- A standard client filters nothing that comes in, so each machine applies the rules to the connections it opens to a device;
+- A machine the user names answers the device's name queries (design/names-and-diagnostics.md section 2.1);
 - A device can have multiple credentials (for example, one each for two different client programs), each revocable independently, with permissions granted per device;
 - A proxy app's WireGuard outbound set up from the standard configuration carries the mesh prefixes beside the proxy, so the mesh does not take the phone's only VPN slot;
 - The phone app and Windows arrive in M3, when they are full members and choose paths themselves, directly to home and to other nodes (ADR 0018).
@@ -242,7 +242,7 @@ The Edge is a reverse proxy the user runs on the ingress node, and any implement
 **Services that trust by source**:
 
 - The translated address must never be a loopback address; when forwarding to a service on the host, use the host's LAN address and never `host.docker.internal` (fact 2 in section 17). The one way mesh traffic reaches a service from loopback is a port the member serves (ADR 0028), which is for services that give loopback no extra trust;
-- Advertised LAN prefixes are open only to the user's devices by default;
+- Advertised LAN prefixes are closed by default, to members and devices alike;
 - An Edge address cannot reach any target by default; which hosts and ports it can reach is written by the user in the access rules. These rules belong to the signed access rule set: adding or changing an origin target amounts to exposing an internal port to the public network, so widening requires a signature (design/mesh.md section 12);
 - Origin traffic from the Edge to a service on the same host does not go through the mesh and is not subject to these rules.
 
@@ -311,7 +311,7 @@ The Hub is the control plane and the node is the executor:
 | **nett-node stops** (a panic) | Mesh and automatic switching, DNS, Edge origin traffic | Status reporting, configuration changes, upgrades | The daemon starts it again after 5 seconds; the mesh keeps working meanwhile (ADR 0013) |
 | **The nett daemon stops** (crash, upgrade, killed by the OOM killer) | On Linux, kernel WireGuard keeps the interface and the current paths | Path switching, DNS; all paths pause on macOS and the userspace data plane, whose TUN interface goes with the process | The service manager restarts it automatically; it loads the trust store first, then the desired state (design/mesh.md section 4.2) |
 | **Reverse proxy in front of the Hub stops** | The mesh | The Hub's API; nodes that connect to the Hub through this host | Nodes switch to other endpoints in the Hub endpoint list |
-| **Hub host goes down** | Paths and services that do not go through this host | All of the above, plus the reverse proxy, relay and mobile gateway on this host | The path layer routes around it automatically; see 12.3 |
+| **Hub host goes down** | Paths and services that do not go through this host | All of the above, plus the reverse proxy and the relay on this host, with the devices that connect through it | The path layer routes around it automatically; see 12.3 |
 | **A node goes down** | The remaining nodes; paths that use it as a relay route around it automatically | Services on that node | — |
 | **A path degrades or breaks** | — | — | The path layer switches within seconds and connections are not interrupted |
 
@@ -320,7 +320,7 @@ The Hub is the control plane and the node is the executor:
 1. **Multi-point connectivity**: a `dial-only` node connects to at least two `public` nodes.
 2. **At least two usable relays**, on different hosts. This is a redundancy floor, not a limit on the number of relays.
 3. **The mesh does not depend on the control plane being online**: the topology and keys are persisted locally on each node and do not expire; when the Hub is absent, nodes keep selecting paths and switching.
-4. **Multiple mobile gateways can be deployed**; a device credential moves to the gateway it connects to (mesh.md section 13).
+4. **A device uses one relay**: a standard WireGuard client cannot choose between two, so while that relay is down its devices reach nothing in the mesh, until the phone app, which chooses paths itself (ADR 0008).
 5. **Backup and rebuild**: the Hub's database, together with the Hub identity private key, is encrypted with the backup public key and pulled periodically by other nodes (the Hub never connects to nodes); an operations manual for rebuilding the Hub on another host is provided. The node's endpoint list includes a backup entry, so after the Hub moves, nodes connect to the new Hub automatically. A backup always lags behind the state of the nodes; on restore the site directory pushes back the signed artifacts in effect, and once the site state lives on the Hub, the nodes send them back (protocol.md section 6.4, design/hub.md section 8.2).
 
 ## 13. Packaging, installation and operation
@@ -380,7 +380,7 @@ curl -fsSLo nett.tar.gz https://hub.example.com/dl/nett-<version>-<target>.tar.g
 - The token is valid once and expires quickly;
 - You can also download manually, verify the signature with minisign, then run `sudo nett install <token>`;
 
-**Phone**: no nett installation is needed. Once device credentials and the mobile gateway are implemented, the `nett site` command generates a standard WireGuard configuration (a configuration file and a QR code, ADR 0008) that any WireGuard client can import.
+**Phone**: no nett installation is needed. `nett site device add` generates a standard WireGuard configuration (a configuration file and a QR code, ADR 0008) that any WireGuard client can import.
 
 ### 13.4 Commands
 
@@ -419,7 +419,7 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 | LAN host | Other machines at home | Does not run nett | Through the smart gateway | Add an alias when a name is needed (design/mesh.md section 11) |
 | macOS host | A Mac (including laptops) | The nett daemon, native | Native member: userspace WireGuard + utun (ADR 0018) | A container on it that runs nett's image is a member of its own (ADR 0016) |
 | HAOS device | A device running Home Assistant OS | The nett daemon in the app, optionally nett-relay | Kernel WireGuard (ADR 0017) | Can act as a smart gateway |
-| Device | Phone | Any WireGuard client, from the standard configuration | Through the mobile gateway (ADR 0008) | Does not run nett; the app arrives in M3 |
+| Device | Phone | Any WireGuard client, from the standard configuration | A session with each machine, through a relay (ADR 0008) | Does not run nett; the app arrives in M3 |
 
 ## 14. Supported platforms and external integrations
 
@@ -483,7 +483,7 @@ No usage data is collected or reported by default.
 | Network environment | UDP throttled or identified, poor cross-border line quality at evening peak, domain filing restrictions | TLS transport as a fallback; the mesh measures continuously and reports line quality; whether a given transport (for example, TLS by IP without SNI) is usable in a given network is decided by measurement, not assumed |
 | Resource budget | Up to two resident processes per node (the nett daemon, and nett-relay on relays): idle, the daemon ≤ 8 MB and nett-relay ≤ 5 MB of private memory, ≤ 10 MB together (CLAUDE.md hard rule 14) | Measured as private memory per process and PSS per machine, RSS recorded beside them (CLAUDE.md, "Resource discipline"); fragment reassembly is spilled to disk; a soak test at every milestone |
 | Cloud security groups can only be changed by hand | Cannot be automated | The port list in design/mesh.md section 5.4, and `nett doctor` gives specific hints |
-| The Hub host is the largest single point | The Hub, reverse proxy, relay and mobile gateway are concentrated on one machine | Section 12.3; encrypted backups are pulled by other nodes |
+| The Hub host is the largest single point | The Hub, the reverse proxy and the devices' relay are concentrated on one machine | Section 12.3; encrypted backups are pulled by other nodes |
 
 ## 17. Facts learned in practice
 

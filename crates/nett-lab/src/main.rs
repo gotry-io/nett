@@ -88,9 +88,9 @@ const USAGE: &str = "usage:
       name, and back on it within seconds of a reload of Caddy; needs caddy on PATH; --duration
       then rests on that path and measures memory as `resources` does)
   nett-lab run devices --topology devices.toml --nett <path/to/nett> --out <dir>
+      (scenario 30: plain WireGuard clients, end to end with each machine through one relay)
   nett-lab run gateway --topology gateway.toml --nett <path/to/nett> --out <dir>
       (scenario 37: a smart gateway forwards what the rules allow to a LAN host that runs no nett)
-      (WireGuard clients through a mobile gateway whose FORWARD chain drops, as Docker sets it)
   nett-lab run gateway-forwarding --topology gateway-forwarding.toml --nett <path/to/nett> --out <dir> [--duration IDLE_SECONDS]
       (scenario 38: a smart gateway without nftables, as on DSM, forwards connections; it then
       rests IDLE_SECONDS, 600 by default, and its daemon's memory is measured against the idle

@@ -1,65 +1,62 @@
-# Devices and the Mobile Gateway
+# Devices
 
 - Status: draft
 - Phase: M1, stage 7 (roadmap)
-- Related: ADR [0008](../adr/0008-phones-through-mobile-gateway.md), [0018](../adr/0018-client-platforms.md); mesh.md sections 4, 12 and 13; auth.md sections 9 and 10; site.md
+- Related: ADR [0008](../adr/0008-devices-end-to-end.md), [0011](../adr/0011-nett-relay.md), [0018](../adr/0018-client-platforms.md), [0023](../adr/0023-access-default-deny.md); mesh.md sections 4, 5, 12 and 13; auth.md sections 9 and 10; site.md
 
 ## 1. Goal
 
-A phone or a computer that does not run nett joins the mesh with a standard WireGuard client: the user adds it on the computer that holds the site, imports the configuration on the device, and from then on the device reaches the machines its permissions allow through one mobile gateway (ADR 0008). Nothing of nett is installed on the device, and the device's private key exists only in the configuration it imports.
+A phone or a computer that does not run nett joins the mesh with a standard WireGuard client: the user adds it on the computer that holds the site, imports the configuration on the device, and from then on the device reaches what the access rules allow. It is trusted and permitted like a machine: its WireGuard sessions end at the machines it talks to, the relay between them forwards ciphertext (ADR 0008), and without a rule it reaches nothing (ADR 0023). Nothing of nett is installed on the device, and the device's private key exists only in the configuration it imports.
 
 ## 2. Scope
 
 | Included | Not included |
 |---|---|
 | Devices with one WireGuard credential each, added and removed with `nett site device` | More than one credential per device |
-| The `gateway` role on a public Linux machine with kernel WireGuard | A gateway on the userspace data plane (DSM, macOS), and a second gateway a credential moves to (mesh.md section 13) |
-| Devices that reach every machine, and limited devices that reach only what rules allow (section 5) | |
-| Names: every machine resolves `<device>.nett.internal`; a device added with `--dns` uses its gateway as its DNS server, which forwards its other queries (names-and-diagnostics.md section 2.1) | DNS over TCP from devices |
+| Connections between a device and machines, in either direction, and from a device to the LAN prefixes machines advertise, as rules allow | Connections between two devices |
+| Any machine on either data plane, `public` or `dial-only`, as the other end | A second relay a device moves to |
+| Names: every machine resolves `<device>.nett.internal`; a device added with `--dns <machine>` uses that machine as its DNS server, which forwards its other queries (names-and-diagnostics.md section 2.1) | DNS over TCP from devices |
 | Export of a standard WireGuard configuration (file and QR code) | Configurations in the formats of particular apps: a client that takes WireGuard settings in a format of its own, such as a proxy app's WireGuard outbound, is set up from the same fields |
-| The devices a gateway serves, with their last handshake, in that gateway's status | Devices in `nett site status` |
+| The devices that connect to a machine, with their last handshake, in that machine's status | Devices in `nett site status` |
 
 ## 3. Commands
 
 ```
-$ nett site device add work --gateway gw --limited
-~ gw: mobile gateway for devices
-+ work (device, limited), 100.88.0.9, through gw
+$ nett site device add phone --relay gw --dns nas
++ phone (device), 100.88.0.10, through the relay on gw
+Access rules v14 -> v15:
+  + r11  phone (100.88.0.10) -> nas (100.88.0.4)  53/udp  DNS
 Sign and push? [y/N] y
 Pushed. 7 of 7 machines applied.
-Wrote ./work.conf (WireGuard).
+Wrote ./phone.conf (WireGuard), with a peer for each of 7 machines.
 It holds the device's private key, and nett keeps no copy: import it, then delete it.
-<QR code of work.conf>
+phone reaches what rules allow: nett site allow phone <machine> <ports>
+<QR code of phone.conf>
 
-$ nett site allow work gw 8081/tcp --note "admin console"
-Access rules v14 -> v15:
-  + r11  work (100.88.0.9) -> gw (100.88.0.2)  8081/tcp  admin console
-
-$ nett site device add phone
-+ phone (device), 100.88.0.10, through gw
+$ nett site allow phone nas 443/tcp
 Access rules v15 -> v16:
-  + phone (100.88.0.10) -> every machine and route  all ports
+  + r12  phone (100.88.0.10) -> nas (100.88.0.4)  443/tcp
 
 $ nett site devices
-NAME   ADDRESS      GATEWAY  ACCESS
-phone  100.88.0.10  gw       every machine
-work   100.88.0.9   gw       rules only
+NAME   ADDRESS      RELAY  REACHES
+phone  100.88.0.10  gw     nas
 
-$ nett site device remove work
+$ nett site device peers phone
+$ nett site device remove phone
 ```
 
-- `nett site device add <name>` adds a device with one credential: the signing tool generates the key pair, assigns the next mesh address pair (mesh.md section 3), signs the credential, and writes the exported configuration (section 8). `--limited` makes it reach only what rules allow (section 5);
-- **`--dns`** writes the gateway's mesh address into the configuration as its DNS server, so the device resolves names under `nett.internal`, and `nett.internal` as its search domain, so a name alone, such as `nas`, resolves too. Every WireGuard client takes an entry of `DNS` that is not an address as a search domain (wg-quick v1.0.20260223, wireguard-apple 1.0.16-27 `dnsSearch`, wireguard-android 1.0.20260315 `dnsSearchDomains`). A standard WireGuard client then sends all its queries there, and the gateway forwards the others to its own resolver (names-and-diagnostics.md section 2.1): while the gateway is out of reach, the device resolves nothing until its tunnel is off. Without `--dns` the device keeps its own DNS and uses mesh addresses. With a Hub, the Hub and every machine run a release that forwards for devices before `--dns` is used. A device added earlier can use the gateway too: add `DNS = <the gateway's mesh IPv4>, nett.internal` to its `[Interface]`;
-- **The gateway is chosen with the device**: `--gateway <machine>` names the `public` machine the device joins through. The first device names one; later ones come through the same one unless they name another, and need to name one once devices come through more than one. A credential's gateway is fixed when it is created;
-- **A machine is a mobile gateway while devices come through it**: its node policy has the `gateway` role from the first device that names it, signed in the same change, until its last device is removed, when the role goes with it and nett's rule in the system's forwarding chain too (section 6). Machines do not go through gateways. A gateway cannot be removed, or become `dial-only`, while devices come through it;
+- `nett site device add <name>` adds a device with one credential: the signing tool generates the key pair, assigns the next mesh address pair (mesh.md section 3), signs the credential, and writes the exported configuration (section 8);
+- **`--relay <machine>`** names the machine whose relay the device connects through (site.md section 4.1). Left out, it is the relay the other devices use when they all use one, or the site's only relay. It is fixed when the device is added. A machine cannot be removed, become `dial-only` or stop its relay while devices come through it;
+- **`--dns <machine>`** writes that machine's mesh address into the configuration as the device's DNS server, so the device resolves names under `nett.internal`, and `nett.internal` as its search domain, so a name alone, such as `nas`, resolves too. Every WireGuard client takes an entry of `DNS` that is not an address as a search domain (wg-quick v1.0.20260223, wireguard-apple 1.0.16-27 `dnsSearch`, wireguard-android 1.0.20260315 `dnsSearchDomains`). The device gets one ordinary rule with it, to that machine on `53/udp`, listed with the change and removable like any other. A standard WireGuard client then sends all its queries there, and the machine forwards the others to its own resolver (names-and-diagnostics.md section 2.1): while the machine is out of reach, the device resolves nothing until its tunnel is off. Whoever controls the DNS server can answer a name with the address of something else, so it is better a machine at home than the relay's. Without `--dns` the device keeps its own DNS and uses mesh addresses;
+- **`nett site device peers <name>`** prints the peers of the device's configuration as they are now, for the machines added since it was exported. nett keeps no copy of the device's private key, so it prints no whole configuration;
 - `nett site device remove <name>` revokes the device's credential (identity revocation, auth.md section 10.4) and deletes the rules that name it, as `remove` does for a machine (site.md section 5.1);
-- `nett site devices` lists the devices with their gateways; `--json` gives the full content;
-- Devices and machines share one namespace of names, so rules name either: `nett site allow work gw 8081/tcp`, `nett site allow mac phone 22/tcp`;
+- `nett site devices` lists the devices, the machine whose relay each uses and what its rules name; `--json` gives the full content;
+- Devices and machines share one namespace of names, so rules name either: `nett site allow phone gw 8081/tcp`, `nett site allow mac phone 22/tcp`. A rule with devices on both sides is refused;
 - These are modifying commands like the others (site.md section 7): changes are listed, confirmed, signed and delivered.
 
 ## 4. Signed material and the desired state
 
-- **Artifact `device_credential`** (auth.md section 10.1), signed with the recovery key in an `enrollment_policy` payload like the site's other artifacts:
+- **Artifact `device_credential`** (auth.md section 10.1), signed in an `enrollment_policy` payload like the site's other artifacts:
 
   ```json
   {
@@ -72,64 +69,83 @@ $ nett site device remove work
   ```
 
   A credential has no version: it is created once and revoked for good. A new configuration for a device is a new credential with a new ID and a new address;
-- **Role `gateway`** in the node policy (auth.md section 10.1). It is the trust that lets a machine send traffic from the addresses of the devices it serves (auth.md section 2);
 - **Revocation `device_credential`** by credential ID, kept permanently like a node revocation;
-- **Desired state**: a new list `devices`, one entry per credential: the signed credential, the gateway it belongs to and the device's name. The gateway is not signed: it says which `gateway` machine carries the credential, which the Hub may later move between gateways (mesh.md section 13). The name is for display only;
-- **Every machine verifies each credential** before using it: the signature, the ID not revoked, the addresses inside the mesh prefixes and overlapping no member or other credential, and the named gateway an admitted member with the `gateway` role. A credential that fails is rejected alone and listed, as a member is;
+- **Desired state**: a list `devices`, one entry per credential: the signed credential, the machine whose relay it uses, the device's name, and whether this machine is a peer of it (section 6). Only the credential is signed. The rest lets nobody in: a machine that is wrongly made a peer of a device still denies what no signed rule allows, and a relay only ever sees ciphertext;
+- **Every machine verifies each credential** before using it: the signature, the ID not revoked, the addresses inside the mesh prefixes and overlapping no member or other credential. A credential that fails is rejected alone and listed, as a member is;
 - **Limits**: at most 256 credentials in a desired state, like members.
 
 ## 5. Access
 
-- **Devices that reach every machine** (the default; mesh.md section 12): the signing tool expands them into one allow rule of the signed rule set, from the addresses of these devices to the mesh prefixes and every advertised route, on all ports. Machines enforce the signed rule set as they do now and need no notion of the user's devices;
-- **Limited devices** (`--limited`) get no such rule: like a member, a limited device reaches only what a rule names it in. A limited device added with `--dns` gets one ordinary rule with it, to its gateway on `53/udp`, listed with the change and removable like any other;
-- **Towards devices**: connections to a device are denied unless a rule allows them, from members and from other devices alike;
-- `nett site rules` lists the expanded rule for devices first, without a number, so what devices reach is visible in the same list;
-- The rule set is installed on every machine (mesh.md section 12), so the gateway filters the device traffic it forwards and the machine it reaches filters it again.
+- A device reaches only what a rule names it in, like a member (ADR 0023): machines, their served ports (mesh.md section 12.1) and the prefixes they advertise. Connections to a device are denied the same way unless a rule allows them;
+- **From a device**: each machine filters what its own device peers send, against the signed rule set it enforces for members (mesh.md section 12). WireGuard accepts a device's addresses only from the device's key, so the filter's source address is proven by the device's own session;
+- **To a device**: a standard WireGuard client filters nothing that comes in, so the machine that opens the connection applies the same rules to it as it leaves, on both data planes, after source translation: to the address the device would see. Only a machine linked with the device (section 6) has a session with it at all. Netmaker filters for its plain WireGuard clients on their gateway (v1.8.0 `logic/acls.go`, `GetFwRulesOnIngressGateway`); Tailscale and NetBird filter in the client on the device itself (v1.106.7 `wgengine/filter/filter.go`, `RunIn`; v0.85.2 `client/firewall/uspfilter`), as nett's phone app will (M3);
+- **The limit of this**: a linked machine in an attacker's hands can leave that filter out and open connections to the device, from its own address. The device's own firewall, or having no service listening, as on a phone, is what stops it there; a computer that joins as a device and offers services keeps its firewall on.
 
-## 6. The gateway
+## 6. The machines a device connects to
 
-- **Peers**: each credential assigned to this gateway is a WireGuard peer on `nett0` with the credential's addresses as `AllowedIPs`, no endpoint (the device connects, and the kernel keeps the address it connects from) and no keepalive. Device peers are not members: the path layer does not probe them, switch their paths or ask them to handshake again. Filter rules are installed before peers are added, as for members (hard rule 6);
-- **Port**: devices use the machine's WireGuard port; the gateway listens on nothing new. A handshake from a key that is not a configured peer gets no answer;
-- **Forwarding**: nett's forwarding chain on `nett0` accepts traffic from `nett0` to `nett0` whose source or destination is a device this gateway serves, and treats the rest of what arrives on `nett0` to be forwarded as on a smart gateway (mesh.md section 10.1): the machine's own containers' published ports and replies to connections already established, such as those its containers open into the mesh, pass, and the rest is dropped;
-- **Kernel forwarding**: the gateway needs IPv4 forwarding (`net.ipv4.ip_forward`). nett checks it and does not change it: while it is off, the gateway lists a problem, as a node with advertised routes does (status.md section 6). IPv6 forwarding (`net.ipv6.conf.all.forwarding`) is checked the same way; while it is off, devices reach other machines over IPv4 only, and the gateway's status says so;
-- **Host firewalls that drop forwarded traffic**: Docker, and firewalls such as ufw, set the policy of the system's `filter FORWARD` chain to drop. An accept in nett's own table does not get past a drop in another table, so the gateway adds one rule at the top of that chain, accepting traffic from `nett0` to `nett0` (everything from `nett0` on a machine that is also a smart gateway, mesh.md section 10.1), when the chain exists in nftables (`iptables-nft`) and drops by default. The rule is written as `iptables-nft` writes `-i nett0 -o nett0 -j ACCEPT`, so iptables, and Docker through it, keep reading the chain, and carries a comment nett finds it by; nett removes it with the gateway's last device and with the mesh interface. nett's own forwarding chain still decides which of that traffic passes. The gateway installs its forwarding again every minute, so a firewall that starts after it (Docker at boot) is covered. A base chain in another nftables table that drops forwarded traffic by default is listed as a problem that names it; `iptables-legacy`, which nett cannot read, is covered in the troubleshooting guide. Tailscale, as a subnet router, inserts its rules into the system's forwarding chain the same way; the rule is listed in release.md section 8;
-- **Status**: `nett status` on the gateway lists the devices it serves: name, address, where it last connected from, last handshake, bytes received and sent.
+- **Links**: a device has a link with every machine a rule names together with it, in either direction, a machine whose routes a rule names included, and with the machine whose relay it uses. The last one holds the NAT mapping in front of the device: its peer is the one with a keepalive (section 8);
+- **Peers**: on both data planes, each device linked with a machine is a WireGuard peer on `nett0` there, with the credential's addresses as `AllowedIPs` and no keepalive. A `dial-only` machine adds it with the relay's port as its endpoint, so it can open a connection to the device before the device's first handshake; a `public` one adds it without an endpoint. From then on WireGuard keeps the address the device's packets come from, which is the relay's. Device peers are not members: the path layer does not probe them, switch their paths or ask them to handshake again. Filter rules are installed before peers are added, as for members (hard rule 6);
+- **After a restart** on the userspace data plane, which loses its sessions, WireGuard on the device handshakes again once what it sent has gone unanswered for 15 seconds;
+- **Status**: `nett status` on a machine lists the devices linked with it: name, address, relay, last handshake, bytes received and sent.
 
-## 7. Other machines
+## 7. The relay
 
-- The gateway's peer gets the addresses of the credentials assigned to it in its `AllowedIPs` (mesh.md section 4), on the kernel and the userspace data plane alike; packets from a device's address are accepted only from its gateway, and replies to it go to the gateway;
-- The site composes a connection between the gateway and every machine a device reaches or that may reach a device (site.md section 6), so the gateway has a path to it;
-- `nett whois <address>` answers for a device address from the verified credential: the device's name and the gateway it comes through.
+The relay forwards between a device and the machines it has links with, and only for credentials it verified (hard rule 4). To the relay a device is a member whose address it learns from handshakes, as a `dial-only` member's (mesh.md section 5.2), with three differences, since a device runs plain WireGuard, sends no probes and does not measure paths:
+
+- **Reaching a `dial-only` machine**: the machine may have no session through this relay whose handshake would have told the relay where it is. A `dial-only` machine with device links therefore measures that relay as it measures the relays among its candidates, with an authenticated probe from its WireGuard port every 5 seconds (mesh.md section 7), and the relay sends a device's handshakes to the address the latest one came from. Only a probe sent later than every probe before it moves that address, so a replayed one does not. The probes also hold the NAT mapping the device's traffic uses. The address is kept apart from the binding the machine's member links use, which may be on another transport: a handshake that comes over plain UDP from no known machine's address goes there, every other one to the binding;
+- **A device that changes networks**: WireGuard roams without a handshake, so the relay follows the device's data. Data for a session that comes from another address than the device's shows where it may be now; what goes back is sent to both addresses, for every session at the old one, until data comes from the new address after the old one has been silent for 10 seconds, when the sessions move there. Prototype measurements: a transfer continued after 3 milliseconds, where a relay that keeps the old address waits for the next handshake, 15 seconds. A `public` machine's address comes from the assignment and a `dial-only` one's from its probes, so data never moves theirs;
+- **Binding**: a device's handshake that would move its binding within the rate limit is forwarded and leaves the binding as it is. Each session goes back to the address its own handshake came from, so a client that uses a socket per peer works too.
+
+The relay cannot verify data, as it cannot verify handshakes (mesh.md section 5.2): someone who sees a device's packets on the way can send one with the same session index from elsewhere and get copies of the ciphertext, or interrupt the session until the device sends again. Nothing is disclosed.
+
+**What the relay's machine can do when it is compromised**: drop or delay a device's traffic; see which machines the device talks to, when and how much; use the rules of its own machine; open connections to the device, like every machine linked with it (section 5); and, when it is the device's DNS server, answer names wrongly. It cannot read what the device exchanges with other machines or send any of it as the device.
 
 ## 8. Exported configuration
 
-The signing tool writes the file with mode `0600`, refusing to overwrite an existing file, in the current directory or `--out <dir>`, and prints the QR code of the WireGuard configuration when its output is a terminal. The private key is generated in memory, written only into this file and the QR code, and never stored in the site or sent to the Hub (auth.md section 9).
+The signing tool writes the file with mode `0600`, refusing to overwrite an existing file, in the current directory or `--out <dir>`, and prints the QR code of the WireGuard configuration when its output is a terminal wide enough for it. The private key is generated in memory, written only into this file and the QR code, and never stored in the site or sent to the Hub (auth.md section 9).
 
 ```ini
-# work.conf
+# phone.conf
 [Interface]
 PrivateKey = …
 Address = 100.88.0.9/32, fd…::9/128
 MTU = 1280
-DNS = <the gateway's mesh IPv4>, nett.internal   # only with --dns
+DNS = <the DNS machine's mesh IPv4>, nett.internal   # only with --dns
 
 [Peer]
-PublicKey = <the gateway's mesh public key>
-Endpoint = <the gateway's public address>:<port>
-AllowedIPs = 100.88.0.0/16, fd…::/48, <advertised routes>
+PublicKey = <gw's mesh public key>
+Endpoint = <gw's public address>:<relay port>
+AllowedIPs = 100.88.0.2/32, fd…::2/128
 PersistentKeepalive = 25
+
+[Peer]
+PublicKey = <nas's mesh public key>
+Endpoint = <gw's public address>:<relay port>
+AllowedIPs = 100.88.0.4/32, fd…::4/128, <the routes nas advertises>
 ```
 
-- `AllowedIPs` covers the mesh prefixes and the advertised routes, whatever the device may reach: the rule set decides what passes, and the configuration stays valid when rules change;
-- A route advertised after the configuration was exported is not in it, so the device does not send traffic for it through its gateway: add the prefix to the device's `AllowedIPs` in its WireGuard app, or remove the device and add it again for a new configuration. nett keeps no copy of the device's private key, so it cannot export the same configuration again;
-- The MTU equals the mesh interface's (1280), so the packets a device sends fit `nett0` when the gateway forwards them;
-- The QR code is generated by `qrcodegen` (MIT), with no dependencies of its own, 17 KiB of code in `nett`. It is drawn with light modules as blocks, as `qrencode -t UTF8` does, for a terminal with light text on a dark background; the file imports the same configuration where the code does not scan.
+- **`AllowedIPs`** of a peer are the machine's mesh addresses, its Edge addresses, so a service it runs behind its Edge can answer and open connections a rule allows, and the routes it advertises;
+- **A peer for every machine** that has joined, whatever the device may reach: the rules decide which machines answer, and the configuration stays valid when rules change. A peer costs nothing until the device sends to it. The configuration therefore names every machine's public key and mesh address, but not its name;
+- **One keepalive**, on the peer of the relay's machine, which always answers: WireGuard clients send to every peer from one socket, so one mapping in the NAT in front of the device serves all peers with the same endpoint. The client would keep trying to handshake with a peer no rule lets answer, so no other peer has a keepalive;
+- A machine or route added after the configuration was exported is not in it: `nett site device peers` prints the peers to add in the device's WireGuard app;
+- The MTU equals the mesh interface's (1280), so the packets a device sends fit `nett0`;
+- The QR code is generated by `qrcodegen` (MIT), with no dependencies of its own, 17 KiB of code in `nett`. It is drawn with light modules as blocks, as `qrencode -t UTF8` does, for a terminal with light text on a dark background. With many machines the configuration outgrows the terminal or a QR code (about 14 machines); the command then says so, and the file imports the same configuration.
+
+## 9. Sites from releases up to 0.15
+
+Up to 0.15 a device had one peer, its mobile gateway, which carried its traffic, and reached every machine unless it was added as limited.
+
+- The site state and the desired state keep the field names `gateway`, for the machine whose relay the device uses, and `limited`, which is always written as set: a signing computer on an older release reads every device as one that reaches only what rules allow;
+- A node policy signed with the role `gateway` stays valid, and the role grants nothing. The next change signs the policy without it, and signs the access rules without the rule that let devices reach every machine;
+- The Hub leaves the device links out of what it sends a machine that runs an older release, which would refuse the whole desired state for a field it does not know;
+- A device keeps its credential, key and address. Its old configuration, whose one peer is the gateway at its WireGuard port, reaches that machine as rules allow; for the others, its peers are replaced with those `nett site device peers` prints;
+- The rule an older release added to the system's `filter FORWARD` chain is removed when the nett daemon starts (release.md section 8).
 
 ## 10. Verification
 
 | Level | Content |
 |---|---|
-| Unit tests | Signing and verifying a credential; a revoked, overlapping or unsigned credential and one whose gateway lacks the role are rejected alone; the expanded rule for devices covers the mesh prefixes and the routes and leaves limited devices out; removing a device revokes it and strips its rules, and the last one takes its gateway's role; a limited device added with `--dns` gets its rule to the gateway's `53/udp`; the exported files hold the right keys, addresses, endpoint and, with `--dns`, DNS server and search domain, and are written `0600` |
-| Hub integration tests | A push with a device verifies the credential; a revoked credential never comes back; a device disappears only with a revocation |
-| Lab scenario `devices` | Network namespaces with plain `wg` as the devices, a gateway with a Docker-style `filter FORWARD` chain that drops, and a member behind NAT: the device reaches the member and the gateway; a limited device reaches only its allowed port; the member cannot open a connection to the device; after `device remove` the device's traffic stops; with IPv4 forwarding off the gateway lists the problem; the rule added to the `FORWARD` chain goes with the gateway's last device; through the gateway, a device resolves a member's and a device's name and a name outside the mesh, which the gateway refuses to answer for itself |
-| Real machines | gw as the gateway; the work computer reaches the admin console on gw and nothing else; the iPhone with the WireGuard app reaches services at home and the other machines |
+| Unit tests | Signing and verifying a credential; a revoked, overlapping or unsigned credential is rejected alone; a device without rules is linked with its relay's machine only, and the signed rules name it nowhere; a rule links it with its machines, and removing the device revokes it and strips its rules; a rule between devices is refused; `--dns` adds its rule; the exported configuration has a peer per joined machine, one endpoint and one keepalive; site and desired states of 0.15 are read, and written as 0.15 reads them. Relay: a device reaches a `dial-only` member known only by its probes, an older probe moves nothing, a member's binding is left alone, a roaming device's sessions follow its data, a machine's do not, nothing is forwarded without a link, and all of it survives a restart. A machine's filter holds every device's addresses, and what it opens to one needs a rule, while the answers to a device's own connections pass |
+| Hub integration tests | A push with a device verifies the credential; a revoked credential never comes back; a device disappears only with a revocation; a machine on an older release is sent a desired state without device links |
+| Lab scenario `devices` | Network namespaces with plain `wg` as the devices, a relay on a `public` member, a member behind NAT, and kernel and userspace data planes: a device reaches what its rules allow on the relay's machine and on the member behind NAT, and nothing else; a device without rules reaches nothing; the relay's machine, sending from a device's address, reaches nothing; the member opens a connection to a device a rule allows and to no other, and neither does the relay's machine; a device that changes its address continues its connection; the relay restarts without interrupting it; through its DNS machine a device resolves a member's and a device's name and a name outside the mesh; after `device remove` the device's traffic stops |
+| Real machines | The iPhone with a WireGuard app reaches services at home that its rules allow and nothing else |

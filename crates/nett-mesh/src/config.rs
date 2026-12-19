@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use nett_core::id::NodeId;
+use nett_core::id::{CredentialId, NodeId};
 use nett_core::name::NodeName;
 use nett_core::transport::{
     CertFingerprint, DomainName, MAX_TARGETS, ObfsKeyBytes, ObfsTarget, TlsCheck, TlsTarget,
@@ -53,9 +53,13 @@ pub struct DesiredMeshDoc {
     /// Prefixes advertised by smart gateways, each a signed payload (design/mesh.md section 10).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub advertised_routes: Vec<SignedPayload>,
-    /// Device credentials and the gateways that carry them (design/devices.md section 4).
+    /// Device credentials (design/devices.md section 4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceDoc>,
+    /// The relays of the devices linked with this `dial-only` machine, which it probes so that they
+    /// know where it is (design/devices.md section 7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_relays: Vec<DeviceRelayDoc>,
     /// Node name, not signed, used only for display (design/status.md section 5).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub names: BTreeMap<NodeId, NodeName>,
@@ -77,12 +81,47 @@ pub struct DesiredMeshDoc {
 pub struct DeviceDoc {
     /// Signed payload carrying the `device_credential` artifact.
     pub credential: SignedPayload,
-    /// The member with the `gateway` role that carries this credential. Not signed: the `gateway` role
-    /// is the trust that lets a member send from its devices' addresses (design/mesh.md section 13).
-    pub gateway: NodeId,
+    /// The member whose relay the device uses. Not signed: a relay only sees ciphertext. Releases up
+    /// to 0.15 know the field as `gateway` (design/devices.md section 9).
+    #[serde(rename = "gateway")]
+    pub relay: NodeId,
+    /// This machine is a WireGuard peer of the device. Not signed: the signed rules decide what the
+    /// device reaches here (design/devices.md section 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
     /// The device's name, not signed, used only for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<NodeName>,
+}
+
+/// A relay this machine probes for the devices linked with it: the address of its UDP relay port and
+/// the probe token between the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceRelayDoc {
+    pub relay: NodeId,
+    pub endpoint: SocketAddr,
+    pub token: ProbeToken,
+}
+
+impl DesiredMeshDoc {
+    /// This desired state without the links of devices, for a machine on a release that does not
+    /// know them and would refuse the whole document (design/devices.md section 9); `None` when it
+    /// has none.
+    pub fn without_device_links(&self) -> Option<Self> {
+        let links = self.devices.iter().any(|d| d.linked)
+            || !self.device_relays.is_empty()
+            || self.relay.as_ref().is_some_and(|r| !r.devices.is_empty());
+        links.then(|| {
+            let mut doc = self.clone();
+            doc.devices.iter_mut().for_each(|d| d.linked = false);
+            doc.device_relays.clear();
+            if let Some(relay) = &mut doc.relay {
+                relay.devices.clear();
+            }
+            doc
+        })
+    }
 }
 
 /// Where an alias points (design/site.md section 4.2). The mesh resolves it only to what it
@@ -111,9 +150,22 @@ pub struct RelayDoc {
     pub members: Vec<RelayMemberDoc>,
     /// Pairs of members the relay forwards between.
     pub links: Vec<[NodeId; 2]>,
+    /// The devices that use this relay, with the members it forwards between each and (design/devices.md
+    /// section 7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<RelayDeviceDoc>,
     /// The obfuscated UDP transport, when the relay offers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs: Option<ObfsPortDoc>,
+}
+
+/// A device's links through a relay. The mesh resolves the credential to its key from the verified
+/// credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayDeviceDoc {
+    pub credential: CredentialId,
+    pub links: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +397,8 @@ pub enum ConfigError {
     TooMany { what: &'static str, max: usize },
     #[error("relay: {0}")]
     Relay(String),
+    #[error("relay {0} of devices is listed twice")]
+    DuplicateDeviceRelay(NodeId),
 }
 
 /// Validated desired state.
@@ -365,6 +419,7 @@ pub struct DesiredMesh {
     pub access_rules: Option<SignedPayload>,
     pub advertised_routes: Vec<SignedPayload>,
     pub devices: Vec<DeviceDoc>,
+    pub device_relays: Vec<DeviceRelayDoc>,
     pub names: BTreeMap<NodeId, NodeName>,
     pub aliases: BTreeMap<NodeName, AliasTarget>,
     pub relay: Option<RelayDoc>,
@@ -466,6 +521,7 @@ impl DesiredMesh {
                 MAX_MEMBERS,
             ),
             ("devices", doc.devices.len(), MAX_DEVICES),
+            ("relays of devices", doc.device_relays.len(), MAX_MEMBERS),
             ("aliases", doc.aliases.len(), MAX_ALIASES),
         ] {
             if len > max {
@@ -606,6 +662,12 @@ impl DesiredMesh {
         if let Some(relay) = &doc.relay {
             check_relay(relay, &doc.prefixes)?;
         }
+        let mut device_relays = BTreeSet::new();
+        for r in &doc.device_relays {
+            if !device_relays.insert(&r.relay) {
+                return Err(ConfigError::DuplicateDeviceRelay(r.relay.clone()));
+            }
+        }
         let mut paths = BTreeMap::new();
         for path in doc.paths {
             let config = PeerPathConfig {
@@ -630,6 +692,7 @@ impl DesiredMesh {
             access_rules: doc.access_rules,
             advertised_routes: doc.advertised_routes,
             devices: doc.devices,
+            device_relays: doc.device_relays,
             names: doc.names,
             aliases: doc.aliases,
             relay: doc.relay,
@@ -716,10 +779,17 @@ fn check_relay(relay: &RelayDoc, prefixes: &MeshPrefixes) -> Result<(), ConfigEr
             max: MAX_MEMBERS,
         });
     }
-    if relay.links.len() > MAX_RELAY_LINKS {
+    let device_links: usize = relay.devices.iter().map(|d| d.links.len()).sum();
+    if relay.links.len() + device_links > MAX_RELAY_LINKS {
         return Err(ConfigError::TooMany {
             what: "relay links",
             max: MAX_RELAY_LINKS,
+        });
+    }
+    if relay.devices.len() > MAX_DEVICES {
+        return Err(ConfigError::TooMany {
+            what: "relay devices",
+            max: MAX_DEVICES,
         });
     }
     let mut members = std::collections::BTreeSet::new();
@@ -746,6 +816,20 @@ fn check_relay(relay: &RelayDoc, prefixes: &MeshPrefixes) -> Result<(), ConfigEr
         if let Some(missing) = [a, b].into_iter().find(|n| !members.contains(n)) {
             return Err(ConfigError::Relay(format!(
                 "a link names {missing}, which is not among the relay's members"
+            )));
+        }
+    }
+    let mut devices = BTreeSet::new();
+    for d in &relay.devices {
+        if !devices.insert(&d.credential) {
+            return Err(ConfigError::Relay(format!(
+                "device {} is listed twice",
+                d.credential
+            )));
+        }
+        if let Some(missing) = d.links.iter().find(|n| !members.contains(n)) {
+            return Err(ConfigError::Relay(format!(
+                "a device's link names {missing}, which is not among the relay's members"
             )));
         }
     }
@@ -793,7 +877,77 @@ fn min_len(addr: IpAddr) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{Mesh, node_id};
+    use crate::testutil::{Mesh, credential_id, node_id};
+
+    #[test]
+    fn a_relays_devices_are_listed_once_and_linked_with_its_members() {
+        let mesh = Mesh::new(&[1]);
+        let prefixes = mesh.desired(1, vec![]).prefixes;
+        let device = |n: u8, links: Vec<NodeId>| RelayDeviceDoc {
+            credential: credential_id(n),
+            links,
+        };
+        let relay = |devices: Vec<RelayDeviceDoc>| RelayDoc {
+            port: 41822,
+            tls_port: None,
+            proxied: None,
+            members: vec![RelayMemberDoc {
+                node: node_id(1),
+                address: None,
+                token: ProbeToken([1; 32]),
+                obfs: None,
+            }],
+            links: vec![],
+            devices,
+            obfs: None,
+        };
+        let check = |devices| check_relay(&relay(devices), &prefixes);
+        check(vec![device(7, vec![node_id(1)]), device(8, vec![])]).expect("valid");
+        for refused in [
+            vec![device(7, vec![node_id(1)]), device(7, vec![])],
+            vec![device(7, vec![node_id(2)])],
+        ] {
+            assert!(matches!(check(refused), Err(ConfigError::Relay(_))));
+        }
+        let many = vec![device(7, vec![node_id(1); MAX_RELAY_LINKS + 1])];
+        assert_eq!(
+            check(many),
+            Err(ConfigError::TooMany {
+                what: "relay links",
+                max: MAX_RELAY_LINKS
+            })
+        );
+    }
+
+    /// A release up to 0.15 refuses a document with a field it does not know (design/devices.md
+    /// section 9)
+    #[test]
+    fn without_device_links_an_older_release_reads_the_document() {
+        let mesh = Mesh::new(&[1, 2]);
+        let mut doc = mesh.desired(2, vec![mesh.material(1, 1), mesh.material(2, 1)]);
+        doc.devices = vec![mesh.device(9, 1)];
+        assert_eq!(doc.without_device_links(), None);
+        let plain = doc.clone();
+        doc.devices[0].linked = true;
+        let probed = DeviceRelayDoc {
+            relay: node_id(1),
+            endpoint: "192.0.2.1:41822".parse().expect("addr"),
+            token: ProbeToken([7; 32]),
+        };
+        doc.device_relays = vec![probed.clone()];
+        assert_eq!(doc.without_device_links(), Some(plain.clone()));
+
+        let json = serde_json::to_value(&plain).expect("json");
+        assert!(json.get("device_relays").is_none());
+        let device = json["devices"][0].as_object().expect("a device");
+        assert!(device.contains_key("gateway") && !device.contains_key("linked"));
+
+        doc.device_relays.push(probed);
+        assert!(matches!(
+            DesiredMesh::from_doc(doc),
+            Err(ConfigError::DuplicateDeviceRelay(_))
+        ));
+    }
 
     #[test]
     fn relay_credentials_are_redacted_in_desired_state_debug_output() {
@@ -813,6 +967,7 @@ mod tests {
                 obfs: Some(obfs()),
             }],
             links: vec![],
+            devices: vec![],
             obfs: Some(obfs()),
         };
         let shown = format!("{relay:?}");
@@ -841,6 +996,7 @@ mod tests {
                 })
                 .collect(),
             links: vec![],
+            devices: vec![],
             obfs: None,
         };
         assert_eq!(
@@ -953,6 +1109,7 @@ mod tests {
             proxied: None,
             members: vec![],
             links: vec![],
+            devices: vec![],
             obfs: Some(ObfsPortDoc {
                 port: TLS_LOOPBACK_BASE,
                 key: ObfsSecret([1; 32]),
@@ -1095,6 +1252,7 @@ mod tests {
                 proxied: Some(listen.parse().expect("addr")),
                 members: vec![],
                 links: vec![],
+                devices: vec![],
                 obfs: None,
             });
             DesiredMesh::from_doc(doc)

@@ -14,8 +14,8 @@ use nett_trust::payload::{MeshAddresses, PortRange, Protocol, ServedPort};
 
 use crate::SiteError;
 use crate::state::{
-    Credential, Device, DeviceSelector, Edge, Enrollment, Learned, Machine, NodeKeys, Part,
-    RelayKey, RelayRole, Revoked, RevokedCredential, Rule, RuleId, Selector, State,
+    Credential, Device, DeviceSelector, Edge, Enrollment, Learned, Limited, Machine, NodeKeys,
+    Part, RelayKey, RelayRole, Revoked, RevokedCredential, Rule, RuleId, Selector, State,
 };
 
 /// A new device (design/devices.md section 3): its IDs and public key come from the caller, which
@@ -25,13 +25,11 @@ pub struct NewDevice {
     pub device_id: DeviceId,
     pub credential_id: CredentialId,
     pub public_key: X25519PublicKey,
-    pub limited: bool,
-    /// Uses its gateway as its DNS server (design/devices.md section 3): a limited device gets a
-    /// rule to the gateway's DNS port with it.
-    pub dns: bool,
-    /// The `public` machine it comes through: required for the first device, and when devices come
-    /// through more than one; otherwise the one in use.
-    pub gateway: Option<NodeName>,
+    /// The machine whose relay it uses; left out, the relay the other devices use when they all use
+    /// one, or the site's only relay.
+    pub relay: Option<NodeName>,
+    /// The machine it uses as its DNS server, which it gets a rule to.
+    pub dns: Option<NodeName>,
 }
 
 /// Where `nett site alias` points a name (design/site.md section 4.2).
@@ -134,6 +132,15 @@ impl State {
             if role.as_ref().is_some_and(|r| r.obfs_port.is_some()) && s.obfs_padding.is_none() {
                 s.obfs_padding = Some(padding);
             }
+            let node = s.machine(name)?.node_id.clone();
+            if role.is_none()
+                && let Some(device) = s.device_through(&node)
+            {
+                return Err(SiteError::invalid(format!(
+                    "device `{device}` connects through the relay on `{name}`; remove it first with \
+                     `nett site device remove {device}`"
+                )));
+            }
             s.machine_mut(name)?.relay = role.clone();
             s.check()
         })
@@ -197,8 +204,7 @@ impl State {
         self.attempt(|s| s.remove_rule_in(id))
     }
 
-    /// Adds a device with one credential and returns its addresses (design/devices.md section 3). Its
-    /// gateway gets the `gateway` role with it.
+    /// Adds a device with one credential and returns its addresses (design/devices.md section 3).
     pub fn add_device(
         &mut self,
         name: NodeName,
@@ -262,7 +268,7 @@ impl State {
     }
 
     /// Removes a device: its credential is revoked for good, and the rules that name it are cleaned
-    /// up as for a machine. A gateway no device comes through any more loses the `gateway` role.
+    /// up as for a machine.
     pub fn remove_device(&mut self, name: &NodeName) -> Result<(), SiteError> {
         self.attempt(|s| {
             let d = s
@@ -298,43 +304,17 @@ impl State {
                 "the new credential ID was revoked before",
             ));
         }
-        let in_use: std::collections::BTreeSet<&NodeId> =
-            self.devices.values().map(|d| &d.gateway).collect();
-        let gateway = match (&new.gateway, in_use.len()) {
-            (Some(g), _) => {
-                let m = self.machine(g)?;
-                if m.reachability != Reachability::Public {
-                    return Err(SiteError::invalid(format!(
-                        "`{g}` is dial-only: devices connect to their gateway, so it is a --public \
-                         machine"
-                    )));
-                }
-                m.node_id.clone()
-            }
-            (None, 1) => in_use
-                .into_iter()
-                .next()
-                .cloned()
-                .ok_or_else(|| SiteError::invalid("no gateway in use"))?,
-            (None, 0) => {
-                return Err(SiteError::invalid(
-                    "name the public machine the first device joins through with --gateway <machine>",
-                ));
-            }
-            (None, _) => {
-                return Err(SiteError::invalid(
-                    "devices come through more than one gateway; choose one with --gateway",
-                ));
-            }
-        };
+        let relay = self.relay_for_device(new.relay.as_ref())?;
+        if let Some(dns) = &new.dns {
+            self.machine(dns)?;
+        }
         let addresses = self.allocate()?;
-        let gateway_name = self.name_of(&gateway).cloned();
         self.devices.insert(
             name.clone(),
             Device {
                 device_id: new.device_id,
-                limited: new.limited,
-                gateway,
+                limited: Limited,
+                relay,
                 credential: Credential {
                     id: new.credential_id,
                     public_key: new.public_key,
@@ -344,24 +324,58 @@ impl State {
             },
         );
         self.check()?;
-        // A limited device reaches its gateway's DNS port only by a rule (design/devices.md
-        // section 5)
-        if new.limited
-            && new.dns
-            && let Some(gateway) = gateway_name
-        {
+        if let Some(dns) = new.dns {
             self.allow_in(
                 &[name.to_string()],
-                &[gateway.to_string()],
+                &[dns.to_string()],
                 vec![PortRange {
                     protocol: Protocol::Udp,
                     first: nett_mesh::dns::PORT,
                     last: nett_mesh::dns::PORT,
                 }],
-                Some("DNS through its gateway".to_owned()),
+                Some("DNS".to_owned()),
             )?;
         }
         Ok(addresses)
+    }
+
+    /// The machine whose relay a new device uses: the one given, the one the other devices use when
+    /// they all use one, or the site's only one.
+    fn relay_for_device(&self, given: Option<&NodeName>) -> Result<NodeId, SiteError> {
+        let in_use: std::collections::BTreeSet<&NodeId> =
+            self.devices.values().map(|d| &d.relay).collect();
+        let relays: Vec<&Machine> = self
+            .machines
+            .values()
+            .filter(|m| m.relay.is_some())
+            .collect();
+        let machine = match (given, in_use.first(), relays.as_slice()) {
+            (Some(name), _, _) => self.machine(name)?,
+            (None, Some(node), _) if in_use.len() == 1 => self
+                .by_id(node)
+                .ok_or_else(|| SiteError::invalid(format!("node {node} is not in the site")))?,
+            (None, None, [only]) => only,
+            (None, None, []) => {
+                return Err(SiteError::invalid(
+                    "devices connect through a relay, and the site has none: \
+                     `nett site relay <machine>` runs one on a public machine",
+                ));
+            }
+            (None, _, _) => {
+                return Err(SiteError::invalid(
+                    "the site has more than one relay; choose the device's with --relay <machine>",
+                ));
+            }
+        };
+        if machine.relay.is_none() {
+            let name = self
+                .name_of(&machine.node_id)
+                .map_or_else(|| machine.node_id.to_string(), ToString::to_string);
+            return Err(SiteError::invalid(format!(
+                "`{name}` runs no relay: `nett site relay {name}` runs one on a public machine"
+            )));
+        }
+        Ok(machine.node_id.clone())
     }
 
     /// Adds a machine: allocates a node ID and a mesh address. When the same name was removed
@@ -443,9 +457,9 @@ impl State {
     /// it are deleted with it (design/site.md section 4).
     fn remove_in(&mut self, name: &NodeName) -> Result<(), SiteError> {
         let node = self.machine(name)?.node_id.clone();
-        if let Some((device, _)) = self.devices.iter().find(|(_, d)| d.gateway == node) {
+        if let Some(device) = self.device_through(&node) {
             return Err(SiteError::invalid(format!(
-                "device `{device}` comes through `{name}`; remove it first with \
+                "device `{device}` connects through the relay on `{name}`; remove it first with \
                  `nett site device remove {device}`"
             )));
         }
@@ -538,6 +552,12 @@ impl State {
             ports,
             note,
         };
+        let device = |side: &[Selector]| side.iter().any(|s| s.device().is_some());
+        if device(&rule.from) && device(&rule.to) {
+            return Err(SiteError::invalid(
+                "a rule connects a device with machines: two devices do not reach each other",
+            ));
+        }
         if let Some((id, _)) = self.rules.iter().find(|(_, r)| **r == rule) {
             return Err(SiteError::invalid(format!("rule {id} already allows this")));
         }

@@ -127,8 +127,8 @@ pub enum Role {
     Edge,
     /// Smart gateway: advertises routes and forwards (design/mesh.md section 10).
     SubnetRouter,
-    /// Mobile gateway: carries the traffic of the devices assigned to it, sending it from their
-    /// addresses (design/devices.md section 6).
+    /// In node policies signed by releases up to 0.15, for the machine that carried devices; it
+    /// grants nothing (design/devices.md section 9).
     Gateway,
 }
 

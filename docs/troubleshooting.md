@@ -69,12 +69,12 @@ If that answers and programs still do not resolve the name, the system resolver 
 - **What the LAN sees**: every connection through the gateway comes from the gateway's own LAN address; hosts on the LAN need no route back to the mesh.
 - **A member does not use the route**: a member routes an advertised prefix only when an access rule lets it reach an address in it (`nett site rules`), and never a prefix on a network it is on itself, which it reaches there directly. Where its system already has a route for the prefix, that route stays; `ip route get <address>` (`route get` on macOS) shows which one the member takes.
 
-## Devices through a mobile gateway
+## Devices
 
-- **IPv4 forwarding**: a gateway forwards its devices' traffic, so `net.ipv4.ip_forward` has to be 1; nett checks it and does not change it, and `nett status` on the gateway lists the problem while it is 0 (Docker turns it on when it starts). Without IPv6 forwarding (`net.ipv6.conf.all.forwarding`), devices reach other machines over IPv4 only, and the status says so.
-- **A firewall that drops forwarded traffic**: nett adds its accept to the system's `filter FORWARD` chain in nftables, which is where Docker and ufw put theirs. A chain in another nftables table that drops forwarded traffic by default is listed as a problem that names it; accept traffic from `nett0` to `nett0` there. With `iptables-legacy`, which nett cannot read, add `iptables -I FORWARD -i nett0 -o nett0 -j ACCEPT` and keep it across reboots.
-- **A device does not reach a route advertised after it was added**: its configuration lists the routes advertised when it was exported; add the new prefix to the device's `AllowedIPs` (design/devices.md section 8).
-- **A device does not connect**: `nett status` on the gateway lists each device with where it last connected from and its last handshake. No handshake means the device does not reach the gateway's WireGuard port (check the cloud security group) or uses a removed configuration.
+- **A device does not connect**: `nett status` on the machine whose relay it uses lists each device linked with that machine and its last handshake. No handshake means the device does not reach the relay's UDP port (check the cloud security group and the host firewall) or uses a removed configuration.
+- **It connects and does not reach a machine**: a device reaches only what a rule allows (`nett site rules`; `nett site allow <device> <machine> <ports>`), and only machines its configuration has a peer for. `nett status` on that machine shows whether the device has had a handshake with it; `nett site device peers <device>` prints the peers the configuration should have, for a machine or a route added after it was exported.
+- **A machine behind NAT that blocks plain UDP**: the way from the relay to a `dial-only` machine is plain UDP from that machine's WireGuard port. On a network that passes only the obfuscated or TLS transport, members still reach the machine and devices do not (ADR 0008).
+- **Nothing resolves on the device**: a device added with `--dns <machine>` sends every query to that machine, so while the machine is out of reach nothing resolves until the tunnel is off.
 
 ## The container
 

@@ -12,7 +12,7 @@ The Edge address and advertised prefixes are already default deny (ADR 0015).
 ## Decision
 
 1. **A new connection that no rule allows is always denied**: connections between nodes, to advertised prefixes and from the Edge address are all treated the same, with no exception switches;
-2. **The user's devices** (phones and laptops with device credentials) can access all members and the advertised LAN prefixes by default (ADR 0015); a device added as limited, such as a work computer, gets only what rules allow. The signing tool writes this default into the signed rule set, so nodes enforce one rule set with no exception for devices (devices.md section 5);
+2. **The user's devices** (phones and computers with device credentials, ADR 0008) are treated the same: a device reaches only what rules allow, and is reached only as rules allow. A lost phone or a key read from its configuration gives what its rules name and no more. A device runs a standard WireGuard client, which filters nothing, so the machine that opens a connection to it applies the rules (devices.md section 5);
 3. The mesh's own in-tunnel probes are not affected by access rules; return packets and related packets of established connections are allowed (mesh.md section 12). When there is no rule set, only this rule is in effect.
 
 ## Rationale

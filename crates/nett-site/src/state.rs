@@ -96,17 +96,36 @@ pub struct State {
     pub obfs_padding: Option<ObfsPadding>,
 }
 
-/// A device that joins through a mobile gateway with one WireGuard credential (design/devices.md).
+/// A device that joins with one WireGuard credential (design/devices.md).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
     pub device_id: DeviceId,
-    /// Reaches only what rules allow; otherwise every machine (design/devices.md section 5).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub limited: bool,
-    /// The machine with the gateway role that carries it, fixed when the credential is created.
-    pub gateway: NodeId,
+    #[serde(default)]
+    pub limited: Limited,
+    /// The machine whose relay it uses, fixed when the credential is created. Releases up to 0.15
+    /// know the field as `gateway` (design/devices.md section 9).
+    #[serde(rename = "gateway")]
+    pub relay: NodeId,
     pub credential: Credential,
+}
+
+/// Devices reach only what rules allow. A release up to 0.15 reads this from the field `limited`,
+/// without which it signs a device access to every machine (design/devices.md section 9): always
+/// written as set, whatever was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Limited;
+
+impl Serialize for Limited {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(true)
+    }
+}
+
+impl<'de> Deserialize<'de> for Limited {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        bool::deserialize(deserializer).map(|_| Self)
+    }
 }
 
 /// One WireGuard credential: the public key and addresses, and the signed `device_credential`. The
@@ -236,10 +255,6 @@ pub struct Machine {
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 impl Machine {
@@ -605,10 +620,12 @@ impl State {
         self.machines.values().find(|m| m.node_id == *node)
     }
 
-    /// Whether a machine is a mobile gateway: some device comes through it, which gives its node policy
-    /// the `gateway` role (design/devices.md section 3).
-    pub fn is_gateway(&self, node: &NodeId) -> bool {
-        self.devices.values().any(|d| d.gateway == *node)
+    /// A device that uses the relay on `node`, if any (design/devices.md section 3).
+    pub fn device_through(&self, node: &NodeId) -> Option<&NodeName> {
+        self.devices
+            .iter()
+            .find(|(_, d)| d.relay == *node)
+            .map(|(name, _)| name)
     }
 
     /// A device and its name, by device ID.
@@ -932,8 +949,8 @@ impl State {
             .map(|(n, _)| n)
     }
 
-    /// Devices: their names are not machines' names, their gateway is a `public` machine, and their
-    /// addresses belong to nothing else (design/devices.md section 3).
+    /// Devices: their names are not machines' names, the machine whose relay they use is `public`, and
+    /// their addresses belong to nothing else (design/devices.md section 3).
     fn check_devices(&self) -> Result<(), SiteError> {
         if self.devices.len() > MAX_DEVICES {
             return Err(SiteError::invalid(format!(
@@ -953,17 +970,17 @@ impl State {
                     "`{name}` is both a machine and a device"
                 )));
             }
-            match self.by_id(&d.gateway) {
-                Some(g) if g.reachability == Reachability::Public => {}
+            match self.by_id(&d.relay) {
+                Some(r) if r.reachability == Reachability::Public => {}
                 Some(_) => {
                     return Err(SiteError::invalid(format!(
-                        "device `{name}` comes through a dial-only machine: devices connect to \
-                         their gateway, so it stays --public"
+                        "device `{name}` connects through the relay of this machine, so it stays \
+                         --public"
                     )));
                 }
                 None => {
                     return Err(SiteError::invalid(format!(
-                        "device `{name}`: its gateway is not in the site"
+                        "device `{name}`: the machine whose relay it uses is not in the site"
                     )));
                 }
             }

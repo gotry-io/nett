@@ -68,40 +68,20 @@ pub fn teardown() -> Result<(), DataPlaneError> {
     Ok(())
 }
 
-/// The forwarding rules of a smart gateway and a mobile gateway on the mesh interface, for the
-/// kernel data plane and the userspace one alike (design/userspace.md section 4.2); an error when
-/// the system does not forward or drops what it would.
+/// The forwarding rules of a smart gateway on the mesh interface, for the kernel data plane and the
+/// userspace one alike (design/userspace.md section 4.2); an error when the system does not forward or
+/// drops what it would.
 pub(crate) fn apply_ingress(ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
     filter::install_ingress(ingress).map_err(kernel("install forwarding rules"))?;
-    let accept = ingress.map(|i| {
-        if i.advertises() {
-            hostfw::Accept::FromMesh
-        } else {
-            hostfw::Accept::BackToMesh
-        }
-    });
-    let blocked = hostfw::reconcile(accept).map_err(kernel(
+    let blocked = hostfw::reconcile(ingress.is_some()).map_err(kernel(
         "accept forwarded traffic in the system's FORWARD chain",
     ))?;
     let Some(ingress) = ingress else {
         return Ok(());
     };
-    let (what, who, from) = if ingress.advertises() {
-        (
-            "advertises routes",
-            "members cannot reach the advertised routes",
-            "from nett0, and replies to nett0,",
-        )
-    } else {
-        (
-            "carries devices",
-            "devices cannot reach other machines",
-            "from nett0 to nett0",
-        )
-    };
     // Forwarding is decided by this network namespace's settings (in a container, enable it with Compose
     // sysctls); the mesh only checks and does not modify
-    let v4 = ingress.carries_devices() || ingress.routes.iter().any(IpPrefix::is_ipv4);
+    let v4 = ingress.routes.iter().any(IpPrefix::is_ipv4);
     let v6 = ingress.routes.iter().any(|r| !r.is_ipv4());
     for (needed, path) in [
         (v4, "/proc/sys/net/ipv4/ip_forward"),
@@ -110,7 +90,7 @@ pub(crate) fn apply_ingress(ingress: Option<&IngressSpec>) -> Result<(), DataPla
         if needed && !forwarding(path)? {
             return Err(DataPlaneError::Protocol {
                 op: "forward traffic",
-                detail: format!("{path} is 0: this node {what} but does not forward"),
+                detail: format!("{path} is 0: this node advertises routes but does not forward"),
             });
         }
     }
@@ -118,17 +98,13 @@ pub(crate) fn apply_ingress(ingress: Option<&IngressSpec>) -> Result<(), DataPla
         return Err(DataPlaneError::Protocol {
             op: "forward traffic",
             detail: format!(
-                "{} drops forwarded traffic by default, so {who} through this gateway; accept \
-                 traffic {from} there",
+                "{} drops forwarded traffic by default, so members cannot reach the advertised \
+                 routes through this gateway; accept traffic from nett0, and replies to nett0, there",
                 blocked.join(", ")
             ),
         });
     }
     Ok(())
-}
-
-pub(crate) fn ipv6_forwarding() -> Option<bool> {
-    forwarding("/proc/sys/net/ipv6/conf/all/forwarding").ok()
 }
 
 /// Whether this machine holds nett's nftables tables (design/userspace.md section 4.2).
@@ -441,10 +417,6 @@ impl DataPlane for KernelWireGuard {
 
     fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
         apply_ingress(ingress)
-    }
-
-    fn ipv6_forwarding(&self) -> Option<bool> {
-        ipv6_forwarding()
     }
 
     fn sync_routes(&mut self, routes: &[IpPrefix]) -> Result<Vec<IpPrefix>, DataPlaneError> {

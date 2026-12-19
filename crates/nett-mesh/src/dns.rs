@@ -1,8 +1,8 @@
 //! The DNS responder (design/names-and-diagnostics.md section 2, mesh.md section 11): on UDP port 53
 //! of this machine's mesh addresses it answers `A` and `AAAA` for the names under `nett.internal`,
 //! from the names in the desired state and the addresses this machine verified. Other names are
-//! refused, except that a mobile gateway forwards them for the devices that come through it
-//! (section 2.1); the responder never recurses.
+//! refused, except that the machine forwards them for the devices linked with it (section 2.1); the
+//! responder never recurses.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
@@ -225,7 +225,7 @@ fn read_name(msg: &[u8], mut at: usize) -> Option<(Vec<String>, usize)> {
 #[derive(Debug, Default)]
 struct Shared {
     names: Arc<NameTable>,
-    /// Addresses of the devices that come through this machine: only their queries are forwarded.
+    /// Addresses of the devices linked with this machine: only their queries are forwarded.
     devices: Arc<BTreeSet<IpAddr>>,
 }
 
@@ -420,7 +420,7 @@ struct Connected {
     socket: UdpSocket,
 }
 
-/// Forwards the queries of a gateway's devices to the gateway's own resolver
+/// Forwards the queries of the devices linked with this machine to its own resolver
 /// (design/names-and-diagnostics.md section 2.1).
 struct Forwarder {
     upstream: Upstream,
@@ -447,7 +447,7 @@ impl Forwarder {
         self.connected.as_ref().map(|c| &c.socket)
     }
 
-    /// No device comes through this machine: no socket beyond the mesh, nothing in flight.
+    /// No device is linked with this machine: no socket beyond the mesh, nothing in flight.
     fn close(&mut self) {
         self.connected = None;
         self.read_at = None;
@@ -782,7 +782,7 @@ mod tests {
     /// A gateway forwards a name outside the mesh for its devices only, and the reply comes back
     /// with the device's ID; a datagram with an ID not in flight is not passed on
     #[test]
-    fn a_gateway_forwards_for_its_devices_only() {
+    fn a_machine_forwards_for_its_devices_only() {
         let dir = tempfile::tempdir().expect("dir");
         let upstream = UdpSocket::bind("127.0.0.1:0").expect("upstream");
         upstream

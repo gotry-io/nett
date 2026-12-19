@@ -28,7 +28,7 @@ Every comparable product has a Home Assistant app: NetBird maintains one (`netbi
 
 | Module | On HAOS | Notes |
 |---|---|---|
-| mesh | ✅ | Can be a mesh member, a smart gateway or a mobile gateway |
+| mesh | ✅ | Can be a mesh member and a smart gateway |
 | relay | ✅ | Needs port forwarding on the router; its TLS entry needs TCP 443 free on the host |
 
 - The node's `status.install_method` is `haos_app`.

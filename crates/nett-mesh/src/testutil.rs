@@ -142,29 +142,39 @@ impl Mesh {
         self.material_for(policy, mesh_key(n))
     }
 
-    /// A node with the `gateway` role (mobile gateway).
+    /// A node whose policy a release up to 0.15 signed with the `gateway` role (design/devices.md
+    /// section 9).
     pub fn gateway_material(&self, n: u8, version: u64) -> AdmissionMaterial {
         let mut policy = self.policy(n, version);
         policy.roles.push(Role::Gateway);
         self.material_for(policy, mesh_key(n))
     }
 
-    /// The credential of device `n`, carried by node `gateway`: its address is `100.88.0.n` and
-    /// `fd00:88::n`, and its key `[0x40 + n; 32]`.
-    pub fn device(&self, n: u8, gateway: u8) -> DeviceDoc {
-        self.device_at(n, gateway, device_addresses(n))
+    /// The credential of device `n`, which uses the relay on node `relay`: its address is
+    /// `100.88.0.n` and `fd00:88::n`, and its key `[0x40 + n; 32]`.
+    pub fn device(&self, n: u8, relay: u8) -> DeviceDoc {
+        self.device_at(n, relay, device_addresses(n))
     }
 
-    pub fn device_at(&self, n: u8, gateway: u8, addresses: MeshAddresses) -> DeviceDoc {
+    /// [`Self::device`], a WireGuard peer of the machine the desired state is for.
+    pub fn linked_device(&self, n: u8, relay: u8) -> DeviceDoc {
+        DeviceDoc {
+            linked: true,
+            ..self.device(n, relay)
+        }
+    }
+
+    pub fn device_at(&self, n: u8, relay: u8, addresses: MeshAddresses) -> DeviceDoc {
         DeviceDoc {
             credential: self.sign(&device_doc(n, addresses)),
-            gateway: node_id(gateway),
+            relay: node_id(relay),
+            linked: false,
             name: Some(format!("device-{n}").parse().expect("name")),
         }
     }
 
     /// Device `n` signed with a key that is not this site's recovery key.
-    pub fn forged_device(&self, n: u8, gateway: u8) -> DeviceDoc {
+    pub fn forged_device(&self, n: u8, relay: u8) -> DeviceDoc {
         let other = RecoveryKeyPair::generate().expect("recovery key");
         DeviceDoc {
             credential: other
@@ -174,7 +184,8 @@ impl Mesh {
                         .expect("canonical"),
                 )
                 .expect("sign"),
-            gateway: node_id(gateway),
+            relay: node_id(relay),
+            linked: false,
             name: None,
         }
     }
@@ -246,6 +257,7 @@ impl Mesh {
             access_rules: None,
             advertised_routes: vec![],
             devices: vec![],
+            device_relays: vec![],
             names: self
                 .enrollment
                 .keys()
@@ -482,7 +494,7 @@ impl DataPlane for FakeDataPlane {
     fn apply_filter(&mut self, filter: &FilterSpec) -> Result<(), DataPlaneError> {
         self.calls.push("apply_filter");
         let fails = match self.fail_filter {
-            Some(all) => all || *filter != FilterSpec::deny_all(),
+            Some(all) => all || !filter.rules.is_empty(),
             None => false,
         };
         if fails {

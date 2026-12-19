@@ -714,6 +714,7 @@ pub fn generate(
             access_rules: access_rules.clone(),
             advertised_routes: routes.clone(),
             devices: vec![],
+            device_relays: vec![],
             names: names.clone(),
             aliases: aliases.clone(),
             relay: relays.get(&node.name).cloned(),
@@ -880,6 +881,7 @@ fn relay_docs(
                     .map(|n| SocketAddr::new(n.mesh_ipv4.into(), DEFAULT_RELAY_PROXIED_PORT)),
                 members,
                 links,
+                devices: vec![],
                 obfs: obfs_keys.get(&relay.name).map(|key| ObfsPortDoc {
                     port: RELAY_OBFS_PORT,
                     key: ObfsSecret(*key),
