@@ -124,12 +124,12 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ steps.cache.outputs.cache-primary-key }}
-      - name: utun, addresses and routes (needs root)
+      - name: utun, addresses, routes and forwarding (needs root)
         run: |
           cargo test --locked -p nett-mesh --lib --no-run
           test_bin=$(cargo test --locked -p nett-mesh --lib --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .target.name == "nett_mesh") | .executable')
-          sudo "$test_bin" --ignored --exact macos::tests::macos_utun_smoke --nocapture
+          sudo "$test_bin" --ignored macos:: --nocapture --test-threads=1
       # design/release.md section 4: the site is in the default directory, and install without
       # --config finds the desired state for this machine
       - name: Full flow of sudo nett install (needs root)

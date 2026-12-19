@@ -3,6 +3,8 @@
 //! sockets toward the underlying network bind to the physical interface carrying the default route and
 //! do not enter the proxy app's TUN, and rebind when the physical interface changes.
 
+#[cfg(test)]
+mod gateway_test;
 mod route;
 use crate::sys;
 
@@ -488,7 +490,7 @@ mod tests {
 
     /// Requires root: creates a utun, configures addresses and routes, sends and receives through the mesh
     /// address, and the interface disappears on exit. Run with sudo in CI
-    /// (`cargo test -- --ignored macos`).
+    /// (`cargo test -- --ignored macos::`).
     #[test]
     #[ignore = "needs root"]
     fn macos_utun_smoke() {

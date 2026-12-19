@@ -14,7 +14,7 @@ The userspace data plane is platform-independent: DSM and older-kernel Linux use
 | Included | Not included |
 |---|---|
 | Userspace data plane: WireGuard sessions, peer selection by `AllowedIPs` with source validation, in-process stateful filtering, demultiplexing on the WireGuard port | DNS and `/etc/resolver` (done together with hostnames and DNS) |
-| macOS backend: utun, addresses, routes, binding outbound sockets to the physical interface, network changes | The Edge role and advertised routes on macOS |
+| macOS backend: utun, addresses, routes, binding outbound sockets to the physical interface, network changes; forwarding to the routes a Mac advertises (mesh.md section 10.2) | The Edge role on macOS |
 | Linux TUN backend: the data plane on Linux when the kernel has no WireGuard (Synology DSM, older kernels; dsm.md section 5) or the machine offers an obfuscated port, with the kernel's netfilter where it has nftables (section 4.2), and in lab scenarios and CI to verify the userspace data plane | Service management on DSM (dsm.md section 6); performance optimizations such as batched I/O and offloads (GSO, GRO) |
 | launchd operation (installation is in design/release.md section 4); macOS nodes in local signing | Dedicated optimization for laptop sleep and frequent network switching (basic network-change handling is in section 6.4) |
 | Measured coexistence with proxy-type VPN apps (Surge enhanced mode) | |
@@ -122,7 +122,7 @@ The enhanced mode of a proxy app (for example Surge) creates its own utun and ta
 ## 7. macOS nodes in local signing
 
 - In a site, a macOS node is the same as other nodes and is usually `dial-only`; the formats of signed artifacts and the desired state file are unchanged;
-- When the node policy carries an `edge` or `subnet_router` role, the mesh on macOS does not apply that part and reports an event;
+- A Mac that is always on can be a smart gateway, for hosts on its LAN and for virtual machines on it that have an address of their own: it forwards connections (mesh.md section 10.2). The mesh on macOS does not apply the `edge` role of a node policy, and reports an event;
 - A container on the Mac that runs nett's image is a member of its own beside the native member (ADR 0016): the native member handles services on the Mac itself and the Mac's outbound access to the mesh, and the container serves the services that share its network, which see each caller's mesh address. They are different node identities with different mesh addresses.
 
 ## 8. Verification
@@ -131,7 +131,7 @@ The enhanced mode of a proxy app (for example Surge) creates its own utun and ta
 |---|---|---|
 | Unit tests | Demultiplexing, source validation, filtering (TCP new connections, UDP replies, ICMP errors, connection table limit and expiry), command timeouts; TUN and UDP use test doubles | All platforms, CI |
 | Lab scenarios | The Linux TUN backend runs the existing scenarios (admission, switching, access control, etc.), mixing userspace members and kernel WireGuard members in the scenarios, with unchanged pass criteria. The exception is the handshake flood (scenario 20c): the userspace flooded side limits by source (section 4.1) and does not require other sources to carry a cookie, so this item becomes that a handshake after switching relays gets an answer directly; the criterion that the tunnel recovers during the flood without switching back and forth is the same | Linux, CI |
-| macOS smoke test | Create a utun, configure addresses and routes, the in-tunnel probe socket, cleanup after exit | macOS, CI |
+| macOS smoke test | Create a utun, configure addresses and routes, the in-tunnel probe socket, cleanup after exit; a smart gateway: a member's TCP connection and UDP flow reach an advertised address through a utun, from the Mac's own address, and what no rule allows does not | macOS, CI |
 | macOS end to end | A native member on a Mac and a Linux member in OrbStack (kernel WireGuard) on the same Mac: handshake, two-way access, access rules, recovery after the daemon restarts, network change | Developer's Mac, scripted |
 | Coexistence with proxy app | Surge enhanced mode on and off: the mesh is connected; WireGuard packets use the physical interface; Surge started first and started later; sleep and wake | Developer's Mac |
 | Resources | Idle private memory of the nett daemon ≤ 8 MB (hard rule 14); macOS has no PSS: the physical footprint (`footprint`) stands for private memory there, and RSS is recorded beside it | macOS, Linux |

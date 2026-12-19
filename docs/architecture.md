@@ -415,9 +415,9 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 | Hub host | A public VPS that can use the Hub domain | nett-hub, reverse proxy in front of the Hub (Caddy by default), the nett daemon, nett-relay | Kernel WireGuard, `public` | After the web console arrives, only this one address is used (design/auth.md section 5) |
 | Public node | An ordinary VPS | The nett daemon, nett-relay, optionally the user's own Edge | Kernel WireGuard, `public` | All are relay-capable |
 | NAT node | A NAT-type VPS | The nett daemon | Kernel WireGuard, `dial-only` | Connects to at least two `public` nodes |
-| Smart gateway | An always-on NAS or small host at home | The nett daemon, optionally nett-relay | Kernel or userspace (in the nett daemon) | Advertises the LAN prefix; becomes `public` once the router maps a port |
+| Smart gateway | An always-on NAS, Mac or small host at home | The nett daemon, optionally nett-relay | Kernel or userspace (in the nett daemon) | Advertises the LAN prefix; becomes `public` once the router maps a port |
 | LAN host | Other machines at home | Does not run nett | Through the smart gateway | Add an alias when a name is needed (design/mesh.md section 11) |
-| macOS host | A Mac (including laptops) | The nett daemon, native | Native member: userspace WireGuard + utun (ADR 0018) | A container on it that runs nett's image is a member of its own (ADR 0016) |
+| macOS host | A Mac (including laptops) | The nett daemon, native | Native member: userspace WireGuard + utun (ADR 0018) | An always-on Mac can act as a smart gateway; a container on it that runs nett's image is a member of its own (ADR 0016) |
 | HAOS device | A device running Home Assistant OS | The nett daemon in the app, optionally nett-relay | Kernel WireGuard (ADR 0017) | Can act as a smart gateway |
 | Device | Phone | Any WireGuard client, from the standard configuration | A session with each machine, through a relay (ADR 0008) | Does not run nett; the app arrives in M3 |
 
@@ -429,8 +429,8 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 |---|---|---|---|
 | Linux (Debian, Ubuntu, and other distributions with kernel ≥ 5.6) | systemd, native | Kernel WireGuard | All |
 | Linux (older kernels) | systemd, native | Userspace WireGuard | All |
-| Synology DSM 7.x | systemd units started by a boot task, native (design/dsm.md) | Userspace WireGuard | mesh, relay |
-| macOS | launchd, native | Native member: userspace WireGuard + utun (ADR 0018) | mesh, relay |
+| Synology DSM 7.x | systemd units started by a boot task, native (design/dsm.md) | Userspace WireGuard | mesh (can act as a smart gateway), relay |
+| macOS | launchd, native | Native member: userspace WireGuard + utun (ADR 0018) | mesh (can act as a smart gateway), relay |
 | Docker on Linux or macOS (OrbStack, Docker Desktop) | nett's image, one container (ADR 0016, design/container.md) | Kernel WireGuard, or userspace over TUN | mesh |
 | Home Assistant OS | App, nett's image on the host network (ADR 0017) | Kernel WireGuard | mesh (can act as a smart gateway), relay |
 | Phone | Any WireGuard client, from the standard configuration | — | — |

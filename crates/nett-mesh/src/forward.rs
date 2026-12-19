@@ -27,9 +27,10 @@ pub const OPENING_IDLE: Duration = Duration::from_secs(60);
 /// this long: only one whose ends have both gone is.
 pub const OPEN_IDLE: Duration = Duration::from_secs(5 * 60);
 /// A connection both sides have closed, or one has reset, is kept this long for its last packets,
-/// as long as the gateway's own TCP keeps the connection's last state (Linux v7.3
-/// `include/net/tcp.h`, `TCP_TIMEWAIT_LEN`). While the table is full, these give their place to a
-/// new connection first, the oldest first, as NetBird's tracker evicts its closed entries first.
+/// at least as long as the gateway's own TCP keeps the connection's last state (Linux v7.3
+/// `include/net/tcp.h`, `TCP_TIMEWAIT_LEN`; 30 seconds on macOS, twice `net.inet.tcp.msl`). While
+/// the table is full, these give their place to a new connection first, the oldest first, as
+/// NetBird's tracker evicts its closed entries first.
 pub const CLOSED_LINGER: Duration = Duration::from_secs(60);
 /// The source ports the redirected connections get, taken in turn: a port comes back only after
 /// the others, long after this machine's TCP has let go of the connection that had it.

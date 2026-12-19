@@ -90,20 +90,10 @@ mod dataplane {
                 )),
             }
         }
-        /// Whether the data plane forwards connections to the routes this machine advertises, as on a
-        /// Linux kernel without nftables (design/mesh.md section 10.2); otherwise the platform
-        /// forwards them in [`Self::apply_ingress`].
-        fn forwards_connections(&self) -> bool {
-            false
-        }
-        /// Forwarding to advertised routes, which only the kernel's netfilter does.
-        fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
-            match ingress {
-                None => Ok(()),
-                Some(_) => Err(DataPlaneError::Unsupported(
-                    "forwarding to advertised routes",
-                )),
-            }
+        /// The kernel's forwarding to the routes this machine advertises, where [`Self::netfilter`];
+        /// elsewhere the data plane forwards their connections (design/mesh.md section 10.2).
+        fn apply_ingress(&mut self, _ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
+            Ok(())
         }
     }
 
@@ -319,7 +309,7 @@ mod dataplane {
         }
 
         fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
-            if !self.platform.forwards_connections() {
+            if self.platform.netfilter() {
                 return self.platform.apply_ingress(ingress);
             }
             let routes = ingress.map(|i| i.routes.clone()).unwrap_or_default();
@@ -457,8 +447,6 @@ mod dataplane {
         #[derive(Default)]
         struct Fake {
             host: Option<UnixDatagram>,
-            /// Stands in for a Linux kernel without nftables.
-            forwards_connections: bool,
         }
 
         impl Platform for Fake {
@@ -488,9 +476,6 @@ mod dataplane {
                 _routes: &[IpPrefix],
             ) -> Result<Vec<IpPrefix>, DataPlaneError> {
                 Ok(Vec::new())
-            }
-            fn forwards_connections(&self) -> bool {
-                self.forwards_connections
             }
         }
 
@@ -687,7 +672,6 @@ mod dataplane {
         #[test]
         fn without_nftables_routes_are_forwarded_as_connections() {
             let mut a = node("100.88.0.1");
-            a.plane.platform.forwards_connections = true;
             let ingress = IngressSpec {
                 routes: vec!["192.0.2.0/24".parse().expect("prefix")],
             };
@@ -700,13 +684,18 @@ mod dataplane {
         }
 
         #[test]
-        fn edge_and_forwarding_are_refused_and_unknown_peers_reported() {
+        fn edge_is_refused_and_unknown_peers_reported() {
             let mut a = node("100.88.0.1");
             let b = node("100.88.0.2");
+            let edge = EdgeSpec {
+                containers: vec!["192.0.2.0/24".parse().expect("prefix")],
+                addresses: nett_trust::payload::MeshAddresses {
+                    ipv4: "100.88.1.1".parse().expect("ipv4"),
+                    ipv6: "fd00:88::1:1".parse().expect("ipv6"),
+                },
+            };
             assert!(matches!(
-                a.plane.apply_ingress(Some(&IngressSpec {
-                    routes: vec!["192.0.2.0/24".parse().expect("prefix")],
-                })),
+                a.plane.apply_edge(Some(&edge)),
                 Err(DataPlaneError::Unsupported(_))
             ));
             assert!(a.plane.apply_edge(None).is_ok());

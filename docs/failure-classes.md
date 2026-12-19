@@ -237,6 +237,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - On macOS, a packet to the machine's own mesh address goes back into the utun with its checksum filled in, and a DNS query to that address is answered in the data plane (userspace.md section 4);
 - On macOS, a dual-stack underlay socket sets only `IPV6_BOUND_IF`, which also binds its IPv4 traffic (userspace.md section 6.2);
+- On macOS, a connection a smart gateway redirects to its forwarding port is delivered through the utun, and the replies come back through it for the data plane to translate, with checksums the member accepts (mesh.md section 10.2);
 - The peer of a local socket in another PID namespace, which the kernel reports with PID 0, is identified by its user ID;
 - On Synology DSM the unit uses only directives its systemd 219 implements, taken from its source, because it accepts any other with a warning and does not apply it (dsm.md section 3);
 - On Synology DSM, which loads the TUN driver only for packages that need it, `nett install` loads it before it starts the services (dsm.md section 6.2);
@@ -254,6 +255,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:this_machines_own_dns_query_is_answered_in_the_data_plane`
 - `nett-mesh:fills_in_a_checksum_the_system_left_out`
 - `nett-mesh:underlay_follows_the_physical_interface_for_ipv4_too`
+- `nett-mesh:a_mac_forwards_to_the_routes_it_advertises`
 - `nett-mesh:a_peer_in_another_pid_namespace_is_identified`
 - `nett-node:the_dsm_unit_uses_only_what_systemd_219_implements`
 - `nett-mesh:a_kernel_without_the_wireguard_family_means_userspace`
@@ -262,7 +264,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:a_connector_for_a_public_certificate_loads_no_root_store`
 - `nett-mesh:freed_heap_pages_go_back_to_the_system`
 - `nett-node:the_plist_is_valid_and_runs_the_copy`
-- `ci:utun, addresses and routes (needs root)`
+- `ci:utun, addresses, routes and forwarding (needs root)`
 - `ci:Build this version and 99.0.0 of nett and nett-hub, statically linked`
 - `ci:Full flow of sudo nett install (needs root)`
 - `lab:gateway` (iptables reads the `FORWARD` chain with nett's rules in it; containers on both gateways reach other members)
@@ -546,7 +548,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - `nett-mesh:a_member_routes_only_the_prefixes_its_rules_let_it_reach`
 - `nett-mesh:a_member_leaves_its_own_networks_and_the_systems_routes_alone`
-- `ci:utun, addresses and routes (needs root)` (a route the system has on `lo0` stays)
+- `ci:utun, addresses, routes and forwarding (needs root)` (a route the system has on `lo0` stays)
 - `lab:gateway` (also with the gateway on the userspace data plane)
 
 ## 15. A bound holds the use it is for

@@ -148,11 +148,6 @@ impl Platform for LinuxTun {
         super::filter::install_edge(edge).map_err(kernel("install edge address rules"))
     }
 
-    /// Without nftables (DSM), the data plane forwards connections (design/mesh.md section 10.2).
-    fn forwards_connections(&self) -> bool {
-        !self.netfilter
-    }
-
     fn apply_ingress(&mut self, ingress: Option<&IngressSpec>) -> Result<(), DataPlaneError> {
         super::apply_ingress(ingress)
     }

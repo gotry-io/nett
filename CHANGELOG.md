@@ -4,6 +4,12 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A Mac can be a smart gateway: `nett site routes <mac> <address>` works as on Linux and Synology
+  DSM, for hosts on the Mac's LAN and for virtual machines on it that have an address of their own.
+  It forwards TCP connections and UDP flows, so those hosts answer on their ports but not to `ping`,
+  and needs no system setting. Up to 0.16 a Mac whose routes were signed reported that it could not
+  forward them.
+
 ## [0.16.0] - 2026-12-19
 
 - `nett doctor` warns when ufw, denying incoming connections, has no rule that lets a reverse proxy
