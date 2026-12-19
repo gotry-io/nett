@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-19
+
 - `nett doctor` warns when ufw, denying incoming connections, has no rule that lets a reverse proxy
   in a container reach nett-relay behind it, and no connection shows that the proxy gets through;
   it gives the `ufw allow` line to add. The troubleshooting guide and the Hub's Caddy example say
