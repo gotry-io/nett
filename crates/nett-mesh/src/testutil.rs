@@ -486,6 +486,27 @@ impl DataPlane for FakeDataPlane {
         )
     }
 
+    fn rehandshake_restarted(
+        &mut self,
+        peer: &PeerSpec,
+        started: std::time::SystemTime,
+    ) -> Result<Option<std::net::SocketAddr>, DataPlaneError> {
+        let stats = self.peer_stats()?;
+        let Some(stat) = stats
+            .iter()
+            .find(|s| s.public_key == peer.public_key)
+            .filter(|s| crate::dataplane::session_predates(s.last_handshake, started))
+        else {
+            return Ok(None);
+        };
+        let endpoint = peer.endpoint.or(stat.endpoint);
+        self.rehandshake(&PeerSpec {
+            endpoint,
+            ..peer.clone()
+        })?;
+        Ok(endpoint)
+    }
+
     fn guard_tls_ports(&mut self, _wg_port: u16, idle: &[u16]) -> Result<(), DataPlaneError> {
         self.tls_guards.push(idle.to_vec());
         Ok(())

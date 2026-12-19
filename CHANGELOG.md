@@ -23,6 +23,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   since.
 - A change of networks interrupts a device's connections for a moment: the relay follows the
   device's data instead of waiting for its next handshake.
+- A connection to a machine that restarted recovers in about a second where it could stop for 4: the
+  other machine no longer drops the handshake the restarted one has just begun. A machine with an
+  obfuscated port starts its own handshake with a restarted peer from that port, where it used its
+  WireGuard port, which a network that blocks WireGuard drops.
 - To upgrade a site with devices: upgrade the Hub and the machines first, then the computer that
   signs. Its next change lists what goes: the `gateway` role, and the access of devices to every
   machine. Add the rules the devices need (`nett site allow <device> <machine> <ports>`), and start a

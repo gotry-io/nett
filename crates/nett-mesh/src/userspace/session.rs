@@ -70,8 +70,9 @@ pub trait Sessions {
     fn receive(&mut self, from: SocketAddr, datagram: &[u8], out: &mut Vec<Output>);
     /// Advances timers (re-handshake, keepalive, session expiry), called once every [`TIMER_TICK`].
     fn tick(&mut self, out: &mut Vec<Output>);
-    /// Time since the most recent completed handshake; empty when none has completed since the peer joined or
-    /// since [`Sessions::reset`].
+    /// Time since the most recent handshake, up to [`TIMER_TICK`] more than it was; empty when none has
+    /// completed since the peer joined or since [`Sessions::reset`]. One the peer began counts from its
+    /// initiation, before its first packet confirms it.
     fn since_handshake(&self, peer: &X25519PublicKey) -> Option<Duration>;
 }
 

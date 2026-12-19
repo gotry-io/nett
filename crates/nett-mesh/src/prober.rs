@@ -492,10 +492,6 @@ impl Prober {
             .collect()
     }
 
-    pub fn public_key(&self, peer: &NodeId) -> Option<X25519PublicKey> {
-        self.peers.get(peer).map(|p| p.public_key)
-    }
-
     /// The peer's path that leads to `endpoint`, for a follower that names where it handshakes
     /// again; a direct path when none of them does.
     pub fn route_to(&self, peer: &NodeId, endpoint: SocketAddr) -> Route {
@@ -511,17 +507,17 @@ impl Prober {
         std::mem::take(&mut self.restarted)
     }
 
-    /// A peer restarted: the decider of the pair handshakes again on the path it is on, the switch
-    /// to carry out; `None` for a peer this machine has no path selection state for, which follows
-    /// on the endpoint WireGuard has (design/mesh.md section 8.4).
-    pub fn handshake_again(&mut self, peer: &NodeId, at: Instant) -> Option<Switch> {
-        let p = self.peers.get_mut(peer)?;
-        let public_key = p.public_key;
-        let action = p
-            .paths
-            .as_mut()?
-            .handshake_again(SwitchReason::PeerRestarted, at);
-        switch_of(peer, public_key, action)
+    /// The path the pair is on, where this machine decides it; `None` where it follows.
+    pub fn decided_path(&self, peer: &NodeId) -> Option<Route> {
+        Some(self.peers.get(peer)?.paths.as_ref()?.current())
+    }
+
+    /// A peer restarted and the data plane handshakes with it again on [`Self::decided_path`]:
+    /// path selection waits for that handshake (design/mesh.md section 8.4).
+    pub fn handshaking_again(&mut self, peer: &NodeId, at: Instant) {
+        if let Some(paths) = self.peers.get_mut(peer).and_then(|p| p.paths.as_mut()) {
+            paths.handshake_again(SwitchReason::PeerRestarted, at);
+        }
     }
 
     /// Takes the events to report.

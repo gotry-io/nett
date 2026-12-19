@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
@@ -24,7 +24,6 @@ use crate::access::{AccessRules, EdgeSpec, FilterSpec, IngressSpec};
 use crate::config::{Candidate, DesiredMesh, Reachability};
 use crate::dataplane::{
     DataPlane, INTERFACE_NAME, InterfaceAddress, InterfaceSpec, MESH_MTU, ObfsSpec, PeerSpec,
-    PeerStat,
 };
 use crate::devices::{Device, Devices};
 use crate::event::{Event, EventSink};
@@ -53,8 +52,9 @@ const STATS_INTERVAL: Duration = Duration::from_millis(100);
 /// probes have recovered every pair (design/mesh.md section 8.4).
 const RESTART_NOTICE_WITHIN: Duration = Duration::from_secs(60);
 /// Allowed for a restart notice's trip through the Hub: the peer's start is taken this much earlier,
-/// so a session made since is never handshaken again, and one made less than this long before the
-/// restart, which is rare, is left to the probes.
+/// so a session made since, which the userspace data plane dates up to a timer tick early, is never
+/// handshaken again, and one made less than this long before the restart, which is rare, is left to
+/// the probes.
 const RESTART_NOTICE_TRANSIT_MS: u64 = 1_000;
 /// After a data plane update fails, the desired state in effect is applied again after this long,
 /// then after twice as long each time, up to [`RETRY_MAX`] (design/mesh.md section 15).
@@ -1091,9 +1091,9 @@ impl<D: DataPlane> Engine<D> {
     /// A switch message or a restart notice from a peer, relayed through the Hub (design/mesh.md
     /// section 8.4). A peer that restarted lost its sessions: a session with it from before it
     /// started, placed on this machine's clock by how long before its notice it started, is
-    /// handshaken again at once, by the decider on the path the pair is on and by a follower on the
-    /// endpoint WireGuard has. A session made since, as when the peer handshook as soon as it sent
-    /// again, is left alone.
+    /// handshaken again at once, by the decider on the path the pair is on and by a follower where
+    /// WireGuard has the peer. The data plane decides whether the session is that old, as the peer
+    /// handshakes by itself as soon as it sends again.
     pub fn on_hub_message(
         &mut self,
         peer: &NodeId,
@@ -1106,45 +1106,40 @@ impl<D: DataPlane> Engine<D> {
             return Vec::new();
         };
         let out = prober.on_hub_message(peer, data, at, now_ms);
-        let restarted = prober.take_restarted();
-        if restarted.is_empty() {
-            return out;
-        }
-        // Read now: the peer may have handshaken since the last read, as it does as soon as it
-        // sends again
-        let stats: HashMap<X25519PublicKey, PeerStat> = self
-            .dataplane
-            .peer_stats()
-            .map(|stats| stats.into_iter().map(|s| (s.public_key, s)).collect())
-            .unwrap_or_default();
-        let mut switches = Vec::new();
-        for (id, started_ago_ms) in restarted {
-            let Some(public_key) = prober.public_key(&id) else {
-                continue;
-            };
-            let Some(stat) = stats.get(&public_key) else {
+        for (id, started_ago_ms) in prober.take_restarted() {
+            let Some(member) = self.members.get(&id) else {
                 continue;
             };
             // The notice took a while through the Hub: the start is taken that much earlier
             let started_ms = now_ms
                 .saturating_sub(u64::from(started_ago_ms))
                 .saturating_sub(RESTART_NOTICE_TRANSIT_MS);
-            if !stat.last_handshake.is_some_and(|t| unix_ms(t) < started_ms) {
-                continue;
-            }
-            if let Some(switch) = prober.handshake_again(&id, at) {
-                switches.push(switch);
-            } else if let Some(endpoint) = stat.endpoint {
-                switches.push(Switch {
-                    to: prober.route_to(&id, endpoint),
-                    peer: id,
-                    public_key,
-                    rehandshake: true,
-                    reason: SwitchReason::PeerRestarted,
-                });
+            let path = prober.decided_path(&id);
+            let spec = peer_spec(
+                member,
+                self.routes.of(&id),
+                self.reachability,
+                path.map(|p| p.endpoint()),
+            );
+            let started = UNIX_EPOCH + Duration::from_millis(started_ms);
+            match self.dataplane.rehandshake_restarted(&spec, started) {
+                Ok(Some(endpoint)) => {
+                    self.rehandshaked_at.insert(spec.public_key, now_ms);
+                    prober.handshaking_again(&id, at);
+                    let to = path.unwrap_or_else(|| prober.route_to(&id, endpoint));
+                    events.emit(Event::PathSwitched {
+                        node_id: id,
+                        to: route_label(&to),
+                        reason: SwitchReason::PeerRestarted,
+                        rehandshake: true,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => events.emit(Event::DataPlaneFailed {
+                    reason: e.to_string(),
+                }),
             }
         }
-        self.carry_out(switches, now_ms, events);
         out
     }
 
@@ -1813,8 +1808,6 @@ fn device_peer(device: &Device, endpoint: Option<SocketAddr>) -> PeerSpec {
 
 #[cfg(test)]
 mod tests {
-    use std::time::UNIX_EPOCH;
-
     use super::*;
     use crate::event::VecSink;
     use crate::store::MemoryBackend;

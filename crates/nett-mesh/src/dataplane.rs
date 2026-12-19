@@ -177,6 +177,12 @@ pub struct PeerStat {
     pub last_handshake: Option<SystemTime>,
 }
 
+/// Whether WireGuard has a session with a peer from before the peer `started`, which the peer lost;
+/// `last_handshake` is [`PeerStat::last_handshake`].
+pub(crate) fn session_predates(last_handshake: Option<SystemTime>, started: SystemTime) -> bool {
+    last_handshake.is_some_and(|t| t < started)
+}
+
 /// The public key and WireGuard port actually in use once the interface is ready.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InterfaceState {
@@ -215,6 +221,20 @@ pub trait DataPlane: Send {
     /// relay establishes its index (design/mesh.md section 8.4).
     /// After that this peer's [`PeerStat::last_handshake`] is empty until the new handshake completes.
     fn rehandshake(&mut self, peer: &PeerSpec) -> Result<(), DataPlaneError>;
+
+    /// The peer restarted at `started` and lost its sessions: [`DataPlane::rehandshake`] on
+    /// `peer.endpoint`, or where WireGuard has the peer when that is empty, if the session WireGuard
+    /// has with it is from before. The peer handshakes by itself as soon as it
+    /// sends again, at any moment, so what WireGuard has is read here, in the same step: the session
+    /// made meanwhile is kept, or, where the data plane cannot see it yet, replaced at once
+    /// (design/mesh.md section 8.4).
+    ///
+    /// Returns the endpoint handshaken with, `None` when there was nothing to do.
+    fn rehandshake_restarted(
+        &mut self,
+        peer: &PeerSpec,
+        started: SystemTime,
+    ) -> Result<Option<SocketAddr>, DataPlaneError>;
 
     /// Drops packets that enter the WireGuard port from these idle TLS loopback ports (design/mesh.md section
     /// 5.3), replacing the previous setting.

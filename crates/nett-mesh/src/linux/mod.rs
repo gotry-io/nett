@@ -15,12 +15,15 @@ mod wgport;
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsFd;
+use std::time::SystemTime;
 
 use nett_trust::keys::X25519PublicKey;
 use rustix::net::netlink::GENERIC;
 
 use self::netlink::{NlError, Socket};
 
+/// The keepalive interval, in seconds, that makes WireGuard send to a peer at once; any but zero does.
+const SEND_NOW: u16 = 25;
 /// What the kernel answers for a generic netlink family it does not have.
 const ENOENT: i32 = 2;
 const EEXIST: i32 = 17;
@@ -29,7 +32,7 @@ use self::wgport::WgPort;
 use crate::access::{EdgeSpec, FilterSpec, IngressSpec};
 use crate::dataplane::{
     DataPlane, DataPlaneError, INTERFACE_NAME, InterfaceSpec, InterfaceState, PeerSpec, PeerStat,
-    UdpPort, WgPortProbes, WgPortRecv, WgPortSend, automatic_port,
+    UdpPort, WgPortProbes, WgPortRecv, WgPortSend, automatic_port, session_predates,
 };
 use crate::key::PrivateKey;
 use nett_core::prefix::IpPrefix;
@@ -66,6 +69,15 @@ pub fn teardown() -> Result<(), DataPlaneError> {
         ))?;
     }
     Ok(())
+}
+
+fn upsert(peer: &PeerSpec, keepalive: u16) -> PeerChange {
+    PeerChange::Upsert {
+        public_key: peer.public_key,
+        endpoint: peer.endpoint,
+        keepalive,
+        allowed_ips: peer.allowed_ips.clone(),
+    }
 }
 
 /// The forwarding rules of a smart gateway on the mesh interface, for the kernel data plane and the
@@ -349,12 +361,7 @@ impl DataPlane for KernelWireGuard {
                     && peer.endpoint.is_none_or(|e| cur.endpoint == Some(e))
             });
             if !up_to_date {
-                changes.push(PeerChange::Upsert {
-                    public_key: peer.public_key,
-                    endpoint: peer.endpoint,
-                    keepalive,
-                    allowed_ips: peer.allowed_ips.clone(),
-                });
+                changes.push(upsert(peer, keepalive));
             }
         }
         if changes.is_empty() {
@@ -432,15 +439,53 @@ impl DataPlane for KernelWireGuard {
         // triggers a handshake through the new path
         let changes = [
             PeerChange::Remove(peer.public_key),
-            PeerChange::Upsert {
-                public_key: peer.public_key,
-                endpoint: peer.endpoint,
-                keepalive: peer.persistent_keepalive.unwrap_or(0),
-                allowed_ips: peer.allowed_ips.clone(),
-            },
+            upsert(peer, peer.persistent_keepalive.unwrap_or(0)),
         ];
         wg::apply_peers(&mut self.generic, self.family, ifindex, &changes)
             .map_err(kernel("re-handshake peer"))
+    }
+
+    fn rehandshake_restarted(
+        &mut self,
+        peer: &PeerSpec,
+        started: SystemTime,
+    ) -> Result<Option<SocketAddr>, DataPlaneError> {
+        let ifindex = self.ifindex.ok_or_else(|| DataPlaneError::Protocol {
+            op: "re-handshake",
+            detail: "interface is not set up".to_owned(),
+        })?;
+        let stats = self.peer_stats()?;
+        let Some(stat) = stats
+            .iter()
+            .find(|s| s.public_key == peer.public_key)
+            .filter(|s| session_predates(s.last_handshake, started))
+        else {
+            return Ok(None);
+        };
+        let Some(endpoint) = peer.endpoint.or(stat.endpoint) else {
+            return Ok(None);
+        };
+        let peer = PeerSpec {
+            endpoint: Some(endpoint),
+            ..peer.clone()
+        };
+        // The kernel shows a handshake the peer began only with the first packet after it, a round
+        // trip later, so removing the peer may discard the session it is making, with which it
+        // would go on sending until its probes notice. The handshake that replaces it therefore
+        // starts here instead of with the next packet to the peer, which may never come: as the
+        // keepalive interval goes from zero to another value WireGuard sends a keepalive
+        // (`set_peer` in drivers/net/wireguard/netlink.c, Linux 6.12), and with no session that is
+        // a handshake initiation
+        let mut changes = vec![
+            PeerChange::Remove(peer.public_key),
+            upsert(&peer, peer.persistent_keepalive.unwrap_or(SEND_NOW)),
+        ];
+        if peer.persistent_keepalive.is_none() {
+            changes.push(upsert(&peer, 0));
+        }
+        wg::apply_peers(&mut self.generic, self.family, ifindex, &changes)
+            .map_err(kernel("re-handshake peer"))?;
+        Ok(Some(endpoint))
     }
 
     fn wg_port_probes(&mut self, listen_port: u16) -> Result<WgPortProbes, DataPlaneError> {

@@ -1,5 +1,6 @@
 # Scenario 35: b, public, offers its own obfuscated port; a (kernel WireGuard) and c (userspace data
-# plane), each behind a cone NAT, reach it there; all three join through the Hub that runs in h
+# plane), each behind a cone NAT, reach it there; d, public, runs kernel WireGuard and answers c;
+# all four join through the Hub that runs in h
 
 [mesh]
 ipv4 = "100.88.0.0/16"
@@ -11,6 +12,10 @@ reachability = "public"
 
 [[node]]
 name = "b"
+reachability = "public"
+
+[[node]]
+name = "d"
 reachability = "public"
 
 [[node]]

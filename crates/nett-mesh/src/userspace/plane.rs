@@ -27,7 +27,7 @@ use super::packet::{self, Transport};
 use super::session::{Output, Sessions};
 use crate::access::FilterSpec;
 use crate::config::{ObfsPadding, ObfsSecret};
-use crate::dataplane::{ObfsSpec, PeerSpec, PeerStat, UdpPort};
+use crate::dataplane::{ObfsSpec, PeerSpec, PeerStat, UdpPort, session_predates};
 use crate::dns::NameTable;
 use crate::forward::{Flags, Redirects};
 use crate::obfs::{ObfsKey, Obfuscator, Salts};
@@ -343,6 +343,36 @@ impl<S: Sessions> Plane<S> {
         Ok(())
     }
 
+    /// [`DataPlane::rehandshake_restarted`](crate::dataplane::DataPlane::rehandshake_restarted): a
+    /// handshake the peer began counts from its initiation, so a session it is making is kept. A peer
+    /// that stays where it is keeps the port it came in on as well.
+    pub fn rehandshake_restarted(
+        &mut self,
+        spec: &PeerSpec,
+        started: SystemTime,
+        now: SystemTime,
+    ) -> Option<SocketAddr> {
+        if !session_predates(self.last_handshake(&spec.public_key, now), started) {
+            return None;
+        }
+        let peer = self.peer_mut(&spec.public_key)?;
+        let (endpoint, port) = match spec.endpoint {
+            Some(endpoint) => (endpoint, UdpPort::WireGuard),
+            None => (peer.endpoint?, peer.port),
+        };
+        self.rehandshake(spec).ok()?;
+        let peer = self.peer_mut(&spec.public_key)?;
+        peer.endpoint = Some(endpoint);
+        peer.port = port;
+        Some(endpoint)
+    }
+
+    fn last_handshake(&self, key: &X25519PublicKey, now: SystemTime) -> Option<SystemTime> {
+        self.sessions
+            .since_handshake(key)
+            .and_then(|d| now.checked_sub(d))
+    }
+
     pub fn stats(&self, now: SystemTime) -> Vec<PeerStat> {
         self.peers
             .iter()
@@ -352,10 +382,7 @@ impl<S: Sessions> Plane<S> {
                 port: p.port,
                 rx_bytes: p.rx_bytes,
                 tx_bytes: p.tx_bytes,
-                last_handshake: self
-                    .sessions
-                    .since_handshake(&p.key)
-                    .and_then(|d| now.checked_sub(d)),
+                last_handshake: self.last_handshake(&p.key, now),
             })
             .collect()
     }
@@ -1549,6 +1576,86 @@ mod tests {
             matches!(at_b.as_slice(), [Action::Probe { from, .. }] if *from == sa("127.0.0.1:50000")),
             "{at_b:?}"
         );
+    }
+
+    /// A moment after everything so far and before everything from here on, on the session layer's
+    /// clock as well.
+    fn moment() -> SystemTime {
+        std::thread::sleep(Duration::from_millis(5));
+        let at = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(5));
+        at
+    }
+
+    /// A peer that restarted handshakes by itself as soon as it sends again, so its initiation may
+    /// arrive just before this machine acts on its notice, with its first packet still on the way:
+    /// the session it is making is kept, where a reset would drop that packet and every one after it
+    /// (design/mesh.md section 8.4).
+    #[test]
+    fn a_session_the_restarted_peer_is_making_is_kept() {
+        let (mut a, mut b) = pair(true);
+        let packet = build::udp(a.mesh, 1, b.mesh, 53);
+        let out = send(&mut a, &packet);
+        exchange(&mut a, &mut b, out);
+        let started = moment();
+        // The session layer dates a handshake by its last tick
+        b.plane.tick(Instant::now(), &mut Vec::new());
+        // A restart loses a's sessions
+        a.plane.rehandshake(&spec(&b, Some(b.at))).expect("a peer");
+        let [Action::Udp { datagram, .. }] = &send(&mut a, &packet)[..] else {
+            panic!("a handshake initiation");
+        };
+        let mut response = Vec::new();
+        b.plane
+            .from_udp(a.at, datagram, Instant::now(), &mut response);
+
+        let redone = b
+            .plane
+            .rehandshake_restarted(&spec(&a, None), started, SystemTime::now());
+        assert_eq!(redone, None);
+        assert_eq!(exchange(&mut b, &mut a, response).0, [packet]);
+    }
+
+    /// The session from before the peer restarted is dropped, and the next packet handshakes with it
+    /// where it was, through the port it came in on: a peer behind a NAT that reached this machine's
+    /// obfuscated port is reached through no other (design/mesh.md section 8.4).
+    #[test]
+    fn a_restarted_peer_is_handshaken_again_where_it_was() {
+        let (mut a, mut b, port) = obfuscated_pair();
+        let packet = build::udp(a.mesh, 1, b.mesh, 53);
+        let start = send(&mut a, &packet)
+            .into_iter()
+            .map(|o| (true, o))
+            .collect();
+        assert_eq!(exchange_obfs(&mut a, &mut b, port, start).tun_b, [packet]);
+        let started = moment();
+        a.plane.rehandshake(&spec(&b, Some(port))).expect("a peer");
+
+        let redone = b
+            .plane
+            .rehandshake_restarted(&spec(&a, None), started, SystemTime::now());
+        assert_eq!(redone, Some(a.at));
+        let reply = build::udp(b.mesh, 53, a.mesh, 1);
+        let start: Vec<_> = send(&mut b, &reply)
+            .into_iter()
+            .map(|o| (false, o))
+            .collect();
+        assert_eq!(start.len(), 1, "a handshake initiation");
+        b.plane.tick(Instant::now(), &mut Vec::new());
+        assert_eq!(exchange_obfs(&mut a, &mut b, port, start).tun_a, [reply]);
+
+        // The session made since is not from before the restart, and there is none with a stranger
+        let again = b
+            .plane
+            .rehandshake_restarted(&spec(&a, None), started, SystemTime::now());
+        assert_eq!(again, None);
+        let stranger = node("100.88.0.5", "198.51.100.5:41820");
+        let none = b.plane.rehandshake_restarted(
+            &spec(&stranger, Some(stranger.at)),
+            started,
+            SystemTime::now(),
+        );
+        assert_eq!(none, None);
     }
 
     #[test]

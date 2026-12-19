@@ -237,30 +237,40 @@ pub(super) fn probe_streams(
     target: std::net::IpAddr,
     out: &Path,
 ) -> anyhow::Result<[std::path::PathBuf; 2]> {
-    let mut files = Vec::new();
-    for (from, port) in [("a", 7000u16), ("c", 7100)] {
-        let addr = std::net::SocketAddr::new(target, port).to_string();
-        let file = out.join(format!("probe-{from}.txt"));
-        lab.helper(
-            "b",
-            &[
-                "probe-recv",
-                "--listen",
-                &addr,
-                "--out",
-                &file.to_string_lossy(),
-            ],
-            &out.join(format!("probe-recv-{from}.log")),
-        )?;
-        std::thread::sleep(Duration::from_millis(300));
-        lab.helper(
-            from,
-            &["probe-send", "--to", &addr],
-            &out.join(format!("probe-send-{from}.log")),
-        )?;
-        files.push(file);
-    }
-    Ok([files[0].clone(), files[1].clone()])
+    Ok([
+        probe_stream(lab, "a", "b", std::net::SocketAddr::new(target, 7000), out)?,
+        probe_stream(lab, "c", "b", std::net::SocketAddr::new(target, 7100), out)?,
+    ])
+}
+
+/// Starts a probe stream from `from` to `listen`, an address of `to`; the file its receiver writes.
+pub(super) fn probe_stream(
+    lab: &mut Lab,
+    from: &str,
+    to: &str,
+    listen: std::net::SocketAddr,
+    out: &Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    let addr = listen.to_string();
+    let file = out.join(format!("probe-{from}-{to}.txt"));
+    lab.helper(
+        to,
+        &[
+            "probe-recv",
+            "--listen",
+            &addr,
+            "--out",
+            &file.to_string_lossy(),
+        ],
+        &out.join(format!("probe-recv-{from}-{to}.log")),
+    )?;
+    std::thread::sleep(Duration::from_millis(300));
+    lab.helper(
+        from,
+        &["probe-send", "--to", &addr],
+        &out.join(format!("probe-send-{from}-{to}.log")),
+    )?;
+    Ok(file)
 }
 
 /// The longest gap in a probe stream from `from_ms` until now.

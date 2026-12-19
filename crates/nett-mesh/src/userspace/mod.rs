@@ -22,6 +22,7 @@ mod dataplane {
     use std::net::{IpAddr, SocketAddr, UdpSocket};
     use std::os::fd::AsFd;
     use std::sync::Arc;
+    use std::time::SystemTime;
 
     use nett_core::prefix::IpPrefix;
     use nett_trust::keys::X25519PublicKey;
@@ -280,6 +281,16 @@ mod dataplane {
             self.worker()?
                 .call(|r| Command::Rehandshake(peer, r))?
                 .map_err(unknown("re-handshake peer"))
+        }
+
+        fn rehandshake_restarted(
+            &mut self,
+            peer: &PeerSpec,
+            started: SystemTime,
+        ) -> Result<Option<SocketAddr>, DataPlaneError> {
+            let peer = peer.clone();
+            self.worker()?
+                .call(|r| Command::RehandshakeRestarted(peer, started, r))
         }
 
         fn guard_tls_ports(&mut self, _wg_port: u16, idle: &[u16]) -> Result<(), DataPlaneError> {

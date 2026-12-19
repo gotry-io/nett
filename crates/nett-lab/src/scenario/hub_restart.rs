@@ -4,7 +4,9 @@
 //! userspace data plane) reach. b's nett daemon restarts, then c's: each restart loses the sessions
 //! of the userspace data plane. b's notice through the Hub has a and c, which decide their pairs,
 //! handshake again at once, where the probes alone take about 3 seconds (scenario 34); c handshakes
-//! as soon as it sends again.
+//! as soon as it sends again. d, public on kernel WireGuard, only answers c over a link with 150 ms
+//! of delay: c's notice reaches it while the handshake c began is on its way, which kernel WireGuard
+//! does not show yet.
 
 use std::path::Path;
 use std::time::Duration;
@@ -14,7 +16,7 @@ use nett_core::time::now_ms;
 use nett_mesh::status::PathKindDoc;
 
 use super::hub::HubLab;
-use super::machine_obfs::{longest_gap, probe_streams, wait_tunnel};
+use super::machine_obfs::{longest_gap, probe_stream, probe_streams, wait_tunnel};
 use super::wireguard_block::candidates;
 use super::{
     Lab, LabNode, Report, count, events, nett_status, switches_since, wait_for, write_report,
@@ -33,6 +35,9 @@ const EXIT_WITHIN: Duration = Duration::from_secs(10);
 /// WireGuard alone 15.
 const RESTART_GAP_LIMIT_MS: u64 = 2_000;
 const OBFS_PORT: &str = "41920";
+/// Added to d's link in each direction: a handshake with d takes as long as c's Hub session to come
+/// up, or longer.
+const D_DELAY_MS: u32 = 150;
 
 pub fn hub_restart(
     topology: &Path,
@@ -52,7 +57,7 @@ pub fn hub_restart(
     let net_h = underlay.node("h").context("planned node")?;
     let hub_ip = net_h.public_ipv4.unwrap_or(net_h.ipv4);
     let ns_h = ns("h")?;
-    let names: Vec<(String, String)> = ["b", "a", "c"]
+    let names: Vec<(String, String)> = ["b", "a", "c", "d"]
         .into_iter()
         .map(|n| Ok((n.to_owned(), ns(n)?)))
         .collect::<anyhow::Result<_>>()?;
@@ -61,7 +66,7 @@ pub fn hub_restart(
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let mut lab = Lab::bring_up(underlay, &topo)?;
 
-    let h = HubLab::linked(nett, out, &ns_h, hub_ip, &["a", "b", "c"])?;
+    let h = HubLab::linked(nett, out, &ns_h, hub_ip, &["a", "b", "c", "d"])?;
     let mut nodes = Vec::new();
     for (name, netns) in &names {
         nodes.push(h.join(
@@ -69,13 +74,14 @@ pub fn hub_restart(
             out,
             name,
             netns,
-            name == "b",
+            name == "b" || name == "d",
             topo.node(name).is_some_and(|n| n.userspace),
         )?);
     }
-    let (b, a, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let (b, a, c, d) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
     h.site_cmd(&["allow", "a", "b", "--yes"])?;
     h.site_cmd(&["allow", "c", "b", "--yes"])?;
+    h.site_cmd(&["allow", "c", "d", "--yes"])?;
 
     // b's own obfuscated port: its daemon starts again on the userspace data plane
     let changes = count(&events(b), "data_plane_changes");
@@ -106,6 +112,21 @@ pub fn hub_restart(
         );
     }
     let files = probe_streams(&mut lab, b.mesh_ipv4.into(), out)?;
+    crate::fault::set_link(
+        &lab.underlay,
+        "d",
+        &crate::fault::Netem {
+            delay_ms: Some(D_DELAY_MS),
+            ..Default::default()
+        },
+    )?;
+    let to_d = probe_stream(
+        &mut lab,
+        "c",
+        "d",
+        std::net::SocketAddr::new(d.mesh_ipv4.into(), 7200),
+        out,
+    )?;
     std::thread::sleep(WATCH);
 
     // b restarts: a and c, which decide their pairs, handshake again on their paths
@@ -139,6 +160,16 @@ pub fn hub_restart(
     report.record(
         "c:b-switches-since-the-restart",
         format!("{:?}", switches_since(b, restarted)),
+    );
+    // d only answers c: what it does on c's notice must not cost the session c is making
+    let d_gap = longest_gap(&to_d, restarted)?;
+    report.check(
+        "c:d-longest-gap",
+        d_gap <= RESTART_GAP_LIMIT_MS,
+        format!(
+            "{d_gap} ms; d's switches since the restart: {:?}",
+            switches_since(d, restarted)
+        ),
     );
     if with_tailscale {
         let ts = tailscale_restart(&topo, &out.join("tailscale"))?;
