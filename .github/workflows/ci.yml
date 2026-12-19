@@ -260,12 +260,13 @@ jobs:
           token=$("$nett" site invite ci | grep -o 'nett_enr_[A-Za-z0-9_-]*')
           sudo "$nett" install "$token" | tee join.log
           grep -F 'Connecting this machine to the Hub at https://127.0.0.1:8443' join.log
+          # Each reading also takes up what the machine has reported since, such as its port, and pushes
+          # it, which the machine then applies: the table checked is the one read last
           for _ in $(seq 40); do
-            "$nett" site status --json \
-              | jq -e '.generation as $g | .machines[] | select(.name == "ci") | .online and .result == "applied" and (.applied_generation // 0) >= $g' && break
+            "$nett" site status | tee site-status.log
+            grep -qE '^ci +100\.88\.[0-9.]+ +online +[0-9.]+ +current' site-status.log && break
             sleep 0.5
           done
-          "$nett" site status | tee site-status.log
           grep -E '^ci +100\.88\.[0-9.]+ +online +[0-9.]+ +current' site-status.log
           # One service: it runs nett-node too (ADR 0013)
           log show --last 5m --predicate 'process BEGINSWITH "nett"' | grep -F 'nett-node starting'
@@ -291,11 +292,10 @@ jobs:
           sudo "$nett" install "$token" | tee enroll.log
           grep -F 'Joining the site through the Hub at https://127.0.0.1:8443' enroll.log
           for _ in $(seq 40); do
-            "$nett" site status --json \
-              | jq -e '.generation as $g | .machines[] | select(.name == "ci-new") | .online and .result == "applied" and (.applied_generation // 0) >= $g' && break
+            "$nett" site status | tee site-status.log
+            grep -qE '^ci-new +100\.88\.[0-9.]+ +online +[0-9.]+ +current' site-status.log && break
             sleep 0.5
           done
-          "$nett" site status | tee site-status.log
           grep -E '^ci-new +100\.88\.[0-9.]+ +online +[0-9.]+ +current' site-status.log
           # The same machine retrying its token completes as usual (design/hub.md section 6); another
           # machine using it is refused, which the Hub's enrollment tests cover
