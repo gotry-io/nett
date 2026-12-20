@@ -24,7 +24,8 @@ Checks this machine and says what to do about each problem. Run it with sudo.";
 /// How long `nett ping` waits for each reply, and the time between probes.
 const PING_WAIT: Duration = Duration::from_secs(2);
 const PING_EVERY: Duration = Duration::from_secs(1);
-/// The relay counts as fetching when it asked within this long.
+/// nett-relay asks for its ports again and again (`nett_mesh::helper::FETCH_INTERVAL`); it counts as
+/// running when it asked within this long.
 const RELAY_FRESH_SECS: i64 = 60;
 
 pub fn whois(mut parser: lexopt::Parser) -> anyhow::Result<()> {
@@ -367,10 +368,12 @@ pub fn check_status(doc: &StatusDoc, now: nett_trust::encoding::Timestamp) -> Ve
         ));
     }
     if let Some(relay) = &doc.relay {
-        let fresh = relay
-            .fetched_at
-            .is_some_and(|t| now.unix_seconds() - t.unix_seconds() <= RELAY_FRESH_SECS);
-        if fresh {
+        // Only a relay that serves TLS has nett-relay in front of it (ADR 0032)
+        let served = relay.tls_port.is_none()
+            || relay
+                .fetched_at
+                .is_some_and(|t| now.unix_seconds() - t.unix_seconds() <= RELAY_FRESH_SECS);
+        if served {
             out.push(Finding::ok(
                 "relay",
                 format!("{} links, {} members", relay.links, relay.members),
@@ -378,7 +381,7 @@ pub fn check_status(doc: &StatusDoc, now: nett_trust::encoding::Timestamp) -> Ve
         } else {
             out.push(Finding::problem(
                 "relay",
-                "nett-relay has not fetched its assignment in the last minute",
+                "nett-relay has not asked for its ports in the last minute",
                 service_log_hint("nett-relay", "-"),
             ));
         }
@@ -1082,6 +1085,28 @@ mod tests {
         let level = |what: &str| findings.iter().find(|f| f.what == what).map(|f| f.level);
         assert_eq!(level("relay"), Some(Level::Problem));
         assert_eq!(level("clock"), Some(Level::Warning));
+    }
+
+    /// nett-relay is the relay's TLS entry: without a TLS port it has nothing to ask for, and the
+    /// daemon relays over UDP by itself.
+    #[test]
+    fn a_relay_without_tls_needs_no_nett_relay() {
+        let mut d = doc();
+        d.relay = Some(status::RelayStatus {
+            port: 41822,
+            tls_port: None,
+            proxied: None,
+            members: 2,
+            links: 1,
+            fingerprint: None,
+            fetched_at: None,
+        });
+        let findings = check_status(&d, nett_trust::encoding::Timestamp::now());
+        let relay = findings.iter().find(|f| f.what == "relay").expect("relay");
+        assert_eq!(
+            (relay.level, &*relay.found),
+            (Level::Ok, "1 links, 2 members")
+        );
     }
 
     #[test]

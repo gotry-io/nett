@@ -281,7 +281,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A machine without an upgrader (set up with `nett join` under another service manager) applies a release it already runs and reports a newer one as available;
 - The Hub and the container cannot replace the program they are started from, and upgrade through their state directory instead, with the same verification and rollback as machines (ADR 0026);
 - On Linux the userspace data plane applies the kernel data plane's nftables rules on its TUN, so a machine on it keeps its filter, Edge and forwarding, and hands the kernel what it decrypts only once those rules are in place (userspace.md section 4.2);
-- A device runs plain WireGuard, so it has neither the filter every member applies to what reaches it nor the path layer: the machine that opens a connection to a device applies the rules as it leaves, the relay follows a device's data when it changes networks, and a `dial-only` machine's probes tell the relay where its devices' handshakes go (devices.md sections 5 to 7).
+- A device runs plain WireGuard, so it has neither the filter every member applies to what reaches it nor the path layer: the machine that opens a connection to a device applies the rules as it leaves, the relay follows a device's data when it changes networks, and a `dial-only` machine's probes tell the relay where its devices' handshakes go (devices.md sections 5 to 7);
+- A relay without a TLS port has no nett-relay in front of it: `nett doctor` and `nett status` judge whether nett-relay asks for its ports only on a relay that serves TLS (names-and-diagnostics.md section 6).
 
 **Guards**
 
@@ -294,6 +295,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:the_dial_only_follower_keeps_its_tls_relays_authenticated`
 - `nett-mesh:with_netfilter_the_kernel_decides_what_comes_in`
 - `lab:access`, `lab:devices` (each also on the userspace data plane)
+- `nett-cli:a_relay_without_tls_needs_no_nett_relay`
+- `nett-cli:only_a_relay_with_tls_shows_whether_nett_relay_asked`
 - `nett-node:node_envelopes_omit_the_wall_clock`
 - `nett-hub:hub_envelopes_include_whole_unix_seconds`
 - `nett-node:a_machine_without_an_upgrader_reports_only_a_newer_release`

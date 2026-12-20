@@ -4,6 +4,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- `nett doctor` and `nett status` report that nett-relay has not asked for its ports only on a relay
+  that serves TLS. On a relay with UDP only, which has no nett-relay, `nett doctor` reported a
+  problem where there was none.
+
 ## [0.17.0] - 2026-12-20
 
 - A Mac can be a smart gateway: `nett site routes <mac> <address>` works as on Linux and Synology

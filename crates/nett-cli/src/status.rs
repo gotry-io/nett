@@ -186,13 +186,17 @@ pub(crate) fn overview(doc: &StatusDoc, now: Timestamp) -> String {
             (None, _) => {}
         }
         parts.push(format!("{} members, {} links", relay.members, relay.links));
-        // Behind a proxy the members check the proxy's certificate, not nett-relay's own
-        let certificate = relay.fingerprint.filter(|_| relay.proxied.is_none());
-        parts.push(match (relay.fetched_at, certificate) {
-            (Some(at), Some(f)) => format!("fetched {}, certificate {f}", ago(at, now)),
-            (Some(at), None) => format!("fetched {}", ago(at, now)),
-            (None, _) => "nett-relay has not fetched its assignment".to_owned(),
-        });
+        // Only a relay that serves TLS has nett-relay in front of it (ADR 0032)
+        if relay.tls_port.is_some() {
+            parts.push(match relay.fetched_at {
+                Some(at) => format!("nett-relay asked for its ports {}", ago(at, now)),
+                None => "nett-relay has not asked for its ports".to_owned(),
+            });
+            // Behind a proxy the members check the proxy's certificate, not nett-relay's own
+            if let Some(f) = relay.fingerprint.filter(|_| relay.proxied.is_none()) {
+                parts.push(format!("certificate {f}"));
+            }
+        }
         head.push(("relay", parts.join(", ")));
     }
     let mut config = vec![match doc.config.applied_at {
@@ -765,6 +769,31 @@ vps-02    100.88.0.6  connected    direct              31 ms   <1%   12s ago
 PROBLEMS
 2m ago  desired state rejected, still using the previous one: listen port 41821 is one nett itself uses
 "
+        );
+    }
+
+    /// nett-relay serves the relay's TLS port; a relay without one has nothing for it to ask.
+    #[test]
+    fn only_a_relay_with_tls_shows_whether_nett_relay_asked() {
+        let line = |tls_port: Option<u16>, fetched_at: Option<String>| {
+            let mut d = doc();
+            d.relay = serde_json::from_value(serde_json::json!({
+                "port": 41822, "tls_port": tls_port, "members": 4, "links": 6,
+                "fingerprint": null, "fetched_at": fetched_at
+            }))
+            .expect("relay");
+            let out = overview(&d, Timestamp::from_unix_seconds(NOW));
+            let line = out.lines().find(|l| l.starts_with("relay"));
+            line.expect("relay line").to_owned()
+        };
+        assert_eq!(line(None, None), "relay    UDP 41822, 4 members, 6 links");
+        assert_eq!(
+            line(Some(443), None),
+            "relay    UDP 41822, TLS 443, 4 members, 6 links, nett-relay has not asked for its ports"
+        );
+        assert_eq!(
+            line(Some(443), Some(at(3))),
+            "relay    UDP 41822, TLS 443, 4 members, 6 links, nett-relay asked for its ports 3s ago"
         );
     }
 
