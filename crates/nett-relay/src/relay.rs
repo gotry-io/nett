@@ -32,7 +32,8 @@ const PENDING_TTL: Duration = Duration::from_secs(5);
 /// How long an idle session is kept before deletion: a WireGuard session lasts at most 180 seconds
 /// (REJECT_AFTER_TIME), after which a new handshake is necessarily required.
 const SESSION_IDLE: Duration = Duration::from_secs(180);
-/// Minimum interval between two binding changes for the same member.
+/// Minimum interval between two binding changes for the same member to addresses no probe of its
+/// vouches for.
 const BIND_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// After a new binding, if no data arrives from the new address within this time, the old binding
 /// is restored.
@@ -617,10 +618,14 @@ impl Relay {
         Outcome::Forward(new_addr)
     }
 
+    /// Whether a response binds `member` at `addr`. Where its latest probes came from, which its token
+    /// vouches for, it is bound at once: a member whose path fails takes the relay over one port and
+    /// may move to another a moment later. Any other address may be forged, so such changes are rate
+    /// limited (design/mesh.md section 5.2).
     fn may_bind(&self, member: usize, addr: PeerAddr, now: Instant) -> bool {
         let m = &self.members[member];
         !m.learns()
-            || m.bound == Some(addr)
+            || m.is_at(addr)
             || !m
                 .last_change
                 .is_some_and(|t| now.saturating_duration_since(t) < BIND_MIN_INTERVAL)
@@ -1578,6 +1583,39 @@ mod tests {
                 t0 + Duration::from_millis(500),
                 0
             ),
+            Outcome::Drop(Drop::BindRateLimited)
+        );
+    }
+
+    /// B loses its direct path, takes the relay over plain UDP and a moment later over another of the
+    /// relay's ports, which it has probed there: its own probe says that it is there, so the second
+    /// handshake completes at once. An address no probe of its came from waits.
+    #[test]
+    fn a_member_moves_at_once_to_where_its_probe_came_from() {
+        let mut r = relay();
+        let t0 = Instant::now();
+        let a = addr("198.51.100.1:41820");
+        let (udp, obfs) = (
+            addr("203.0.113.5:50000"),
+            PeerAddr::Obfs(sock("203.0.113.5:50001")),
+        );
+        for at in [udp, obfs] {
+            assert!(matches!(
+                r.handle(at, &own_probe(2, 1_000), t0, 1_000),
+                Outcome::Reply(_)
+            ));
+        }
+        handshake(&mut r, "203.0.113.5:50000", t0, 11, 22);
+        let t1 = t0 + Duration::from_millis(26);
+        r.handle(obfs, &initiation(13, &A), t1, 1_026);
+        assert_eq!(
+            r.handle(a, &response(24, 13, &B), t1, 1_026),
+            Outcome::Forward(obfs)
+        );
+        assert_eq!(r.handle(a, &data(13), t1, 1_026), Outcome::Forward(obfs));
+        r.handle(addr("203.0.113.6:50002"), &initiation(15, &A), t1, 1_026);
+        assert_eq!(
+            r.handle(a, &response(26, 15, &B), t1, 1_026),
             Outcome::Drop(Drop::BindRateLimited)
         );
     }

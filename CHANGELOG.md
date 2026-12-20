@@ -38,6 +38,9 @@ then take it from the website with the install script and `sudo nett install`.
 - Two machines behind NAT that move to another relay together are connected again at once. Up to
   0.17.1 it could take seconds when both also kept a TLS connection to that relay, and one of the two
   could stay behind when the Hub sent it a new configuration in the same moment.
+- A machine behind NAT that loses its direct path and changes between two ports of a relay within a
+  second is connected again at once. Up to 0.17.1 the relay took a new address from a machine only
+  once a second, which could add about 2 seconds. The relay needs this release for it.
 
 ## [0.17.1] - 2026-12-20
 
