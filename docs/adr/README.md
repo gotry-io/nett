@@ -2,7 +2,7 @@
 
 One record per decision with a long-term architectural impact: context, decision, rationale, alternatives considered, consequences.
 
-**Amendment rule**: before the project's first public release, an ADR can be revised directly. After the release, an accepted ADR is no longer modified; when a decision changes, a new ADR is added and the old one is marked "superseded".
+**Amendment rule**: until version 1.0, an ADR is revised directly and describes the current decision; earlier versions are in git. From 1.0 on, an accepted ADR is not modified: when a decision changes, a new ADR is added and the old one is marked "superseded".
 
 | No. | Decision | Status |
 |---|---|---|
