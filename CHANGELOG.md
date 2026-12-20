@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-20
+
 **This release does not connect to any earlier one**, neither machines with each other nor machines
 with the Hub. Approve it for the machines first (`nett site upgrade <machine>...`), check that each
 one runs it, then approve it for the Hub (`nett site upgrade --hub`), and last install it on the
