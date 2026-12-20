@@ -1,22 +1,30 @@
-//! Sends probes with the in-kernel WireGuard port as the source port (design/mesh.md section 7.1),
-//! going through WireGuard's own NAT mapping. Reception is by nftables rules that copy only probe
-//! packets ([`super::nft`]).
+//! Sends the mesh's own messages with the in-kernel WireGuard port as the source port (design/mesh.md section 7.1),
+//! going through WireGuard's own NAT mapping. Reception is by nftables rules that copy only these
+//! messages ([`super::nft`]).
 //!
 //! Sending uses an `IPPROTO_RAW` raw socket with the IP header constructed by hand: this kind of socket
 //! can only send, and the kernel does not copy received packets to it; a raw socket for `IPPROTO_UDP`
 //! would receive a copy of every incoming UDP packet, and even if never read it would slow down
 //! WireGuard's receive path.
+//! A packet longer than the path's MTU is fragmented here, as the kernel does not fragment what a raw
+//! socket sends: a key request (design/mesh.md section 4.3) is as long as a full data packet, and
+//! WireGuard's data packets pass fragmented on the same paths.
 //! Sent packets pass through connection tracking and NAT as usual. Requires `CAP_NET_RAW`.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 
+use ring::rand::{SecureRandom as _, SystemRandom};
 use rustix::net::{
     AddressFamily, SendFlags, SocketFlags, SocketType, ipproto, sendto, socket_with,
 };
 
+const IPV4_HEADER_LEN: usize = 20;
+const IPV6_HEADER_LEN: usize = 40;
+const FRAGMENT_HEADER_LEN: usize = 8;
 const UDP_HEADER_LEN: usize = 8;
+const NEXT_HEADER_FRAGMENT: u8 = 44;
 const IPPROTO_UDP: u8 = 17;
 const TTL: u8 = 64;
 
@@ -46,26 +54,20 @@ impl WgPort {
 
     /// Sends a UDP packet with the WireGuard port as the source port.
     pub fn send(&self, to: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        let src = source_for(to)?;
-        let udp = udp_packet(src, to, self.port, payload);
-        match (src, to.ip()) {
+        let route = route_to(to)?;
+        let udp = udp_packet(route.source, to, self.port, payload);
+        match (route.source, to.ip()) {
             (IpAddr::V4(s), IpAddr::V4(d)) => {
-                let packet = ipv4_packet(s, d, &udp);
-                sendto(
-                    &self.v4,
-                    &packet,
-                    SendFlags::empty(),
-                    &SocketAddrV4::new(d, 0),
-                )?;
+                for packet in ipv4_packets(s, d, &udp, route.mtu, random_id()) {
+                    let to = SocketAddrV4::new(d, 0);
+                    sendto(&self.v4, &packet, SendFlags::empty(), &to)?;
+                }
             }
             (IpAddr::V6(s), IpAddr::V6(d)) => {
-                let packet = ipv6_packet(s, d, &udp);
-                sendto(
-                    &self.v6,
-                    &packet,
-                    SendFlags::empty(),
-                    &SocketAddrV6::new(d, 0, 0, 0),
-                )?;
+                for packet in ipv6_packets(s, d, &udp, route.mtu, random_id()) {
+                    let to = SocketAddrV6::new(d, 0, 0, 0);
+                    sendto(&self.v6, &packet, SendFlags::empty(), &to)?;
+                }
             }
             _ => {
                 return Err(io::Error::other(
@@ -77,45 +79,105 @@ impl WgPort {
     }
 }
 
-/// IPv4 header (20 bytes) plus the UDP packet. The identification and header checksum are left at 0, to be
-/// filled in by the kernel.
-fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) -> Vec<u8> {
-    let total = u16::try_from(20 + udp.len()).unwrap_or(u16::MAX);
-    let mut p = Vec::with_capacity(20 + udp.len());
-    p.extend_from_slice(&[0x45, 0]);
-    p.extend_from_slice(&total.to_be_bytes());
-    // Identification 0 (filled in by the kernel); don't-fragment flag
-    p.extend_from_slice(&[0, 0, 0x40, 0]);
-    p.extend_from_slice(&[TTL, IPPROTO_UDP, 0, 0]);
-    p.extend_from_slice(&src.octets());
-    p.extend_from_slice(&dst.octets());
-    p.extend_from_slice(udp);
-    p
+/// The UDP packet in one IPv4 packet, or in fragments that share `id` when it is longer than `mtu`. The
+/// header checksum is left at 0, to be filled in by the kernel.
+fn ipv4_packets(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8], mtu: usize, id: u32) -> Vec<Vec<u8>> {
+    const MORE_FRAGMENTS: u16 = 0x2000;
+    let whole = IPV4_HEADER_LEN + udp.len() <= mtu;
+    // As WireGuard's own packets, it may be fragmented by a router on the way
+    let [_, _, a, b] = id.to_be_bytes();
+    let id = u16::from_be_bytes([a, b]).max(1);
+    chunks(udp, mtu.saturating_sub(IPV4_HEADER_LEN), whole)
+        .map(|(offset, chunk)| {
+            let total = u16::try_from(IPV4_HEADER_LEN + chunk.len()).unwrap_or(u16::MAX);
+            let last = offset + chunk.len() == udp.len();
+            let flags =
+                u16::try_from(offset / 8).unwrap_or(0) | if last { 0 } else { MORE_FRAGMENTS };
+            let mut p = Vec::with_capacity(IPV4_HEADER_LEN + chunk.len());
+            p.extend_from_slice(&[0x45, 0]);
+            p.extend_from_slice(&total.to_be_bytes());
+            p.extend_from_slice(&id.to_be_bytes());
+            p.extend_from_slice(&flags.to_be_bytes());
+            p.extend_from_slice(&[TTL, IPPROTO_UDP, 0, 0]);
+            p.extend_from_slice(&src.octets());
+            p.extend_from_slice(&dst.octets());
+            p.extend_from_slice(chunk);
+            p
+        })
+        .collect()
 }
 
-/// IPv6 header (40 bytes) plus the UDP packet.
-fn ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr, udp: &[u8]) -> Vec<u8> {
-    let len = u16::try_from(udp.len()).unwrap_or(u16::MAX);
-    let mut p = Vec::with_capacity(40 + udp.len());
-    p.extend_from_slice(&[0x60, 0, 0, 0]);
-    p.extend_from_slice(&len.to_be_bytes());
-    p.extend_from_slice(&[IPPROTO_UDP, TTL]);
-    p.extend_from_slice(&src.octets());
-    p.extend_from_slice(&dst.octets());
-    p.extend_from_slice(udp);
-    p
+/// The UDP packet in one IPv6 packet, or in fragments that share `id` when it is longer than `mtu`.
+fn ipv6_packets(src: Ipv6Addr, dst: Ipv6Addr, udp: &[u8], mtu: usize, id: u32) -> Vec<Vec<u8>> {
+    let whole = IPV6_HEADER_LEN + udp.len() <= mtu;
+    let room = mtu.saturating_sub(IPV6_HEADER_LEN + FRAGMENT_HEADER_LEN);
+    chunks(udp, room, whole)
+        .map(|(offset, chunk)| {
+            let extra = if whole { 0 } else { FRAGMENT_HEADER_LEN };
+            let len = u16::try_from(extra + chunk.len()).unwrap_or(u16::MAX);
+            let next = if whole {
+                IPPROTO_UDP
+            } else {
+                NEXT_HEADER_FRAGMENT
+            };
+            let mut p = Vec::with_capacity(IPV6_HEADER_LEN + extra + chunk.len());
+            p.extend_from_slice(&[0x60, 0, 0, 0]);
+            p.extend_from_slice(&len.to_be_bytes());
+            p.extend_from_slice(&[next, TTL]);
+            p.extend_from_slice(&src.octets());
+            p.extend_from_slice(&dst.octets());
+            if !whole {
+                let more = u16::from(offset + chunk.len() != udp.len());
+                // The offset counts in units of 8 bytes, in the field's upper 13 bits
+                let field = u16::try_from(offset).unwrap_or(0) | more;
+                p.extend_from_slice(&[IPPROTO_UDP, 0]);
+                p.extend_from_slice(&field.to_be_bytes());
+                p.extend_from_slice(&id.to_be_bytes());
+            }
+            p.extend_from_slice(chunk);
+            p
+        })
+        .collect()
 }
 
-/// The source address the kernel will pick when sending to `to`: chosen by routing, the same as
-/// WireGuard's own packets.
-fn source_for(to: SocketAddr) -> io::Result<IpAddr> {
+/// `udp` whole, or in pieces of at most `room` bytes with their offsets; every piece but the last is a
+/// multiple of 8 bytes long, as a fragment's offset counts.
+fn chunks(udp: &[u8], room: usize, whole: bool) -> impl Iterator<Item = (usize, &[u8])> {
+    let size = if whole {
+        udp.len().max(1)
+    } else {
+        (room & !7).max(8)
+    };
+    udp.chunks(size)
+        .enumerate()
+        .map(move |(i, chunk)| (i * size, chunk))
+}
+
+fn random_id() -> u32 {
+    let mut b = [0u8; 4];
+    // Without random numbers the fragments of two packets may mix; their checksums then fail
+    let _ = SystemRandom::new().fill(&mut b);
+    u32::from_be_bytes(b)
+}
+
+/// How the kernel sends to an address: with the source address and the MTU WireGuard's own packets
+/// have there.
+struct PathTo {
+    source: IpAddr,
+    mtu: usize,
+}
+
+fn route_to(to: SocketAddr) -> io::Result<PathTo> {
     let bind: SocketAddr = match to {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
     let probe = UdpSocket::bind(bind)?;
     probe.connect(to)?;
-    Ok(probe.local_addr()?.ip())
+    Ok(PathTo {
+        source: probe.local_addr()?.ip(),
+        mtu: super::sys::path_mtu(probe.as_fd(), to.is_ipv6())?,
+    })
 }
 
 /// UDP header plus payload, with the checksum computed over the pseudo-header (IPv6 requires a checksum).
@@ -188,18 +250,65 @@ mod tests {
         assert_eq!(checksum(&[&pseudo, &packet]), 0);
     }
 
+    const V4: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)];
+
     #[test]
     fn ip_headers_carry_lengths_and_protocol() {
         let udp = vec![0u8; 72];
-        let v4 = ipv4_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), &udp);
+        let v4 = ipv4_packets(V4[0], V4[1], &udp, 1500, 7);
+        assert_eq!(v4.len(), 1);
+        let v4 = &v4[0];
         assert_eq!(
             (v4[0], u16::from_be_bytes([v4[2], v4[3]]), v4[9]),
             (0x45, 92, 17)
         );
-        let v6 = ipv6_packet(Ipv6Addr::LOCALHOST, Ipv6Addr::LOCALHOST, &udp);
+        assert_eq!(v4[6..8], [0, 0], "not a fragment, and may be fragmented");
+        let v6 = ipv6_packets(Ipv6Addr::LOCALHOST, Ipv6Addr::LOCALHOST, &udp, 1500, 7);
+        assert_eq!(v6.len(), 1);
+        let v6 = &v6[0];
         assert_eq!(
             (v6[0] >> 4, u16::from_be_bytes([v6[4], v6[5]]), v6[6]),
             (6, 72, 17)
         );
+    }
+
+    /// The fragments of a key request on a path of a small MTU: each fits, and together, at the
+    /// offsets they name, they are the packet.
+    #[test]
+    fn a_packet_longer_than_the_mtu_goes_in_fragments() {
+        let udp: Vec<u8> = (0..1292u32).map(|i| (i * 31 % 251) as u8).collect();
+        for mtu in [1280, 1000, 576] {
+            let v4 = ipv4_packets(V4[0], V4[1], &udp, mtu, 0x1_0000);
+            let mut together = vec![0u8; udp.len()];
+            for (i, p) in v4.iter().enumerate() {
+                assert!(p.len() <= mtu);
+                assert_eq!(usize::from(u16::from_be_bytes([p[2], p[3]])), p.len());
+                assert_ne!(
+                    p[4..6],
+                    [0, 0],
+                    "the kernel would choose one for each fragment"
+                );
+                let field = u16::from_be_bytes([p[6], p[7]]);
+                assert_eq!(field & 0x2000 != 0, i + 1 < v4.len());
+                let at = usize::from(field & 0x1fff) * 8;
+                together[at..at + p.len() - 20].copy_from_slice(&p[20..]);
+            }
+            assert!(v4.len() > 1);
+            assert_eq!(together, udp);
+
+            let v6 = ipv6_packets(Ipv6Addr::LOCALHOST, Ipv6Addr::LOCALHOST, &udp, mtu, 9);
+            let mut together = vec![0u8; udp.len()];
+            for (i, p) in v6.iter().enumerate() {
+                assert!(p.len() <= mtu);
+                assert_eq!(usize::from(u16::from_be_bytes([p[4], p[5]])), p.len() - 40);
+                assert_eq!((p[6], p[40], &p[44..48]), (44, 17, &[0, 0, 0, 9][..]));
+                let field = u16::from_be_bytes([p[42], p[43]]);
+                assert_eq!(field & 1 != 0, i + 1 < v6.len());
+                let at = usize::from(field & 0xfff8);
+                together[at..at + p.len() - 48].copy_from_slice(&p[48..]);
+            }
+            assert!(v6.len() > 1);
+            assert_eq!(together, udp);
+        }
     }
 }

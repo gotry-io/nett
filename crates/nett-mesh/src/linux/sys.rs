@@ -1,5 +1,5 @@
 //! System calls rustix does not provide, or does not cover in every case: socket options that bind to an
-//! interface, the peer credentials of a Unix socket, reading the kernel's clock error, and creating a TUN
+//! interface or read a path's MTU, the peer credentials of a Unix socket, reading the kernel's clock error, and creating a TUN
 //! interface. `unsafe` is used only here (CLAUDE.md "Code rules"): it hands the kernel pointers to local
 //! data.
 #![allow(unsafe_code)]
@@ -89,6 +89,34 @@ pub(crate) fn bind_to_device(fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// The path MTU the kernel knows for a connected socket: the interface's, or what a router on the way
+/// reported.
+pub(crate) fn path_mtu(fd: BorrowedFd<'_>, ipv6: bool) -> io::Result<usize> {
+    let (level, option) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_MTU)
+    };
+    let mut mtu: libc::c_int = 0;
+    let size = std::mem::size_of::<libc::c_int>();
+    let mut len = libc::socklen_t::try_from(size).unwrap_or(libc::socklen_t::MAX);
+    // SAFETY: the pointer and length describe the local `mtu`; the kernel writes at most `len` bytes
+    // into it during the call
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            level,
+            option,
+            (&raw mut mtu).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    usize::try_from(mtu).map_err(|_| io::Error::other("the kernel returned a negative MTU"))
 }
 
 /// The kernel's reported maximum clock error (`maxerror` of `adjtimex`), maintained by the time

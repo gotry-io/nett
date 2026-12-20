@@ -115,7 +115,8 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
                                        rules allow. --dns names the machine it uses as its DNS
                                        server, for names under nett.internal
   device peers <name>                  print the peers of its WireGuard configuration as they are
-                                       now, for machines and routes added since it was exported
+                                       now, with their preshared keys, for machines and routes
+                                       added since it was exported
   device remove <name>                 revoke a device; rules that name it go with it
   devices [--json]                     list the devices
   allow <from> <to> [<ports>] [--note <text>]
@@ -237,7 +238,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         ["device", "peers", name] => {
             let state = SiteDir::open(&dir)?.load()?;
             let peers = crate::device::peers(&state, &machine(name)?)?;
-            out!("{}", crate::device::peer_sections(&peers));
+            out!("{}", crate::device::peer_sections(&peers).as_str());
             return Ok(());
         }
         ["alias", name, rest @ ..] if rest.len() == usize::from(!none) => {
@@ -1475,6 +1476,7 @@ fn config_home(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::Result<
 mod tests {
     use super::*;
     use crate::desired;
+    use base64::engine::general_purpose::STANDARD;
     use nett_mesh::config::DESIRED_FILE;
     use nett_mesh::key::PrivateKey;
     use nett_site::sign::PAYLOAD_VALIDITY_SECS;
@@ -1616,7 +1618,7 @@ mod tests {
 
         // A route added later is in the peers printed now
         let before = crate::device::peers(&state, &name("work")).expect("peers");
-        assert!(conf.ends_with(&crate::device::peer_sections(&before)));
+        assert!(conf.ends_with(crate::device::peer_sections(&before).as_str()));
         site(&dir, &["routes", "mac", "192.0.2.0/24"]).expect("routes");
         let now = crate::device::peers(&loaded(&dir), &name("work")).expect("peers");
         assert!(crate::device::peer_sections(&now).contains(", 192.0.2.0/24\n"));
@@ -1627,9 +1629,19 @@ mod tests {
             let file = dir.join(NODES_DIR).join(n).join(DESIRED_FILE);
             let doc: DesiredMeshDoc =
                 serde_json::from_slice(&std::fs::read(file).expect("desired")).expect("doc");
-            doc.devices.iter().filter(|d| d.linked).count()
+            doc.devices
+                .into_iter()
+                .filter_map(|d| d.preshared_key)
+                .map(|k| STANDARD.encode(k.as_bytes()))
+                .collect::<Vec<_>>()
         };
-        assert_eq!((linked("gw"), linked("mac")), (1, 1));
+        // Each has the preshared key the device's configuration has for it, and no two the same
+        let (gw, mac) = (linked("gw"), linked("mac"));
+        assert_eq!((gw.len(), mac.len()), (1, 1));
+        assert_ne!(gw, mac);
+        for key in [&gw[0], &mac[0]] {
+            assert!(conf.contains(&format!("\nPresharedKey = {key}\n")));
+        }
         let state = loaded(&dir);
         assert_eq!(
             reached_by_device(&state, &state.devices[&name("work")].device_id),

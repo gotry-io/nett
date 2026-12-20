@@ -13,7 +13,7 @@ use hyper_util::rt::TokioIo;
 use nett_mesh::config::MAX_DESIRED_BYTES;
 use tokio::net::TcpStream;
 
-use crate::tls::connector;
+use crate::tls::{hub_connector, web_connector};
 use crate::url::HubUrl;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -56,6 +56,14 @@ pub struct Target {
     pub tls_fingerprint: Option<[u8; 32]>,
 }
 
+/// Who answers at a [`Target`]: the Hub is reached with post-quantum TLS alone (ADR 0039), a website
+/// with what it offers.
+#[derive(Clone, Copy)]
+enum Server {
+    Hub,
+    Website,
+}
+
 /// Sends a JSON request and returns the reply on success.
 pub async fn call(
     target: &Target,
@@ -73,10 +81,12 @@ pub async fn call(
 /// bytes, within `timeout`. Redirects are not followed.
 pub async fn get(url: &str, limit: usize, timeout: Duration) -> Result<Vec<u8>, HttpError> {
     let (target, path) = split_https(url)?;
-    let (status, bytes) =
-        tokio::time::timeout(timeout, send(&target, "GET", &path, None, None, limit))
-            .await
-            .map_err(|_| HttpError::Connect(format!("{url}: no answer within {timeout:?}")))??;
+    let (status, bytes) = tokio::time::timeout(
+        timeout,
+        send(Server::Website, &target, "GET", &path, None, None, limit),
+    )
+    .await
+    .map_err(|_| HttpError::Connect(format!("{url}: no answer within {timeout:?}")))??;
     if status.is_success() {
         Ok(bytes)
     } else {
@@ -97,7 +107,7 @@ pub async fn get_streaming(
     mut sink: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), HttpError> {
     let (target, path) = split_https(url)?;
-    let mut body = open_body(&target, &path, None).await?;
+    let mut body = open_body(Server::Website, &target, &path, None).await?;
     while let Some(data) = body.next(idle).await? {
         if body.received > limit {
             return Err(HttpError::TooLarge {
@@ -117,12 +127,17 @@ pub async fn get_streaming(
 /// Opens `path` on the Hub with the owner token, for a reply read as it arrives: the live view's
 /// stream (design/top.md section 6).
 pub async fn open_stream(target: &Target, path: &str, token: &str) -> Result<Body, HttpError> {
-    open_body(target, path, Some(token)).await
+    open_body(Server::Hub, target, path, Some(token)).await
 }
 
-async fn open_body(target: &Target, path: &str, token: Option<&str>) -> Result<Body, HttpError> {
+async fn open_body(
+    server: Server,
+    target: &Target,
+    path: &str,
+    token: Option<&str>,
+) -> Result<Body, HttpError> {
     let url = format!("{}{path}", target.url);
-    let res = tokio::time::timeout(TIMEOUT, open(target, "GET", path, token, None))
+    let res = tokio::time::timeout(TIMEOUT, open(server, target, "GET", path, token, None))
         .await
         .map_err(|_| HttpError::Connect(format!("{url}: no answer within {TIMEOUT:?}")))??;
     if !res.status().is_success() {
@@ -193,7 +208,7 @@ async fn call_inner(
     body: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, HttpError> {
     let limit = usize::try_from(MAX_DESIRED_BYTES).unwrap_or(usize::MAX);
-    let (status, bytes) = send(target, method, path, token, body, limit).await?;
+    let (status, bytes) = send(Server::Hub, target, method, path, token, body, limit).await?;
     if status.is_success() {
         return Ok(bytes);
     }
@@ -213,6 +228,7 @@ async fn call_inner(
 
 /// One request on its own connection; the body of the reply is capped at `limit` bytes.
 async fn send(
+    server: Server,
     target: &Target,
     method: &str,
     path: &str,
@@ -220,7 +236,7 @@ async fn send(
     body: Option<Vec<u8>>,
     limit: usize,
 ) -> Result<(hyper::StatusCode, Vec<u8>), HttpError> {
-    let res = open(target, method, path, token, body).await?;
+    let res = open(server, target, method, path, token, body).await?;
     let status = res.status();
     let bytes = Limited::new(res.into_body(), limit)
         .collect()
@@ -242,6 +258,7 @@ async fn send(
 
 /// Opens a connection, sends one request and returns the reply with its body still to be read.
 async fn open(
+    server: Server,
     target: &Target,
     method: &str,
     path: &str,
@@ -255,7 +272,11 @@ async fn open(
     let tcp = TcpStream::connect(url.authority())
         .await
         .map_err(|e| connect(&e))?;
-    let tls = connector(target.tls_fingerprint)
+    let connector = match server {
+        Server::Hub => hub_connector(target.tls_fingerprint),
+        Server::Website => web_connector(),
+    };
+    let tls = connector
         .map_err(|e| connect(&e))?
         .connect(url.server_name().map_err(HttpError::Connect)?, tcp)
         .await

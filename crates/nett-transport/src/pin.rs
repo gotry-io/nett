@@ -5,13 +5,15 @@ use std::sync::Arc;
 use nett_core::transport::CertFingerprint;
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::TlsConnector;
 
 /// Trust only a certificate with the configured SHA-256 fingerprint.
-pub fn connector(fingerprint: CertFingerprint) -> Result<TlsConnector, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+pub fn connector(
+    provider: Arc<CryptoProvider>,
+    fingerprint: CertFingerprint,
+) -> Result<TlsConnector, rustls::Error> {
     let verifier = Arc::new(PinnedCertificate {
         fingerprint,
         algorithms: provider.signature_verification_algorithms,

@@ -31,7 +31,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use x25519_dalek::StaticSecret;
 
 use crate::config::HubConfig;
-use crate::tls::connector;
+use crate::tls::hub_connector;
 use crate::upgrade::{Plan, Upgrader};
 use crate::url::HubUrl;
 
@@ -259,7 +259,7 @@ async fn connect(
     let server = url.server_name().map_err(SessionError::Connect)?;
     let tls = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        connector(config.tls_fingerprint.map(|f| f.0))
+        hub_connector(config.tls_fingerprint.map(|f| f.0))
             .map_err(|e| fail(&e))?
             .connect(server, tcp),
     )
@@ -1130,6 +1130,7 @@ mod tests {
                          "punched": false, "since": null, "reason": null},
                 "rtt_ms": rtt, "loss": 0.0, "jitter_ms": rtt / 10.0,
                 "last_handshake": format!("2026-11-25T00:{:02}:00Z", rx % 60),
+                "key_agreed": format!("2026-11-25T00:{:02}:01Z", rx % 60),
                 "last_received": format!("2026-11-25T00:00:{:02}Z", rx % 60),
                 "rx_bytes": rx, "tx_bytes": rx * 2,
                 "candidates": [{"kind": path, "relay": null, "endpoint": "198.51.100.2:42001",

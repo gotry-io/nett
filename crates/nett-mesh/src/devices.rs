@@ -19,6 +19,7 @@ use nett_trust::signed::Signer;
 
 use crate::config::DesiredMesh;
 use crate::event::{Event, EventSink};
+use crate::key::PresharedKey;
 use crate::members::addresses;
 
 /// A verified device credential.
@@ -31,8 +32,8 @@ pub struct Device {
     pub addresses: MeshAddresses,
     /// The member whose relay it uses.
     pub relay: NodeId,
-    /// This machine is a WireGuard peer of it.
-    pub linked: bool,
+    /// The preshared key with it, where this machine is a WireGuard peer of it.
+    pub preshared_key: Option<PresharedKey>,
     /// The key that signed the credential.
     pub signer: Signer,
 }
@@ -101,7 +102,7 @@ impl Devices {
                 public_key: credential.public_key,
                 addresses: credential.addresses,
                 relay: doc.relay.clone(),
-                linked: doc.linked,
+                preshared_key: doc.preshared_key.clone(),
                 signer: verified.signer.clone(),
             };
             let in_prefixes = device.addrs().iter().all(|a| match a {
@@ -163,7 +164,7 @@ impl Devices {
 
     /// The devices that are WireGuard peers of this machine (design/devices.md section 6).
     pub fn linked(&self) -> impl Iterator<Item = &Device> {
-        self.devices.values().filter(|d| d.linked)
+        self.devices.values().filter(|d| d.preshared_key.is_some())
     }
 
     pub fn get(&self, credential: &CredentialId) -> Option<&Device> {

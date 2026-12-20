@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use nett_mesh::config::ProbeToken;
+use nett_mesh::kex::{self, KEY_REQUEST, KEY_RESPONSE, KeyHeader};
 use nett_mesh::probe::{
     self, KeyId, OuterProbe, ProbeKey, RELAY_PROBE, THROUGH_PROBE, THROUGH_REPLY, Through,
 };
@@ -40,6 +41,13 @@ const BIND_CONFIRM: Duration = Duration::from_secs(10);
 /// long, as long as a member waits for the reply.
 const MAX_THROUGH: usize = 4096;
 const THROUGH_TTL: Duration = Duration::from_secs(2);
+/// Key requests forwarded and waiting for their response (ADR 0039): at most this many, each for this
+/// long, as long as a member sends the same request.
+const MAX_KEY_REQUESTS: usize = 4096;
+const KEY_REQUEST_TTL: Duration = Duration::from_secs(10);
+/// How long after a pair's first key exchange its handshake goes where the exchange did: WireGuard
+/// tries it every 5 seconds.
+const START_TTL: Duration = Duration::from_secs(15);
 /// A device's sessions move to the address its data now comes from once the one before has been silent
 /// for this long (design/devices.md section 7).
 const FOLLOW_CONFIRM: Duration = Duration::from_secs(10);
@@ -169,8 +177,9 @@ pub enum Drop {
     NotAssigned,
     BindRateLimited,
     UnknownIndex,
+    /// A probe or key request that does not check.
     BadProbe,
-    /// A through reply that answers no probe forwarded to its sender's bound address.
+    /// A through reply or key response that answers nothing forwarded to where it comes from.
     UnexpectedReply,
 }
 
@@ -196,6 +205,9 @@ struct Member {
     /// Where the latest probe of a `dial-only` member came from, its WireGuard port, and when it was
     /// sent: a device's handshakes for the member go there (design/devices.md section 7).
     probed: Option<(SocketAddr, u64)>,
+    /// Where its latest probe over TLS or the obfuscated port came from, and when it was sent: like
+    /// `probed`, where a key request for it goes before it has an address.
+    transport: Option<(PeerAddr, u64)>,
     /// The address of a `public` member in the assignment.
     assigned: Option<SocketAddr>,
     /// Where the handshakes and through probes for this member go: a `public` member's assigned
@@ -223,6 +235,19 @@ impl Member {
     fn is_device(&self) -> bool {
         self.probe_key.is_none()
     }
+
+    /// Where a key request for this member goes (design/mesh.md section 5.1): where its latest probes
+    /// came from, for a member that started again may have no address from a handshake, or an old
+    /// one.
+    fn asked_at(&self) -> Vec<PeerAddr> {
+        let probed = self.probed.map(|(at, _)| PeerAddr::Udp(at));
+        let transport = self.transport.map(|(at, _)| at);
+        let mut out: Vec<PeerAddr> = probed.into_iter().chain(transport).collect();
+        if out.is_empty() {
+            out.extend(self.bound);
+        }
+        out
+    }
 }
 
 /// Where a session's owner gets the session's traffic (design/mesh.md section 5.2).
@@ -242,6 +267,15 @@ struct Pending {
     /// The addresses a handshake initiation was forwarded to when that was not the receiver's
     /// binding: the response may come from one of them.
     candidates: Vec<PeerAddr>,
+    at: Instant,
+}
+
+/// A key request forwarded.
+struct Asked {
+    source: PeerAddr,
+    /// Where it went: the response comes from one of these.
+    to: Vec<PeerAddr>,
+    starts: bool,
     at: Instant,
 }
 
@@ -267,6 +301,11 @@ pub struct Relay {
     /// Through probes forwarded, by (sender, receiver, sequence number): where the probe came from,
     /// and when.
     through: HashMap<(usize, usize, u32), (PeerAddr, Instant)>,
+    /// Key requests forwarded, by (sender, receiver, number).
+    asked: HashMap<(usize, usize, u64), Asked>,
+    /// Pairs that just agreed on their first key here, by (where the asking member is, the other
+    /// member): where the other one is, and since when. The handshake follows the exchange.
+    started: HashMap<(PeerAddr, usize), (PeerAddr, Instant)>,
     /// Devices whose data comes from another address than their sessions', by (device, that address).
     moves: HashMap<(usize, PeerAddr), Move>,
 }
@@ -308,6 +347,7 @@ impl Relay {
                     key_id: KeyId::of(m.public_key.as_bytes()),
                     probe_key: m.token.as_ref().map(|t| ProbeKey::from_token(&t.0)),
                     probed: None,
+                    transport: None,
                     assigned: m.address,
                     bound: m.address.map(|a| {
                         if m.obfs {
@@ -325,6 +365,8 @@ impl Relay {
             pending: HashMap::new(),
             sessions: HashMap::new(),
             through: HashMap::new(),
+            asked: HashMap::new(),
+            started: HashMap::new(),
             moves: HashMap::new(),
         })
     }
@@ -337,6 +379,8 @@ impl Relay {
             Some(&RELAY_PROBE) => return self.probe(from, packet, now_ms),
             Some(&THROUGH_PROBE) => return self.through_probe(from, packet, now, now_ms),
             Some(&THROUGH_REPLY) => return self.through_reply(from, packet),
+            Some(&KEY_REQUEST) => return self.key_request(from, packet, now),
+            Some(&KEY_RESPONSE) => return self.key_response(from, packet, now),
             _ => {}
         }
         let Some(message) = wg::parse(packet) else {
@@ -397,8 +441,10 @@ impl Relay {
         if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&sender) {
             return Outcome::Drop(Drop::TableFull);
         }
+        let started = self.started.get(&(from, receiver)).map(|(at, _)| *at);
         let probed = self.members[receiver].probed;
         let (bound, candidates) = match (self.members[receiver].bound, probed) {
+            _ if started.is_some() => (None, started.into_iter().collect()),
             (_, Some((at, _))) if self.may_be_device(from) => (None, vec![PeerAddr::Udp(at)]),
             (Some(bound), _) => (Some(bound), Vec::new()),
             (None, _) => (None, self.candidates_for(receiver, from)),
@@ -642,15 +688,21 @@ impl Relay {
         }
     }
 
-    /// A `dial-only` member's probe over plain UDP comes from its WireGuard port, so it says where a
-    /// device's handshakes reach the member; one sent before the latest, such as a replayed one,
-    /// says nothing. The member's sessions with devices follow it.
+    /// A `dial-only` member's probe says where it is; one sent before the latest, such as a replayed
+    /// one, says nothing. Over plain UDP it comes from the member's WireGuard port, where a device's
+    /// handshakes reach it too, and the member's sessions with devices follow it.
     fn learn_probed(&mut self, member: usize, from: PeerAddr, sent_ms: u64) {
+        let m = &mut self.members[member];
+        if !m.learns() {
+            return;
+        }
         let PeerAddr::Udp(at) = from else {
+            if m.transport.is_none_or(|(_, latest)| sent_ms > latest) {
+                m.transport = Some((from, sent_ms));
+            }
             return;
         };
-        let m = &mut self.members[member];
-        if !m.learns() || m.probed.is_some_and(|(_, latest)| sent_ms <= latest) {
+        if m.probed.is_some_and(|(_, latest)| sent_ms <= latest) {
             return;
         }
         let before = m.probed.replace((at, sent_ms));
@@ -703,21 +755,12 @@ impl Relay {
         let Some(head) = Through::peek(packet) else {
             return Outcome::Drop(Drop::BadProbe);
         };
-        let position = |id: KeyId| self.members.iter().position(|m| m.key_id == id);
-        let (Some(sender), Some(receiver)) = (position(head.sender), position(head.receiver))
-        else {
-            return Outcome::Drop(Drop::BadProbe);
+        let (sender, receiver) = match self.checked_link(head.sender, head.receiver, |token| {
+            Through::verify_relay(packet, token, now_ms).is_some()
+        }) {
+            Ok(link) => link,
+            Err(reason) => return Outcome::Drop(reason),
         };
-        let verified = self.members[sender]
-            .probe_key
-            .as_ref()
-            .and_then(|key| Through::verify_relay(packet, key, now_ms));
-        if verified.is_none() {
-            return Outcome::Drop(Drop::BadProbe);
-        }
-        if sender == receiver || !self.connections.contains(&pair(sender, receiver)) {
-            return Outcome::Drop(Drop::NotAssigned);
-        }
         let Some(dest) = self.members[receiver].bound else {
             return Outcome::Drop(Drop::ReceiverUnbound);
         };
@@ -729,14 +772,104 @@ impl Relay {
         Outcome::Forward(dest)
     }
 
+    fn position(&self, id: KeyId) -> Option<usize> {
+        self.members.iter().position(|m| m.key_id == id)
+    }
+
+    /// The sender and receiver of a message between members, once the sender's token for this relay
+    /// checks and the two have a link assigned here.
+    fn checked_link(
+        &self,
+        sender: KeyId,
+        receiver: KeyId,
+        checks: impl FnOnce(&ProbeKey) -> bool,
+    ) -> Result<(usize, usize), Drop> {
+        let (Some(sender), Some(receiver)) = (self.position(sender), self.position(receiver))
+        else {
+            return Err(Drop::BadProbe);
+        };
+        if !self.members[sender].probe_key.as_ref().is_some_and(checks) {
+            return Err(Drop::BadProbe);
+        }
+        if sender == receiver || !self.connections.contains(&pair(sender, receiver)) {
+            return Err(Drop::NotAssigned);
+        }
+        Ok((sender, receiver))
+    }
+
+    /// A key request (design/mesh.md section 5.1, ADR 0039): forwarded as is, from a member whose
+    /// token checks, to the other end of a link assigned here. The receiver judges whether it is new.
+    fn key_request(&mut self, from: PeerAddr, packet: &[u8], now: Instant) -> Outcome {
+        let Some(head) = KeyHeader::peek(packet) else {
+            return Outcome::Drop(Drop::BadProbe);
+        };
+        let (sender, receiver) = match self.checked_link(head.sender, head.receiver, |token| {
+            kex::verify_relay(packet, token)
+        }) {
+            Ok(link) => link,
+            Err(reason) => return Outcome::Drop(reason),
+        };
+        // Devices run plain WireGuard
+        if self.members[receiver].is_device() {
+            return Outcome::Drop(Drop::NotAssigned);
+        }
+        let to = self.members[receiver].asked_at();
+        if to.is_empty() {
+            return Outcome::Drop(Drop::ReceiverUnbound);
+        }
+        let key = (sender, receiver, head.number);
+        if self.asked.len() >= MAX_KEY_REQUESTS && !self.asked.contains_key(&key) {
+            return Outcome::Drop(Drop::TableFull);
+        }
+        self.asked.insert(
+            key,
+            Asked {
+                source: from,
+                to: to.clone(),
+                starts: head.starts,
+                at: now,
+            },
+        );
+        match to.as_slice() {
+            [dest] => Outcome::Forward(*dest),
+            _ => Outcome::ForwardEach(to),
+        }
+    }
+
+    /// A key response: forwarded once to where the request came from, and only when it comes from an
+    /// address that request was forwarded to. When the pair starts, the asking member's handshake
+    /// follows at once and goes to that same address.
+    fn key_response(&mut self, from: PeerAddr, packet: &[u8], now: Instant) -> Outcome {
+        let Some(head) = KeyHeader::peek(packet) else {
+            return Outcome::Drop(Drop::BadProbe);
+        };
+        let (Some(replier), Some(sender)) =
+            (self.position(head.sender), self.position(head.receiver))
+        else {
+            return Outcome::Drop(Drop::UnexpectedReply);
+        };
+        let key = (sender, replier, head.number);
+        if !self.asked.get(&key).is_some_and(|a| a.to.contains(&from)) {
+            return Outcome::Drop(Drop::UnexpectedReply);
+        }
+        let Some(asked) = self.asked.remove(&key) else {
+            return Outcome::Drop(Drop::UnexpectedReply);
+        };
+        if (asked.starts || head.starts) && self.started.len() < MAX_KEY_REQUESTS {
+            self.started.insert((asked.source, replier), (from, now));
+        }
+        Outcome::Forward(asked.source)
+    }
+
     /// A through reply: forwarded once to where the probe it answers came from, and only when it comes
     /// from the address that probe was forwarded to.
     fn through_reply(&mut self, from: PeerAddr, packet: &[u8]) -> Outcome {
         let Some(head) = Through::peek(packet) else {
             return Outcome::Drop(Drop::BadProbe);
         };
-        let position = |id: KeyId| self.members.iter().position(|m| m.key_id == id);
-        let (Some(replier), Some(sender)) = (position(head.sender), position(head.receiver)) else {
+        let (Some(replier), Some(sender)) =
+            (self.position(head.sender), self.position(head.receiver))
+        else {
             return Outcome::Drop(Drop::UnexpectedReply);
         };
         if self.members[replier].bound != Some(from) {
@@ -757,7 +890,8 @@ impl Relay {
         if packet.first() != Some(&RELAY_PROBE) {
             return None;
         }
-        let (index, _, reply) = self.verify_probe(PeerAddr::Tls(conn), packet, now_ms)?;
+        let (index, sent_ms, reply) = self.verify_probe(PeerAddr::Tls(conn), packet, now_ms)?;
+        self.learn_probed(index, PeerAddr::Tls(conn), sent_ms);
         let member = &mut self.members[index];
         if member.bound.is_none() {
             member.bound = Some(PeerAddr::Tls(conn));
@@ -783,6 +917,9 @@ impl Relay {
                 m.bound = None;
                 m.unconfirmed = None;
             }
+            if m.transport.is_some_and(|(at, _)| Some(at) == gone) {
+                m.transport = None;
+            }
             if m.unconfirmed.is_some_and(|(previous, _)| previous == gone) {
                 m.unconfirmed = None;
             }
@@ -803,6 +940,10 @@ impl Relay {
             .retain(|_, s| now.saturating_duration_since(s.at) < SESSION_IDLE);
         self.through
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < THROUGH_TTL);
+        self.asked
+            .retain(|_, a| now.saturating_duration_since(a.at) < KEY_REQUEST_TTL);
+        self.started
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < START_TTL);
         if !self.moves.is_empty() {
             let sessions = &self.sessions;
             self.moves.retain(|(device, old), _| {
@@ -970,6 +1111,7 @@ impl Relay {
             let before = &self.members[o];
             if m.learns() && !m.is_device() {
                 m.probed = before.probed;
+                m.transport = before.transport;
             }
             if m.learns() && before.bound.is_some() {
                 m.bound = before.bound;
@@ -1657,6 +1799,169 @@ mod tests {
         assert_eq!(
             r.handle(from, &through(5, &B, &D, 2), now, 1_000),
             Outcome::Drop(Drop::BadProbe)
+        );
+    }
+
+    /// A key request from `sender` for `receiver` as it goes to the relay, and its response: the
+    /// members' checksums are opaque to the relay.
+    fn key_messages(
+        number: u64,
+        starts: [bool; 2],
+        sender: &[u8; 32],
+        receiver: &[u8; 32],
+        token: u8,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let message = |kind, starts, from, to, len| {
+            let mut b = vec![0u8; len];
+            KeyHeader {
+                kind,
+                starts,
+                sender: KeyId::of(from),
+                receiver: KeyId::of(to),
+                number,
+                sent_ms: 1_000,
+            }
+            .write(&mut b);
+            b
+        };
+        let request = message(KEY_REQUEST, starts[0], sender, receiver, kex::REQUEST_LEN);
+        (
+            kex::relayed(&request, &ProbeKey::from_token(&[token; 32])),
+            message(KEY_RESPONSE, starts[1], receiver, sender, kex::RESPONSE_LEN),
+        )
+    }
+
+    /// A relay probe of `member`, whose token is its number.
+    fn own_probe(member: u8, sent_ms: u64) -> Vec<u8> {
+        OuterProbe {
+            kind: RELAY_PROBE,
+            key_id: KeyId::of(&[member; 32]),
+            seq: 1,
+            sent_ms,
+        }
+        .encode(&ProbeKey::from_token(&[member; 32]))
+        .to_vec()
+    }
+
+    #[test]
+    fn key_requests_reach_the_peer_and_one_response_comes_back() {
+        let mut r = relay();
+        let now = Instant::now();
+        let (a, b) = (addr("198.51.100.1:41820"), addr("203.0.113.5:50000"));
+        let (request, response) = key_messages(7, [true; 2], &B, &A, 2);
+        // The same request again, as B sends while it waits, is forwarded again
+        for _ in 0..2 {
+            assert_eq!(r.handle(b, &request, now, 1_000), Outcome::Forward(a));
+        }
+        // Only from where the request went, and only once, back to where it came from
+        assert_eq!(
+            r.handle(addr("198.51.100.9:41820"), &response, now, 1_000),
+            Outcome::Drop(Drop::UnexpectedReply)
+        );
+        assert_eq!(r.handle(a, &response, now, 1_000), Outcome::Forward(b));
+        assert_eq!(
+            r.handle(a, &response, now, 1_000),
+            Outcome::Drop(Drop::UnexpectedReply)
+        );
+        // A request waits for its response as long as B sends it
+        assert_eq!(r.handle(b, &request, now, 1_000), Outcome::Forward(a));
+        r.expire(now + KEY_REQUEST_TTL);
+        assert_eq!(
+            r.handle(a, &response, now, 1_000),
+            Outcome::Drop(Drop::UnexpectedReply)
+        );
+    }
+
+    #[test]
+    fn key_requests_need_the_senders_token_and_an_assigned_link() {
+        let mut r = relay();
+        let now = Instant::now();
+        let from = addr("203.0.113.5:40000");
+        let mut ask = |sender, receiver, token| {
+            let (request, _) = key_messages(1, [true; 2], sender, receiver, token);
+            r.handle(from, &request, now, 1_000)
+        };
+        assert_eq!(ask(&B, &A, 3), Outcome::Drop(Drop::BadProbe));
+        assert_eq!(ask(&C, &A, 3), Outcome::Drop(Drop::NotAssigned));
+        assert_eq!(ask(&B, &D, 2), Outcome::Drop(Drop::BadProbe));
+        assert_eq!(ask(&B, &B, 2), Outcome::Drop(Drop::NotAssigned));
+        // Nothing has been heard from B, which is `dial-only`
+        assert_eq!(ask(&A, &B, 1), Outcome::Drop(Drop::ReceiverUnbound));
+        // One sent directly has no checksum for a relay
+        let (request, _) = key_messages(1, [true; 2], &B, &A, 2);
+        assert_eq!(
+            r.handle(from, &request[..kex::REQUEST_LEN], now, 1_000),
+            Outcome::Drop(Drop::BadProbe)
+        );
+    }
+
+    /// B started again somewhere else and has made no handshake there: a key request reaches it
+    /// where its probes come from, over each transport, and A's handshake then goes where B
+    /// answered. The address B had before gets neither.
+    #[test]
+    fn a_pair_starts_where_the_key_exchange_went() {
+        let mut r = relay();
+        let now = Instant::now();
+        let a = addr("198.51.100.1:41820");
+        handshake(&mut r, "203.0.113.5:50000", now, 11, 22);
+        let now = now + BIND_MIN_INTERVAL;
+        let (udp, tls) = (addr("203.0.113.6:50001"), PeerAddr::Tls(ConnId(3)));
+        assert!(
+            r.authenticate(ConnId(3), &own_probe(2, 1_000), 1_000)
+                .is_some()
+        );
+        let (request, answer) = key_messages(1, [false, true], &A, &B, 1);
+        assert_eq!(r.handle(a, &request, now, 1_000), Outcome::Forward(tls));
+        assert!(matches!(
+            r.handle(udp, &own_probe(2, 1_001), now, 1_001),
+            Outcome::Reply(_)
+        ));
+        assert_eq!(
+            r.handle(a, &request, now, 1_000),
+            Outcome::ForwardEach(vec![udp, tls])
+        );
+        assert_eq!(r.handle(tls, &answer, now, 1_000), Outcome::Forward(a));
+        assert_eq!(
+            r.handle(a, &initiation(33, &B), now, 1_000),
+            Outcome::Forward(tls)
+        );
+        let reply = response(44, 33, &A);
+        assert_eq!(r.handle(tls, &reply, now, 1_000), Outcome::Forward(a));
+        assert_eq!(
+            r.handle(a, &data(44), now, 1_000),
+            Outcome::Forward(tls),
+            "B's session is where it answered"
+        );
+        // From then on the handshakes go where the last one was
+        r.handle(tls, &data(33), now, 1_000);
+        r.expire(now + START_TTL);
+        assert_eq!(
+            r.handle(a, &initiation(55, &B), now + START_TTL, 1_000),
+            Outcome::Forward(tls)
+        );
+        // A closed connection is nowhere to reach B
+        r.closed(ConnId(3));
+        assert_eq!(r.handle(a, &request, now, 1_000), Outcome::Forward(udp));
+    }
+
+    /// The renewal of a key in use leaves the pair's path alone.
+    #[test]
+    fn a_renewed_key_moves_no_handshake() {
+        let mut r = relay();
+        let now = Instant::now();
+        let (a, b) = (addr("198.51.100.1:41820"), addr("203.0.113.5:50000"));
+        handshake(&mut r, "203.0.113.5:50000", now, 11, 22);
+        assert!(
+            r.authenticate(ConnId(3), &own_probe(2, 1_000), 1_000)
+                .is_some()
+        );
+        let (request, response) = key_messages(1, [false; 2], &A, &B, 1);
+        let tls = PeerAddr::Tls(ConnId(3));
+        assert_eq!(r.handle(a, &request, now, 1_000), Outcome::Forward(tls));
+        assert_eq!(r.handle(tls, &response, now, 1_000), Outcome::Forward(a));
+        assert_eq!(
+            r.handle(a, &initiation(33, &B), now, 1_000),
+            Outcome::Forward(b)
         );
     }
 

@@ -22,7 +22,6 @@ mod dataplane {
     use std::net::{IpAddr, SocketAddr, UdpSocket};
     use std::os::fd::AsFd;
     use std::sync::Arc;
-    use std::time::SystemTime;
 
     use nett_core::prefix::IpPrefix;
     use nett_trust::keys::X25519PublicKey;
@@ -199,6 +198,7 @@ mod dataplane {
                 let state = InterfaceState {
                     public_key: running.public_key,
                     listen_port: running.listen_port,
+                    preshared_keys: Vec::new(),
                 };
                 if running.spec == *spec {
                     return Ok(state);
@@ -243,6 +243,8 @@ mod dataplane {
             Ok(InterfaceState {
                 public_key,
                 listen_port,
+                // The sessions live in this process: none is left from before it
+                preshared_keys: Vec::new(),
             })
         }
 
@@ -273,14 +275,9 @@ mod dataplane {
                 .map_err(unknown("re-handshake peer"))
         }
 
-        fn rehandshake_restarted(
-            &mut self,
-            peer: &PeerSpec,
-            started: SystemTime,
-        ) -> Result<Option<SocketAddr>, DataPlaneError> {
+        fn handshake_now(&mut self, peer: &PeerSpec) -> Result<(), DataPlaneError> {
             let peer = peer.clone();
-            self.worker()?
-                .call(|r| Command::RehandshakeRestarted(peer, started, r))
+            self.worker()?.call(|r| Command::HandshakeNow(peer, r))
         }
 
         fn guard_tls_ports(&mut self, _wg_port: u16, idle: &[u16]) -> Result<(), DataPlaneError> {
@@ -422,6 +419,7 @@ mod dataplane {
         use super::*;
         use crate::access::{FilterRule, Match};
         use crate::dataplane::{InterfaceAddress, MESH_MTU};
+        use crate::key::PresharedKey;
         use crate::probe::{DIRECT_PROBE, OUTER_LEN};
         use crate::userspace::packet::build;
 
@@ -534,6 +532,7 @@ mod dataplane {
         fn peer(of: &Node) -> PeerSpec {
             PeerSpec {
                 public_key: of.key,
+                preshared_key: PresharedKey::from_bytes([7; 32]),
                 allowed_ips: vec![IpPrefix::host(of.mesh)],
                 endpoint: Some(of.at),
                 persistent_keepalive: None,

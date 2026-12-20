@@ -170,6 +170,16 @@ pub enum Event {
         reason: crate::path::SwitchReason,
         rehandshake: bool,
     },
+    /// The first key with a peer was agreed (design/mesh.md section 4.3): it is a WireGuard peer from
+    /// here on, on the path the exchange took.
+    KeyAgreed {
+        node_id: NodeId,
+        path: String,
+    },
+    /// The peer is heard and answers no key request.
+    KeyExchangeFailing {
+        node_id: NodeId,
+    },
     /// Starts a hole punching attempt (design/mesh.md section 6.1): the NAT types of both sides.
     PunchStarted {
         node_id: NodeId,
@@ -325,6 +335,12 @@ pub fn log_event(event: &Event) {
             reason,
             rehandshake,
         } => tracing::info!(%node_id, %to, ?reason, rehandshake, "path switched"),
+        Event::KeyAgreed { node_id, path } => {
+            tracing::info!(%node_id, %path, "key agreed with peer")
+        }
+        Event::KeyExchangeFailing { node_id } => {
+            tracing::warn!(%node_id, "the peer answers probes and no key request")
+        }
         Event::PunchStarted {
             node_id,
             round,

@@ -15,7 +15,6 @@ mod wgport;
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsFd;
-use std::time::SystemTime;
 
 use nett_trust::keys::X25519PublicKey;
 use rustix::net::netlink::GENERIC;
@@ -32,7 +31,7 @@ use self::wgport::WgPort;
 use crate::access::{EdgeSpec, FilterSpec, IngressSpec};
 use crate::dataplane::{
     DataPlane, DataPlaneError, INTERFACE_NAME, InterfaceSpec, InterfaceState, PeerSpec, PeerStat,
-    UdpPort, WgPortProbes, WgPortRecv, WgPortSend, automatic_port, session_predates,
+    UdpPort, WgPortProbes, WgPortRecv, WgPortSend, automatic_port,
 };
 use crate::key::PrivateKey;
 use nett_core::prefix::IpPrefix;
@@ -74,6 +73,7 @@ pub fn teardown() -> Result<(), DataPlaneError> {
 fn upsert(peer: &PeerSpec, keepalive: u16) -> PeerChange {
     PeerChange::Upsert {
         public_key: peer.public_key,
+        preshared_key: peer.preshared_key.clone(),
         endpoint: peer.endpoint,
         keepalive,
         allowed_ips: peer.allowed_ips.clone(),
@@ -328,6 +328,11 @@ impl DataPlane for KernelWireGuard {
         Ok(InterfaceState {
             public_key,
             listen_port: device.listen_port,
+            preshared_keys: device
+                .peers
+                .into_iter()
+                .filter_map(|p| Some((p.public_key, p.preshared_key?)))
+                .collect(),
         })
     }
 
@@ -351,7 +356,10 @@ impl DataPlane for KernelWireGuard {
             .collect();
         for peer in peers {
             let keepalive = peer.persistent_keepalive.unwrap_or(0);
-            let up_to_date = current.get(&peer.public_key).is_some_and(|cur| {
+            let current = current.get(&peer.public_key);
+            let same_key =
+                current.is_some_and(|cur| cur.preshared_key.as_ref() == Some(&peer.preshared_key));
+            let up_to_date = current.is_some_and(|cur| {
                 let mut have = cur.allowed_ips.clone();
                 let mut want = peer.allowed_ips.clone();
                 have.sort();
@@ -362,6 +370,11 @@ impl DataPlane for KernelWireGuard {
             });
             if !up_to_date {
                 changes.push(upsert(peer, keepalive));
+            } else if !same_key {
+                changes.push(PeerChange::Key {
+                    public_key: peer.public_key,
+                    preshared_key: peer.preshared_key.clone(),
+                });
             }
         }
         if changes.is_empty() {
@@ -445,47 +458,23 @@ impl DataPlane for KernelWireGuard {
             .map_err(kernel("re-handshake peer"))
     }
 
-    fn rehandshake_restarted(
-        &mut self,
-        peer: &PeerSpec,
-        started: SystemTime,
-    ) -> Result<Option<SocketAddr>, DataPlaneError> {
+    fn handshake_now(&mut self, peer: &PeerSpec) -> Result<(), DataPlaneError> {
         let ifindex = self.ifindex.ok_or_else(|| DataPlaneError::Protocol {
-            op: "re-handshake",
+            op: "handshake",
             detail: "interface is not set up".to_owned(),
         })?;
-        let stats = self.peer_stats()?;
-        let Some(stat) = stats
-            .iter()
-            .find(|s| s.public_key == peer.public_key)
-            .filter(|s| session_predates(s.last_handshake, started))
-        else {
-            return Ok(None);
-        };
-        let Some(endpoint) = peer.endpoint.or(stat.endpoint) else {
-            return Ok(None);
-        };
-        let peer = PeerSpec {
-            endpoint: Some(endpoint),
-            ..peer.clone()
-        };
-        // The kernel shows a handshake the peer began only with the first packet after it, a round
-        // trip later, so removing the peer may discard the session it is making, with which it
-        // would go on sending until its probes notice. The handshake that replaces it therefore
-        // starts here instead of with the next packet to the peer, which may never come: as the
-        // keepalive interval goes from zero to another value WireGuard sends a keepalive
+        // As the keepalive interval goes from zero to another value WireGuard sends a keepalive
         // (`set_peer` in drivers/net/wireguard/netlink.c, Linux 6.12), and with no session that is
         // a handshake initiation
         let mut changes = vec![
             PeerChange::Remove(peer.public_key),
-            upsert(&peer, peer.persistent_keepalive.unwrap_or(SEND_NOW)),
+            upsert(peer, peer.persistent_keepalive.unwrap_or(SEND_NOW)),
         ];
         if peer.persistent_keepalive.is_none() {
-            changes.push(upsert(&peer, 0));
+            changes.push(upsert(peer, 0));
         }
         wg::apply_peers(&mut self.generic, self.family, ifindex, &changes)
-            .map_err(kernel("re-handshake peer"))?;
-        Ok(Some(endpoint))
+            .map_err(kernel("handshake with peer"))
     }
 
     fn wg_port_probes(&mut self, listen_port: u16) -> Result<WgPortProbes, DataPlaneError> {

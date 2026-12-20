@@ -30,6 +30,9 @@ const KEEPALIVE_LEN: usize = 32;
 /// Version, time in milliseconds and the message's length, in front of the message in the sealed form.
 const SEALED_HEADER: usize = 1 + 8 + 2;
 const TAG_LEN: usize = 16;
+/// A longer message is sealed without padding: a key request (design/mesh.md section 4.3) is as long as a
+/// full data message already, and padding would take it past the largest packet nett sends.
+const PADDED_MAX: usize = 512;
 /// What wrapping adds to a message at most: the salt, the sealed form's header and tag, and the
 /// largest padding.
 pub const MAX_OVERHEAD: usize = SALT_LEN + SEALED_HEADER + TAG_LEN + MAX_OBFS_PADDING as usize;
@@ -150,7 +153,11 @@ impl Obfuscator {
             out.extend_from_slice(&message[MASKED..]);
             return Ok(());
         }
-        let padding = self.padding_len(rng)?;
+        let padding = if message.len() > PADDED_MAX {
+            0
+        } else {
+            self.padding_len(rng)?
+        };
         let len = u16::try_from(message.len()).map_err(|_| ObfsError::TooLong(message.len()))?;
         out.push(VERSION);
         out.extend_from_slice(&now_ms.to_be_bytes());
@@ -319,16 +326,23 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_transport_message_fits_with_full_padding() {
+    fn the_longest_messages_fit() {
         let o = Obfuscator::new(
             &ObfsKey::from_bytes([1; 32]),
             ObfsPadding { min: 320, max: 320 },
         )
         .expect("padding");
-        let message = handshake(1, 2048);
-        let (wire, decoded) = round_trip(&o, &message);
-        assert_eq!(decoded, message);
-        assert_eq!(wire.len(), MAX_DATAGRAM);
+        // A long message is not padded; the longest padded one has all of it
+        for (len, padding) in [(MAX_MESSAGE, 0), (PADDED_MAX, 320)] {
+            let message = handshake(1, len);
+            let (wire, decoded) = round_trip(&o, &message);
+            assert_eq!(decoded, message);
+            assert_eq!(
+                wire.len(),
+                SALT_LEN + SEALED_HEADER + len + padding + TAG_LEN
+            );
+            assert!(wire.len() <= MAX_DATAGRAM);
+        }
         assert_eq!(
             o.wrap(
                 &SystemRandom::new(),

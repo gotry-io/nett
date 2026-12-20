@@ -36,6 +36,8 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 # The session layer of userspace WireGuard: only the noise layer is used, with ring as the AEAD
 # (design/userspace.md section 3)
 gotatun = { version = "=0.10.2", default-features = false, features = ["ring"] }
+# ML-KEM-768, the post-quantum half of every key agreed on (ADR 0039)
+ml-kem = { version = "0.3.8", default-features = false, features = ["getrandom", "zeroize"] }
 lexopt = { version = "0.3.2", default-features = false }
 prost = { version = "0.14.4", default-features = false, features = ["std", "derive"] }
 prost-types = { version = "0.14.4", default-features = false, features = ["std"] }
@@ -69,7 +71,7 @@ zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 # Development tools and tests only
 prost-build = { version = "0.14.4", default-features = false }
 protox = { version = "0.10.0", default-features = false }
-snow = { version = "0.10.2", default-features = false, features = ["default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "std"] }
+snow = { version = "0.10.2", default-features = false, features = ["default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "hfs", "std"] }
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 

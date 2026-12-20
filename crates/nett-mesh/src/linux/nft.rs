@@ -2,7 +2,7 @@
 //! copied by rules through nfnetlink_log. The mesh does not call the `nft` command (hard rule 1).
 //!
 //! There are two chains here: one hands the mesh a copy of UDP packets sent to the WireGuard port
-//! whose first payload byte is a probe type (design/mesh.md section 7.1); other packets only incur a few
+//! whose first payload byte is the type of one of the mesh's messages (design/mesh.md section 7.1); other packets only incur a few
 //! extra rule matches and are not copied; `log` only copies and does not affect connection tracking.
 //! The other drops packets entering the WireGuard port from idle TLS loopback ports (section 5.3).
 
@@ -12,7 +12,8 @@ use std::time::Duration;
 use rustix::net::netlink::NETFILTER;
 
 use super::netlink::{Message, NLM_F_ACK, NLM_F_CREATE, NlError, Socket, attrs, split_message};
-use crate::probe::{WG_COOKIE_LEN, WG_COOKIE_REPLY, WG_PORT_MESSAGES};
+use crate::port_messages::WG_PORT_MESSAGES;
+use crate::probe::{WG_COOKIE_LEN, WG_COOKIE_REPLY};
 
 /// The table holding the probe rules, separate from the access control rules so it can be rebuilt as a
 /// whole.
@@ -95,8 +96,9 @@ const NFULA_CFG_QTHRESH: u16 = 4;
 const NFULNL_CFG_CMD_BIND: u8 = 1;
 const NFULNL_COPY_PACKET: u8 = 2;
 
-/// Length of the copy: IPv6 header 40 bytes + UDP header 8 bytes + probe 64 bytes, with some margin.
-const SNAPLEN: u32 = 256;
+/// Length of the copy: the longest message is a key request through a relay (design/mesh.md section 4.3),
+/// 1284 bytes after the IPv6 and UDP headers of 48, with some margin.
+const SNAPLEN: u32 = 1400;
 /// Receive timeout: the receive thread uses it to periodically check whether it should exit.
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 

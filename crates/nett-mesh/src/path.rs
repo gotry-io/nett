@@ -585,8 +585,8 @@ pub enum SwitchReason {
     /// relay lost the index of this connection or the peer restarted, so handshake again on the same
     /// path (section 8.4).
     SessionLost,
-    /// The peer said through the Hub that it restarted, losing its sessions: handshake again on the
-    /// same path at once (section 8.4).
+    /// The peer restarted and lost its sessions and its key: the pair starts on the path their new
+    /// key exchange took (section 4.3).
     PeerRestarted,
     /// The handshake still has not completed when due after a re-handshake (for example the peer's reply was
     /// carried to the old relay by a late packet on the old path): re-handshake once more on the same
@@ -759,6 +759,8 @@ pub struct PeerPaths {
     rehandshake_tried: bool,
     /// After a re-handshake, waiting to confirm that it completes.
     handshake: Option<HandshakeCheck>,
+    /// WireGuard has shown no handshake since the latest re-handshake.
+    unconfirmed: bool,
     /// The number of rounds waited because of a cookie reply since switching to the current path.
     cookie_rounds: u32,
     high_loss_since: Option<Instant>,
@@ -822,6 +824,7 @@ impl PeerPaths {
             best_rtt_ms: None,
             rehandshake_tried: false,
             handshake: None,
+            unconfirmed: false,
             cookie_rounds: 0,
             high_loss_since: None,
             loss_check: None,
@@ -858,6 +861,10 @@ impl PeerPaths {
 
     pub fn current(&self) -> Route {
         self.candidates[self.current].route
+    }
+
+    pub fn current_index(&self) -> usize {
+        self.current
     }
 
     pub fn current_kind(&self) -> PathKind {
@@ -1232,11 +1239,52 @@ impl PeerPaths {
         })
     }
 
+    /// The candidate the next key request takes while the pair has no key (section 4.3): the ones not
+    /// `tried` in this round before those that were, one whose latest probe was answered before the
+    /// others, then the current path. Two `dial-only` ends take a relay when they have one, which
+    /// both reach.
+    pub fn starting_path(&self, tried: impl Fn(&Route) -> bool) -> Option<usize> {
+        let all = 0..self.candidates.len();
+        let relays = if self.role.together() {
+            self.relays_in_order()
+        } else {
+            Vec::new()
+        };
+        let usable: Vec<usize> = if relays.is_empty() {
+            all.collect()
+        } else {
+            relays
+        };
+        usable.into_iter().min_by_key(|&i| {
+            let c = &self.candidates[i];
+            let answers = c.last_reply.is_some() && c.stats.consecutive_losses == 0;
+            let current = i == self.current;
+            (c.blocked, tried(&c.route), !answers, !current, self.rank(c))
+        })
+    }
+
+    /// The pair starts on candidate `index`, which a key exchange with an end that had no key just
+    /// went through (section 4.3): its new session is made there, and path selection goes on from
+    /// there.
+    pub fn start_on(&mut self, index: usize, now: Instant) {
+        if index >= self.candidates.len() {
+            return;
+        }
+        self.switch_to(index, SwitchReason::PeerRestarted, now);
+        // On a path not measured yet the handshake gets the longest wait: one redone too early undoes
+        // the one on its way
+        let longest = HANDSHAKE_WAIT_MAX.as_secs_f64() * 1000.0;
+        self.expect_handshake(now, self.tunnel.rtt_ms().is_none().then_some(longest));
+        self.last_tunnel_probe = None;
+        self.hold = false;
+    }
+
     /// WireGuard reports that this peer completed a handshake after the re-handshake (the caller reports it
     /// on every status read, and it only takes effect while waiting for confirmation). In-tunnel probes are
     /// bound to be lost during the wait and do not count as a failure of this path: detection starts over,
     /// and one probe is sent immediately to confirm the new path.
     pub fn on_handshake(&mut self) {
+        self.unconfirmed = false;
         if self.handshake.take().is_none() {
             return;
         }
@@ -1246,6 +1294,14 @@ impl PeerPaths {
         self.clear_tunnel_probes();
         self.phase = Phase::Normal;
         self.last_tunnel_probe = None;
+    }
+
+    /// The two ends have a new key. A handshake made while they held different ones completes at neither:
+    /// one not completed yet gets the time of a new one, and is redone after that (section 8.4).
+    pub fn on_key(&mut self, now: Instant) {
+        if self.unconfirmed && !self.awaiting_cookie_retry(now) {
+            self.expect_handshake(now, None);
+        }
     }
 
     /// WireGuard's received byte count for this peer changed: a packet from the peer arrived (the caller
@@ -1291,6 +1347,7 @@ impl PeerPaths {
         let wait_ms = old_rtt_ms.unwrap_or(0.0).max(2.0 * new_ms);
         let wait =
             (Duration::from_secs_f64(wait_ms / 1000.0) + HANDSHAKE_MARGIN).min(HANDSHAKE_WAIT_MAX);
+        self.unconfirmed = true;
         self.handshake = Some(HandshakeCheck {
             deadline: now + wait,
             retried: false,
@@ -3461,6 +3518,41 @@ mod tests {
                 >= Duration::from_secs(1)
         );
         assert_eq!(sim.paths.current(), relay(2));
+    }
+
+    /// A key exchange that overlaps a re-handshake leaves the two ends with different keys for a moment, and
+    /// the handshake and its repetition complete at neither: once both have the new key it is redone,
+    /// without waiting for failure detection. A key agreed later redoes nothing (section 8.4).
+    #[test]
+    fn a_handshake_that_crossed_a_new_key_is_redone() {
+        let mut sim = Sim::new(vec![
+            (relay(1), PathKind::Relay),
+            (relay(2), PathKind::Relay),
+        ]);
+        sim.rtt[0] = 42 * MS;
+        sim.lose_handshakes = 2;
+        while sim.switches.len() < 2 {
+            sim.run(TICK);
+        }
+        let agreed = sim.now;
+        sim.paths.on_key(agreed);
+        sim.run(Duration::from_secs(30));
+        let reasons: Vec<_> = sim.switches.iter().map(|s| s.3).collect();
+        assert_eq!(
+            reasons,
+            [
+                SwitchReason::BetterScore,
+                SwitchReason::HandshakeIncomplete,
+                SwitchReason::HandshakeIncomplete
+            ]
+        );
+        let waited = sim.switches[2].0.saturating_duration_since(agreed);
+        assert!(waited <= 2 * TICK, "redone after {waited:?}");
+        assert!(sim.paths.tunnel_established());
+
+        sim.paths.on_key(sim.now);
+        sim.run(Duration::from_secs(30));
+        assert_eq!(sim.switches.len(), 3, "{:?}", sim.switches);
     }
 
     #[test]

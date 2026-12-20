@@ -6,7 +6,15 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use nett_trust::encoding::b64_fixed;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+/// Compares checksums and keys in constant time: XOR byte by byte and combine, without returning early
+/// at the first difference.
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeyFileError {
@@ -114,6 +122,55 @@ impl PrivateKey {
 impl fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PrivateKey(<redacted>)")
+    }
+}
+
+/// A pair's WireGuard preshared key: what the two members' key exchange agreed on
+/// ([`crate::kex`]), or a device's, derived from the site's relay key. `Debug` does not print the
+/// contents.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PresharedKey(#[serde(with = "secret")] Zeroizing<[u8; 32]>);
+
+/// [`b64_fixed`] for a secret.
+mod secret {
+    use super::{Zeroizing, b64_fixed};
+
+    pub fn serialize<S: serde::Serializer>(
+        key: &Zeroizing<[u8; 32]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        b64_fixed::serialize(key, s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Zeroizing<[u8; 32]>, D::Error> {
+        b64_fixed::deserialize(d).map(Zeroizing::new)
+    }
+}
+
+impl PresharedKey {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl PartialEq for PresharedKey {
+    fn eq(&self, other: &Self) -> bool {
+        same(&self.0[..], &other.0[..])
+    }
+}
+
+impl Eq for PresharedKey {}
+
+impl fmt::Debug for PresharedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PresharedKey(<redacted>)")
     }
 }
 

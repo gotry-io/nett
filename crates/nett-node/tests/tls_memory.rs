@@ -18,10 +18,10 @@ fn resident_kib() -> u64 {
 #[test]
 fn a_connector_for_a_public_certificate_loads_no_root_store() {
     // The first one sets up what every connection shares
-    nett_node::tls::connector(None).expect("connector");
+    nett_node::tls::hub_connector(None).expect("connector");
     let before = resident_kib();
     for _ in 0..10 {
-        nett_node::tls::connector(None).expect("connector");
+        nett_node::tls::hub_connector(None).expect("connector");
     }
     let grown = resident_kib().saturating_sub(before);
     assert!(

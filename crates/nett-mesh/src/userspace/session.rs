@@ -21,7 +21,7 @@ use gotatun::tun::MtuWatcher;
 use gotatun::x25519;
 use nett_trust::keys::X25519PublicKey;
 
-use crate::dataplane::MESH_MTU;
+use crate::dataplane::{MESH_MTU, PeerSpec};
 use crate::key::PrivateKey;
 
 /// Interval for advancing timers (gotatun's timers work at this granularity).
@@ -57,12 +57,14 @@ pub enum Output {
 }
 
 pub trait Sessions {
-    /// Makes the peers in the session layer exactly `peers` (public key and persistent keepalive interval, in
-    /// seconds). An existing peer whose keepalive interval is unchanged keeps its session.
-    fn sync(&mut self, peers: &[(X25519PublicKey, Option<u16>)]);
-    /// Discards a peer's session: the next packet to it triggers a new handshake (design/mesh.md section
-    /// 8.4).
-    fn reset(&mut self, peer: &X25519PublicKey);
+    /// Makes the peers in the session layer exactly `peers`. An existing peer whose keepalive interval is
+    /// unchanged keeps its session; a new preshared key counts from its next handshake on.
+    fn sync(&mut self, peers: &[PeerSpec]);
+    /// Adds a peer, or discards its session: the next packet to it triggers a new handshake
+    /// (design/mesh.md section 8.4).
+    fn reset(&mut self, peer: &PeerSpec);
+    /// Starts a handshake with a peer that has no session.
+    fn handshake(&mut self, peer: &X25519PublicKey, out: &mut Vec<Output>);
     /// Encrypts an inner packet addressed to `peer`; when there is no session yet, queues it and initiates a
     /// handshake.
     fn send(&mut self, peer: &X25519PublicKey, packet: &[u8], out: &mut Vec<Output>);
@@ -109,15 +111,18 @@ impl Gotatun {
         }
     }
 
-    fn tunnel(&self, peer: &X25519PublicKey, keepalive: Option<u16>) -> Tunn {
-        Tunn::new(
-            self.private.clone(),
-            x25519::PublicKey::from(*peer.as_bytes()),
-            None,
-            keepalive,
-            self.index_table.clone(),
-            Arc::clone(&self.rate_limiter),
-        )
+    fn peer(&self, spec: &PeerSpec) -> Peer {
+        Peer {
+            tunn: Tunn::new(
+                self.private.clone(),
+                x25519::PublicKey::from(*spec.public_key.as_bytes()),
+                Some(*spec.preshared_key.as_bytes()),
+                spec.persistent_keepalive,
+                self.index_table.clone(),
+                Arc::clone(&self.rate_limiter),
+            ),
+            keepalive: spec.persistent_keepalive,
+        }
     }
 
     /// The local index in a sent handshake message, pointing to this peer.
@@ -147,31 +152,39 @@ fn bytes(packet: WgKind) -> Vec<u8> {
 }
 
 impl Sessions for Gotatun {
-    fn sync(&mut self, peers: &[(X25519PublicKey, Option<u16>)]) {
-        self.peers.retain(|key, peer| {
-            peers
-                .iter()
-                .any(|(k, ka)| k == key && *ka == peer.keepalive)
-        });
-        for (key, keepalive) in peers {
-            if !self.peers.contains_key(key) {
-                let tunn = self.tunnel(key, *keepalive);
-                self.peers.insert(
-                    *key,
-                    Peer {
-                        tunn,
-                        keepalive: *keepalive,
-                    },
-                );
-            }
+    fn sync(&mut self, peers: &[PeerSpec]) {
+        let mut old = std::mem::take(&mut self.peers);
+        for spec in peers {
+            let peer = match old.remove(&spec.public_key) {
+                Some(mut peer) if peer.keepalive == spec.persistent_keepalive => {
+                    peer.tunn
+                        .set_preshared_key(Some(*spec.preshared_key.as_bytes()));
+                    peer
+                }
+                _ => self.peer(spec),
+            };
+            self.peers.insert(spec.public_key, peer);
         }
     }
 
-    fn reset(&mut self, peer: &X25519PublicKey) {
-        if let Some(keepalive) = self.peers.get(peer).map(|p| p.keepalive) {
-            let tunn = self.tunnel(peer, keepalive);
-            self.peers.insert(*peer, Peer { tunn, keepalive });
-        }
+    fn reset(&mut self, peer: &PeerSpec) {
+        self.peers.insert(peer.public_key, self.peer(peer));
+    }
+
+    fn handshake(&mut self, peer: &X25519PublicKey, out: &mut Vec<Output>) {
+        let Some(initiation) = self
+            .peers
+            .get_mut(peer)
+            .and_then(|p| p.tunn.format_handshake_initiation(false))
+        else {
+            return;
+        };
+        let wg = WgKind::HandshakeInit(initiation);
+        self.register(&wg, *peer);
+        out.push(Output::SendToPeer {
+            peer: *peer,
+            datagram: bytes(wg),
+        });
     }
 
     fn send(&mut self, peer: &X25519PublicKey, packet: &[u8], out: &mut Vec<Output>) {
@@ -264,6 +277,7 @@ impl Sessions for Gotatun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key::PresharedKey;
 
     const A: &str = "198.51.100.1:41820";
     const B: &str = "198.51.100.2:41820";
@@ -287,11 +301,31 @@ mod tests {
         }
     }
 
+    fn spec(of: X25519PublicKey, preshared: u8, keepalive: Option<u16>) -> PeerSpec {
+        PeerSpec {
+            public_key: of,
+            preshared_key: PresharedKey::from_bytes([preshared; 32]),
+            allowed_ips: vec![],
+            endpoint: None,
+            persistent_keepalive: keepalive,
+        }
+    }
+
     fn pair() -> (Side, Side) {
         let (mut a, mut b) = (side(A), side(B));
-        a.sessions.sync(&[(b.key, None)]);
-        b.sessions.sync(&[(a.key, None)]);
+        a.sessions.sync(&[spec(b.key, 1, None)]);
+        b.sessions.sync(&[spec(a.key, 1, None)]);
         (a, b)
+    }
+
+    /// a sends b a packet, and all that follows from it crosses.
+    fn cross(a: &mut Side, b: &mut Side, packet: &[u8]) -> Vec<Output> {
+        let mut out = Vec::new();
+        a.sessions.send(&b.key, packet, &mut out);
+        let mut at_b = deliver(a, b, &out);
+        let at_a = deliver(b, a, &at_b);
+        at_b.extend(deliver(a, b, &at_a));
+        at_b
     }
 
     /// An IPv4/UDP packet, 48 bytes in total (a multiple of 16, so padding does not change it).
@@ -370,7 +404,7 @@ mod tests {
         let (mut a, _) = pair();
         let stranger = side("198.51.100.9:41820");
         let mut s = stranger.sessions;
-        s.sync(&[(a.key, None)]);
+        s.sync(&[spec(a.key, 1, None)]);
         let mut out = Vec::new();
         s.send(&a.key, &ip_packet(1), &mut out);
         // a does not know this public key: no reply
@@ -394,7 +428,7 @@ mod tests {
         deliver(&b, &mut a, &at_b);
         assert!(a.sessions.since_handshake(&b.key).is_some());
 
-        a.sessions.reset(&b.key);
+        a.sessions.reset(&spec(b.key, 1, None));
         assert!(a.sessions.since_handshake(&b.key).is_none());
         let mut out = Vec::new();
         a.sessions.send(&b.key, &ip_packet(2), &mut out);
@@ -412,9 +446,43 @@ mod tests {
         a.sessions.send(&b.key, &ip_packet(1), &mut out);
         let at_b = deliver(&a, &mut b, &out);
         deliver(&b, &mut a, &at_b);
-        a.sessions.sync(&[(b.key, None)]);
+        a.sessions.sync(&[spec(b.key, 1, None)]);
         assert!(a.sessions.since_handshake(&b.key).is_some());
-        a.sessions.sync(&[(b.key, Some(25))]);
+        a.sessions.sync(&[spec(b.key, 1, Some(25))]);
         assert!(a.sessions.since_handshake(&b.key).is_none());
+    }
+    /// A new preshared key counts from the next handshake on: what is in progress continues, and
+    /// the next handshake completes only where both ends have the same key.
+    #[test]
+    fn a_new_preshared_key_keeps_the_session_and_counts_from_the_next_handshake() {
+        let (mut a, mut b) = pair();
+        let arrives = |out: &[Output], tag: u8| {
+            out.iter()
+                .any(|o| matches!(o, Output::Deliver { packet, .. } if *packet == ip_packet(tag)))
+        };
+        assert!(arrives(&cross(&mut a, &mut b, &ip_packet(1)), 1));
+
+        a.sessions.sync(&[spec(b.key, 2, None)]);
+        assert!(arrives(&cross(&mut a, &mut b, &ip_packet(2)), 2));
+
+        a.sessions.reset(&spec(b.key, 2, None));
+        assert!(!arrives(&cross(&mut a, &mut b, &ip_packet(3)), 3));
+        assert!(a.sessions.since_handshake(&b.key).is_none());
+
+        b.sessions.sync(&[spec(a.key, 2, None)]);
+        a.sessions.reset(&spec(b.key, 2, None));
+        assert!(arrives(&cross(&mut a, &mut b, &ip_packet(4)), 4));
+    }
+
+    #[test]
+    fn a_handshake_starts_without_a_packet_to_send() {
+        let (mut a, mut b) = pair();
+        let mut out = Vec::new();
+        a.sessions.handshake(&b.key, &mut out);
+        let at_b = deliver(&a, &mut b, &out);
+        let at_a = deliver(&b, &mut a, &at_b);
+        // The keepalive that confirms the session to b
+        assert_eq!(datagrams(&at_a).len(), 1, "{at_a:?}");
+        assert!(a.sessions.since_handshake(&b.key).is_some());
     }
 }

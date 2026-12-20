@@ -5,6 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nett_trust::keys::X25519PublicKey;
 
+use crate::key::PresharedKey;
+
 use super::netlink::{
     Message, NLM_F_ACK, NLM_F_DUMP, NlError, Socket, attrs, parse_u16, parse_u32, parse_u64,
 };
@@ -27,6 +29,7 @@ const WGDEVICE_A_LISTEN_PORT: u16 = 6;
 const WGDEVICE_A_PEERS: u16 = 8;
 
 const WGPEER_A_PUBLIC_KEY: u16 = 1;
+const WGPEER_A_PRESHARED_KEY: u16 = 2;
 const WGPEER_A_FLAGS: u16 = 3;
 const WGPEER_A_ENDPOINT: u16 = 4;
 const WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL: u16 = 5;
@@ -53,6 +56,7 @@ const SET_MESSAGE_BUDGET: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PeerState {
     pub public_key: X25519PublicKey,
+    pub preshared_key: Option<PresharedKey>,
     pub endpoint: Option<SocketAddr>,
     pub keepalive: u16,
     pub allowed_ips: Vec<IpPrefix>,
@@ -77,11 +81,17 @@ pub(crate) enum PeerChange {
     /// endpoint is kept.
     Upsert {
         public_key: X25519PublicKey,
+        preshared_key: PresharedKey,
         endpoint: Option<SocketAddr>,
         keepalive: u16,
         allowed_ips: Vec<IpPrefix>,
     },
     Remove(X25519PublicKey),
+    /// Changes only the preshared key, which counts from the next handshake on.
+    Key {
+        public_key: X25519PublicKey,
+        preshared_key: PresharedKey,
+    },
     /// Changes only the endpoint; the kernel does not create the peer if it does not exist.
     Endpoint {
         public_key: X25519PublicKey,
@@ -204,6 +214,14 @@ fn encode_peer(m: &mut Message, index: usize, change: &PeerChange) {
             m.attr(WGPEER_A_PUBLIC_KEY, public_key.as_bytes());
             m.attr_u32(WGPEER_A_FLAGS, WGPEER_F_REMOVE_ME);
         }
+        PeerChange::Key {
+            public_key,
+            preshared_key,
+        } => {
+            m.attr(WGPEER_A_PUBLIC_KEY, public_key.as_bytes());
+            m.attr_u32(WGPEER_A_FLAGS, WGPEER_F_UPDATE_ONLY);
+            m.attr(WGPEER_A_PRESHARED_KEY, preshared_key.as_bytes());
+        }
         PeerChange::Endpoint {
             public_key,
             endpoint,
@@ -214,12 +232,14 @@ fn encode_peer(m: &mut Message, index: usize, change: &PeerChange) {
         }
         PeerChange::Upsert {
             public_key,
+            preshared_key,
             endpoint,
             keepalive,
             allowed_ips,
         } => {
             m.attr(WGPEER_A_PUBLIC_KEY, public_key.as_bytes());
             m.attr_u32(WGPEER_A_FLAGS, WGPEER_F_REPLACE_ALLOWEDIPS);
+            m.attr(WGPEER_A_PRESHARED_KEY, preshared_key.as_bytes());
             if let Some(endpoint) = endpoint {
                 m.attr(WGPEER_A_ENDPOINT, &encode_sockaddr(endpoint));
             }
@@ -252,8 +272,15 @@ fn parse_key(b: &[u8]) -> Result<X25519PublicKey, NlError> {
         .map_err(|_| NlError::Malformed("key length"))
 }
 
+/// The kernel reports a peer without a preshared key with one of zeros.
+fn parse_preshared_key(b: &[u8]) -> Result<Option<PresharedKey>, NlError> {
+    let bytes = <[u8; 32]>::try_from(b).map_err(|_| NlError::Malformed("preshared key length"))?;
+    Ok((bytes != [0; 32]).then(|| PresharedKey::from_bytes(bytes)))
+}
+
 fn parse_peer(buf: &[u8]) -> Result<PeerState, NlError> {
     let mut public_key = None;
+    let mut preshared_key = None;
     let mut endpoint = None;
     let mut keepalive = 0;
     let mut allowed_ips = Vec::new();
@@ -263,6 +290,7 @@ fn parse_peer(buf: &[u8]) -> Result<PeerState, NlError> {
         let (ty, payload) = attr?;
         match ty {
             WGPEER_A_PUBLIC_KEY => public_key = Some(parse_key(payload)?),
+            WGPEER_A_PRESHARED_KEY => preshared_key = parse_preshared_key(payload)?,
             WGPEER_A_ENDPOINT => endpoint = decode_sockaddr(payload)?,
             WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL => keepalive = parse_u16(payload)?,
             WGPEER_A_RX_BYTES => rx_bytes = parse_u64(payload)?,
@@ -279,6 +307,7 @@ fn parse_peer(buf: &[u8]) -> Result<PeerState, NlError> {
     }
     Ok(PeerState {
         public_key: public_key.ok_or(NlError::Malformed("peer without public key"))?,
+        preshared_key,
         endpoint,
         keepalive,
         allowed_ips,
@@ -399,6 +428,16 @@ mod tests {
             Some(UNIX_EPOCH + Duration::new(1_794_000_000, 5_000_000))
         );
         assert!(parse_timespec(&b[..8]).is_err());
+    }
+
+    #[test]
+    fn a_preshared_key_of_zeros_is_none() {
+        assert_eq!(parse_preshared_key(&[0; 32]).expect("parse"), None);
+        assert_eq!(
+            parse_preshared_key(&[7; 32]).expect("parse"),
+            Some(PresharedKey::from_bytes([7; 32]))
+        );
+        assert!(parse_preshared_key(&[7; 31]).is_err());
     }
 
     #[test]

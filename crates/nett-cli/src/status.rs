@@ -338,6 +338,12 @@ pub(crate) fn peer_detail(doc: &StatusDoc, p: &PeerStatus, now: Timestamp) -> St
         p.last_handshake.map_or_else(dash, |t| ago(t, now)),
     ));
     head.push((
+        "key",
+        p.key_agreed.map_or_else(dash, |t| {
+            format!("X25519 and ML-KEM-768, agreed {}", ago(t, now))
+        }),
+    ));
+    head.push((
         "received",
         p.last_received.map_or_else(dash, |t| ago(t, now)),
     ));
@@ -543,6 +549,12 @@ pub(crate) fn problem_text(p: &Problem) -> String {
             "the limits set with `nett block` cannot be read, and without them every new connection \
              from the mesh is refused at the next start: {reason}"
         ),
+        ProblemKind::KeyExchange => {
+            format!(
+                "no new key with {}: {reason}",
+                with_node("peer", p.node.as_ref())
+            )
+        }
         ProblemKind::Other => reason.clone(),
     }
 }
@@ -607,6 +619,8 @@ pub(crate) fn event_text(
         ),
         "member_rejected" => format!("member {} rejected: {}", node(), field("reason")),
         "member_removed" => format!("member {} removed", node()),
+        "key_agreed" => format!("key agreed with {} on {}", node(), field("path")),
+        "key_exchange_failing" => format!("no answer to key requests from {}", node()),
         "routes_applied" => format!("routes of {} v{} applied", node(), field("version")),
         "routes_rejected" => format!("routes of {} rejected: {}", node(), field("reason")),
         other => other.replace('_', " "),
@@ -718,7 +732,7 @@ mod tests {
                     "path": {"kind": "direct", "relay": null, "endpoint": "203.0.113.10:41820",
                              "punched": false, "since": at(7_200), "reason": "better_type"},
                     "rtt_ms": 9.43, "loss": 0.0, "jitter_ms": 0.31,
-                    "last_handshake": at(41), "last_received": at(1),
+                    "last_handshake": at(41), "key_agreed": at(42), "last_received": at(1),
                     "rx_bytes": 13_200_000, "tx_bytes": 10_100_000,
                     "candidates": [
                         {"kind": "direct", "relay": null, "endpoint": "203.0.113.10:41820",
@@ -887,6 +901,7 @@ state      connected
 path       direct 203.0.113.10:41820, since 2h ago (better path type)
 quality    rtt 9.4 ms, loss 0%, jitter 0.3 ms
 handshake  41s ago
+key        X25519 and ML-KEM-768, agreed 42s ago
 received   1s ago
 traffic    13.2 MB in, 10.1 MB out
 role       decider

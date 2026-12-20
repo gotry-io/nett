@@ -24,7 +24,7 @@ pub fn acceptor(cert: &Path, key: &Path) -> Result<tokio_rustls::TlsAcceptor, Tl
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| read(cert, &e))?;
     let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| read(key, &e))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = nett_node::tls::hub_provider();
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()

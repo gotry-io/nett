@@ -13,8 +13,8 @@ use base64::engine::general_purpose::STANDARD;
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_mesh::dataplane::MESH_MTU;
-use nett_mesh::key::PrivateKey;
-use nett_site::compose::device_endpoint;
+use nett_mesh::key::{PresharedKey, PrivateKey};
+use nett_site::compose::{device_endpoint, device_key};
 use nett_site::state::{Machine, State};
 use nett_trust::payload::MeshAddresses;
 use zeroize::Zeroizing;
@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 /// Keepalive the device sends to its relay's machine, so the NAT in front of a phone keeps its
 /// mapping, which every peer shares (design/devices.md section 8).
 const KEEPALIVE_SECS: u16 = 25;
+/// Room for one `[Peer]` section, so that the text with its key is not moved as it grows.
+const SECTION_LEN: usize = 512;
 
 /// The file the configuration goes into, refused when it exists already.
 pub struct Files {
@@ -92,6 +94,7 @@ pub fn export(
 /// One machine as a peer in a device's configuration.
 pub struct Peer {
     public_key: String,
+    preshared_key: PresharedKey,
     endpoint: SocketAddr,
     allowed: Vec<IpPrefix>,
     keepalive: bool,
@@ -109,12 +112,12 @@ pub fn peers(state: &State, device: &NodeName) -> anyhow::Result<Vec<Peer>> {
         .name_of(&device.relay)
         .context("the machine whose relay the device uses is not in the site")?;
     let relay = state.machine(name)?;
-    if relay.relay.is_none() {
+    let Some(relay_key) = state.relay_key.as_ref().filter(|_| relay.relay.is_some()) else {
         bail!(
             "`{name}` runs no relay, which the device connects through: `nett site relay {name}` \
              runs one"
         );
-    }
+    };
     if relay.keys.is_none() {
         bail!("`{name}` has not joined yet, so its key is not known");
     }
@@ -133,6 +136,7 @@ pub fn peers(state: &State, device: &NodeName) -> anyhow::Result<Vec<Peer>> {
         .filter_map(|m| {
             Some(Peer {
                 public_key: STANDARD.encode(m.keys?.mesh.as_bytes()),
+                preshared_key: device_key(relay_key, &device.credential.id, &m.node_id),
                 endpoint,
                 allowed: allowed_ips(m),
                 keepalive: m.node_id == relay.node_id,
@@ -150,25 +154,29 @@ fn allowed_ips(m: &Machine) -> Vec<IpPrefix> {
         .collect()
 }
 
-/// The `[Peer]` sections of `peers`, an empty line between them.
-pub fn peer_sections(peers: &[Peer]) -> String {
-    let sections: Vec<String> = peers
-        .iter()
-        .map(|p| {
-            let allowed: Vec<String> = p.allowed.iter().map(ToString::to_string).collect();
-            let mut text = format!(
-                "[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}\n",
-                p.public_key,
-                p.endpoint,
-                allowed.join(", ")
-            );
-            if p.keepalive {
-                writeln!(text, "PersistentKeepalive = {KEEPALIVE_SECS}").ok();
-            }
-            text
-        })
-        .collect();
-    sections.join("\n")
+/// The `[Peer]` sections of `peers`, an empty line between them. They hold the preshared keys.
+pub fn peer_sections(peers: &[Peer]) -> Zeroizing<String> {
+    let mut text = Zeroizing::new(String::with_capacity(peers.len() * SECTION_LEN));
+    for p in peers {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let preshared_key = Zeroizing::new(STANDARD.encode(p.preshared_key.as_bytes()));
+        let allowed: Vec<String> = p.allowed.iter().map(ToString::to_string).collect();
+        writeln!(
+            text,
+            "[Peer]\nPublicKey = {}\nPresharedKey = {}\nEndpoint = {}\nAllowedIPs = {}",
+            p.public_key,
+            preshared_key.as_str(),
+            p.endpoint,
+            allowed.join(", ")
+        )
+        .ok();
+        if p.keepalive {
+            writeln!(text, "PersistentKeepalive = {KEEPALIVE_SECS}").ok();
+        }
+    }
+    text
 }
 
 fn configuration(
@@ -188,7 +196,7 @@ fn configuration(
             "DNS = {d}, {}\n",
             nett_mesh::dns::SUFFIX
         )),
-        peer_sections(peers),
+        peer_sections(peers).as_str(),
     ))
 }
 
@@ -251,6 +259,7 @@ mod tests {
     fn peer(k: u8, allowed: &[&str], keepalive: bool) -> Peer {
         Peer {
             public_key: STANDARD.encode([k; 32]),
+            preshared_key: PresharedKey::from_bytes([k + 100; 32]),
             endpoint: "203.0.113.10:41822".parse().expect("endpoint"),
             allowed: allowed.iter().map(|p| p.parse().expect("prefix")).collect(),
             keepalive,
@@ -286,12 +295,14 @@ mod tests {
             format!(
                 "[Interface]\nPrivateKey = {private}\nAddress = 100.88.0.9/32, fd00:88::9/128\n\
                  MTU = 1280\n\n\
-                 [Peer]\nPublicKey = {}\nEndpoint = 203.0.113.10:41822\n\
+                 [Peer]\nPublicKey = {}\nPresharedKey = {}\nEndpoint = 203.0.113.10:41822\n\
                  AllowedIPs = 100.88.0.2/32, fd00:88::2/128\nPersistentKeepalive = 25\n\n\
-                 [Peer]\nPublicKey = {}\nEndpoint = 203.0.113.10:41822\n\
+                 [Peer]\nPublicKey = {}\nPresharedKey = {}\nEndpoint = 203.0.113.10:41822\n\
                  AllowedIPs = 100.88.0.4/32, fd00:88::4/128, 192.0.2.0/24\n",
                 key(1),
-                key(2)
+                key(101),
+                key(2),
+                key(102)
             )
         );
     }

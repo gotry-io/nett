@@ -23,6 +23,7 @@ mod gateway;
 mod hub;
 mod hub_relay;
 mod hub_restart;
+mod key_exchange;
 mod limits;
 mod lossy_direct;
 mod machine_obfs;
@@ -41,6 +42,7 @@ pub use gateway::gateway;
 pub use hub::{hub, leave_here};
 pub use hub_relay::hub_relay;
 pub use hub_restart::hub_restart;
+pub use key_exchange::key_exchange;
 pub use limits::limits;
 pub use lossy_direct::lossy_direct;
 pub use machine_obfs::{machine_obfs, obfs_restart};
@@ -301,6 +303,19 @@ fn wg_peers(netns: &str) -> anyhow::Result<BTreeSet<String>> {
         .collect()
 }
 
+/// The WireGuard peers once they are `expected`, or what they are after [`CONNECT_DEADLINE`]: a member
+/// becomes a peer when the two have agreed on a key (design/mesh.md section 4.3).
+fn wait_wg_peers(netns: &str, expected: &BTreeSet<String>) -> anyhow::Result<BTreeSet<String>> {
+    let deadline = Instant::now() + CONNECT_DEADLINE;
+    loop {
+        let peers = wg_peers(netns)?;
+        if peers == *expected || Instant::now() >= deadline {
+            return Ok(peers);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// RSS and PSS of a process (KiB). Multiple processes share the code pages of the same executable,
 /// and PSS divides them by the number of sharers.
 fn memory(pid: u32) -> String {
@@ -360,6 +375,18 @@ fn start_with(
     env: &[(&str, &std::ffi::OsStr)],
 ) -> anyhow::Result<Lab> {
     let mut lab = Lab::bring_up(underlay, topo)?;
+    spawn_all(&mut lab, generated, nett, extra, env)?;
+    Ok(lab)
+}
+
+/// Starts every node's nett daemon, and nett-relay where a relay serves TLS.
+fn spawn_all(
+    lab: &mut Lab,
+    generated: &Generated,
+    nett: &Path,
+    extra: impl Fn(&str) -> Vec<String>,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> anyhow::Result<()> {
     for node in &generated.nodes {
         // Keys and the trust anchor are regenerated for every lab run: the trust store left by the
         // previous run would cause the new desired state to be rejected (design/mesh.md section
@@ -383,7 +410,7 @@ fn start_with(
             lab.spawn_relay(node, nett)?;
         }
     }
-    Ok(lab)
+    Ok(())
 }
 
 impl Lab {
@@ -542,11 +569,11 @@ pub fn admission(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
 
     // Valid peers are configured; none of the negative cases are
     let ns_a = lab.underlay.node(&a.name).context("node a")?.netns.clone();
-    let peers = wg_peers(&ns_a)?;
     let expected: BTreeSet<String> = generated.nodes[1..]
         .iter()
         .map(|n| n.mesh_public_key.to_string())
         .collect();
+    let peers = wait_wg_peers(&ns_a, &expected)?;
     report.check(
         "only-valid-peers-configured",
         peers == expected,
@@ -2406,10 +2433,16 @@ pub fn roaming(
     };
     // Only block the direct a -> b: a switches to the relay; the direct b -> a still works, but
     // with 3 seconds of delay and reordering added
+    let blocked_ms = now_ms();
     crate::fault::block_udp_from("b", a_egress)?;
     crate::fault::delay_to("b", a_egress, 3000, 500)?;
+    // A pair starts on the path its key exchange took, so it may have switched before
     wait_for(a, "a switch to a relay", |ev| {
-        ev.iter().any(|e| e["event"] == "path_switched")
+        ev.iter().any(|e| {
+            e["event"] == "path_switched"
+                && e["at_ms"].as_u64() >= Some(blocked_ms)
+                && e["to"].as_str().is_some_and(|to| to.starts_with("relay "))
+        })
     })?;
     std::thread::sleep(Duration::from_secs(3));
 
@@ -3457,6 +3490,31 @@ pub fn mtu(topology: &Path, nett: &Path, out: &Path, bytes: u64) -> anyhow::Resu
             }
         }
     }
+    // A key request is longer than this path takes whole (design/mesh.md section 4.3): both ends come
+    // back without keys, as after a reboot, and connect
+    lab.underlay.set_internet_mtu(1280)?;
+    let before = fragments(&netns)?;
+    for node in [a, b] {
+        let ns = lab.underlay.node(&node.name).context("node")?.netns.clone();
+        lab.stop(&node.name)?;
+        run_in(
+            &ns,
+            "ip",
+            ["link", "del", nett_mesh::dataplane::INTERFACE_NAME],
+        )?;
+        lab.spawn(node, nett)?;
+    }
+    let reached = ping(&ns_a, &b.mesh_ipv4.to_string());
+    let after = fragments(&netns)?;
+    report.check(
+        "mtu-1280:key-exchange",
+        reached.is_ok() && after != before,
+        format!(
+            "{reached:?}; outer fragments created {}, received for reassembly {}",
+            after.created - before.created,
+            after.reassembly - before.reassembly
+        ),
+    );
     lab.underlay.set_internet_mtu(1500)?;
     write_report(out, &report)?;
     Ok(report)
@@ -3469,14 +3527,14 @@ struct Handshake {
     /// 1 handshake initiation, 2 handshake response, 3 cookie reply (told apart by length: 148, 92,
     /// 64 bytes).
     kind: u8,
-    /// Sent by a (otherwise received by a).
+    /// Sent by the machine the capture runs on (otherwise received by it).
     outgoing: bool,
-    /// Address of the other end (the relay).
+    /// Address of the other end (on a, the relay).
     remote: std::net::IpAddr,
 }
 
-/// Parses the output of `tcpdump -n -tt`: `1794049442.233309 IP 192.168.1.11.41820 >
-/// 198.51.100.4.41900: UDP, length 148`.
+/// Parses the output of `tcpdump -n -tt` on the machine at `own`: `1794049442.233309 IP
+/// 192.168.1.11.41820 > 198.51.100.4.41900: UDP, length 148`.
 fn handshakes(capture: &Path, own: std::net::Ipv4Addr) -> Vec<Handshake> {
     let host = |s: &str| -> Option<std::net::IpAddr> {
         let s = s.trim_end_matches(':');
@@ -3512,6 +3570,7 @@ fn handshakes(capture: &Path, own: std::net::Ipv4Addr) -> Vec<Handshake> {
 /// Common part of scenario 20: the topology of relays.toml; a sends a probe stream and a long-lived
 /// connection to b via a relay, and handshake messages are captured on a.
 struct WgRun {
+    nett: PathBuf,
     lab: Lab,
     generated: Generated,
     probe_file: PathBuf,
@@ -3558,6 +3617,7 @@ impl WgRun {
         }
         let (probe_file, tcp_file) = start_workload(&mut lab, "a", "b", b.mesh_ipv4.into(), out)?;
         let run = Self {
+            nett: nett.to_owned(),
             lab,
             generated,
             probe_file,
@@ -3595,28 +3655,30 @@ impl WgRun {
         }
     }
 
-    /// Which relay a is currently on: the target of the most recent path switch, or the first
-    /// candidate if there has been no switch.
+    /// Which relay a is on now, as `nett status` tells: the two start on the path their key exchange
+    /// took, which can be any of them (design/mesh.md section 4.3).
     fn current_relay(&self) -> anyhow::Result<String> {
-        let a = self.node("a")?;
-        let to = events(a)
+        let b = self.node("b")?;
+        let status = nett_status(&self.nett, self.node("a")?)?;
+        let current = status
+            .peers
             .iter()
-            .rev()
-            .find(|e| e["event"] == "path_switched")
-            .and_then(|e| e["to"].as_str().map(str::to_owned));
-        let Some(to) = to else {
-            return Ok("r1".to_owned());
-        };
+            .filter(|p| p.id == b.node_id)
+            .flat_map(|p| &p.candidates)
+            .find(|c| c.state == nett_mesh::status::CandidateStateDoc::Current)
+            .context("a has no path in use toward b")?
+            .endpoint
+            .to_string();
         ["r1", "r2"]
             .into_iter()
             .find(|r| {
                 self.lab
                     .underlay
                     .public_ipv4(r)
-                    .is_some_and(|ip| to.contains(&format!("{ip}:")))
+                    .is_some_and(|ip| current.starts_with(&format!("{ip}:")))
             })
             .map(str::to_owned)
-            .with_context(|| format!("path `{to}` is not via r1 or r2"))
+            .with_context(|| format!("path `{current}` is not via r1 or r2"))
     }
 
     /// Makes the current relay fail, waits for a to switch to the other relay and the probe stream
@@ -3674,16 +3736,23 @@ impl WgRun {
         Ok(state.sessions.len())
     }
 
-    /// Drops the next handshake initiation from a at the relay (stands in for the relay dropping a
-    /// handshake because of an index collision, design/mesh.md section 5.1).
-    fn drop_next_initiation(&self, relay: &str) -> anyhow::Result<()> {
-        let from = self
-            .lab
-            .underlay
-            .egress_ipv4("a")
-            .context("a egress address")?;
+    /// Drops the next handshake initiation at the relay, from the machine `from` or from any (stands
+    /// in for the relay dropping a handshake because of an index collision, design/mesh.md section
+    /// 5.1).
+    fn drop_next_initiation(&self, relay: &str, from: Option<&str>) -> anyhow::Result<()> {
+        let source = match from {
+            Some(name) => {
+                let egress = self
+                    .lab
+                    .underlay
+                    .egress_ipv4(name)
+                    .context("egress address")?;
+                format!("ip saddr {egress} ")
+            }
+            None => String::new(),
+        };
         let rules = format!(
-            "table inet drop_once {{\n chain input {{\n  type filter hook input priority -10;\n  ip saddr {from} udp dport 41900 @th,64,8 1 quota until 200 bytes counter drop\n }}\n}}\n"
+            "table inet drop_once {{\n chain input {{\n  type filter hook input priority -10;\n  {source}udp dport 41900 @th,64,8 1 quota until 200 bytes counter drop\n }}\n}}\n"
         );
         let ns = crate::net::netns(relay);
         run_in(&ns, "nft", ["delete", "table", "inet", "drop_once"]).ok();
@@ -3723,7 +3792,7 @@ pub fn wg_rehandshake(
         let relay = run_.current_relay()?;
         let target = if relay == "r1" { "r2" } else { "r1" };
         if dropped {
-            run_.drop_next_initiation(target)?;
+            run_.drop_next_initiation(target, Some("a"))?;
         }
         let (failed_at, resumed) = run_
             .fail_current_relay(Duration::from_secs(30))
@@ -3795,11 +3864,32 @@ pub fn wg_rekey(
     out: &Path,
     duration: Duration,
 ) -> anyhow::Result<Report> {
-    let run_ = WgRun::start(topology, nett, out, false)?;
+    let mut run_ = WgRun::start(topology, nett, out, false)?;
     let mut report = Report::new("20bd-wg-rekey");
     let relay = run_.current_relay()?;
+    // The end that started the last handshake rotates the key, which can be either of them, so the
+    // initiations are counted where both arrive, before the rule below drops one
+    let capture = out.join("cap-relay-handshakes.txt");
+    run_.lab.tool(
+        &crate::net::netns(&relay),
+        "tcpdump",
+        &[
+            "-n",
+            "-tt",
+            "-l",
+            "-i",
+            "eth0",
+            "udp and (udp[8] = 1 or udp[8] = 2 or udp[8] = 3)",
+        ],
+        &capture,
+    )?;
+    let relay_ip = run_
+        .lab
+        .underlay
+        .public_ipv4(&relay)
+        .context("relay address")?;
     let started = now_ms();
-    run_.drop_next_initiation(&relay)?;
+    run_.drop_next_initiation(&relay, None)?;
     let mut sessions = Vec::new();
     let end = Instant::now() + duration;
     while Instant::now() < end {
@@ -3809,10 +3899,9 @@ pub fn wg_rekey(
         sessions.push(run_.relay_sessions(&relay)?);
     }
     let finished = now_ms();
-    let inits: Vec<u64> = run_
-        .handshakes_since(started)
+    let inits: Vec<u64> = handshakes(&capture, relay_ip)
         .iter()
-        .filter(|h| h.kind == 1 && h.outgoing)
+        .filter(|h| h.kind == 1 && !h.outgoing && h.at_ms >= started)
         .map(|h| h.at_ms - started)
         .collect();
     let switches = run_.switches_since(started)?;

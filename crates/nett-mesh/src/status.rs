@@ -91,7 +91,7 @@ pub struct StatusDoc {
 
 impl StatusDoc {
     /// The status without the values that move on their own: byte counts, times of the last
-    /// packet and handshake, measurements, whether a candidate other than the current one answers
+    /// packet, handshake and key, measurements, whether a candidate other than the current one answers
     /// its probes, the NAT this machine measures, the time nett-relay last asked and the time a
     /// problem was noted. A change in what is left makes nett-node report to the Hub
     /// (design/hub.md section 5); the rest goes with the 10-minute report and the samples.
@@ -100,7 +100,7 @@ impl StatusDoc {
         doc.node.nat = None;
         for p in &mut doc.peers {
             (p.rx_bytes, p.tx_bytes) = (0, 0);
-            (p.last_received, p.last_handshake) = (None, None);
+            (p.last_received, p.last_handshake, p.key_agreed) = (None, None, None);
             (p.rtt_ms, p.loss, p.jitter_ms) = (None, None, None);
             for c in &mut p.candidates {
                 (c.rtt_ms, c.loss) = (None, None);
@@ -234,6 +234,9 @@ pub struct PeerStatus {
     pub loss: Option<f64>,
     pub jitter_ms: Option<f64>,
     pub last_handshake: Option<Timestamp>,
+    /// When the key in use with the peer was agreed (design/mesh.md section 4.3); empty while there is
+    /// none, and so no connection.
+    pub key_agreed: Option<Timestamp>,
     pub last_received: Option<Timestamp>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -246,7 +249,7 @@ pub struct PeerStatus {
 pub enum PeerState {
     /// Packets from the peer were received in the last 30 seconds.
     Connected,
-    /// Sending to it, and nothing has been received yet.
+    /// There is no key with it yet, or packets go to it and none has come back.
     Connecting,
     /// Sending to it, something was received before, but nothing in the last 30 seconds.
     Unreachable,
@@ -366,6 +369,8 @@ pub enum ProblemKind {
     /// The limit on open files is below what the daemon's bounds hold at once (architecture.md
     /// section 13.2).
     OpenFiles,
+    /// A peer is heard and answers no key request (design/mesh.md section 4.3).
+    KeyExchange,
     #[serde(other)]
     Other,
 }
@@ -525,10 +530,11 @@ impl<E: EventSink> Recorder<E> {
         self.started_at
     }
 
-    /// Fills the recorded problems, recent events, and the time and reason of switches into the snapshot.
+    /// Adds the recorded problems and fills recent events, and the time and reason of switches into the snapshot.
     /// `names` is used to attach names to the nodes in problems.
     pub fn fill(&self, doc: &mut StatusDoc, names: &BTreeMap<NodeId, NodeName>, now: Instant) {
-        doc.problems = self.problems(&doc.node.id, names, now);
+        doc.problems
+            .splice(0..0, self.problems(&doc.node.id, names, now));
         doc.events = self.events.iter().cloned().collect();
         for peer in &mut doc.peers {
             if let (Some(path), Some((at, reason))) = (&mut peer.path, self.switches.get(&peer.id))
@@ -1316,6 +1322,7 @@ mod tests {
                 loss: Some(0.0),
                 jitter_ms: None,
                 last_handshake: None,
+                key_agreed: None,
                 last_received: None,
                 rx_bytes: 0,
                 tx_bytes: 0,
@@ -1703,8 +1710,10 @@ mod tests {
         // The next desired state is accepted: problems left by the previous one are void; data plane failures
         // follow the time window and disappear afterwards
         r.begin_apply();
+        let mut doc = sample();
         r.fill(&mut doc, &names, now);
         assert_eq!(doc.problems.len(), 1);
+        let mut doc = sample();
         r.fill(&mut doc, &names, now + DATA_PLANE_WINDOW);
         assert!(doc.problems.is_empty());
     }

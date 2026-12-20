@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::access::{EdgeSpec, FilterSpec, IngressSpec};
 use crate::forward::Redirects;
-use crate::key::PrivateKey;
+use crate::key::{PresharedKey, PrivateKey};
 use nett_core::prefix::IpPrefix;
 
 /// The MTU of `nett0` is fixed at 1280 (design/mesh.md section 4).
@@ -81,6 +81,8 @@ pub struct InterfaceAddress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerSpec {
     pub public_key: X25519PublicKey,
+    /// No peer goes without one (design/mesh.md section 4.3).
+    pub preshared_key: PresharedKey,
     pub allowed_ips: Vec<IpPrefix>,
     pub endpoint: Option<SocketAddr>,
     /// Persistent keepalive interval (seconds); set to 25 seconds for `dial-only` members to keep the NAT
@@ -177,17 +179,13 @@ pub struct PeerStat {
     pub last_handshake: Option<SystemTime>,
 }
 
-/// Whether WireGuard has a session with a peer from before the peer `started`, which the peer lost;
-/// `last_handshake` is [`PeerStat::last_handshake`].
-pub(crate) fn session_predates(last_handshake: Option<SystemTime>, started: SystemTime) -> bool {
-    last_handshake.is_some_and(|t| t < started)
-}
-
-/// The public key and WireGuard port actually in use once the interface is ready.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the interface has once it is ready: its public key and WireGuard port, and the preshared keys
+/// of the peers it kept from before this process started.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceState {
     pub public_key: X25519PublicKey,
     pub listen_port: u16,
+    pub preshared_keys: Vec<(X25519PublicKey, PresharedKey)>,
 }
 
 pub trait DataPlane: Send {
@@ -204,7 +202,8 @@ pub trait DataPlane: Send {
     ) -> Result<InterfaceState, DataPlaneError>;
 
     /// Makes the peers on the interface exactly `peers`: adds missing ones, updates changed ones, removes
-    /// extra ones. A peer with an empty `endpoint` keeps the kernel's current endpoint.
+    /// extra ones. A peer with an empty `endpoint` keeps the kernel's current endpoint. A peer whose
+    /// preshared key changed keeps its session: the new key counts from the next handshake on.
     fn sync_peers(&mut self, peers: &[PeerSpec]) -> Result<(), DataPlaneError>;
 
     /// Endpoint and byte counts of each peer.
@@ -222,19 +221,10 @@ pub trait DataPlane: Send {
     /// After that this peer's [`PeerStat::last_handshake`] is empty until the new handshake completes.
     fn rehandshake(&mut self, peer: &PeerSpec) -> Result<(), DataPlaneError>;
 
-    /// The peer restarted at `started` and lost its sessions: [`DataPlane::rehandshake`] on
-    /// `peer.endpoint`, or where WireGuard has the peer when that is empty, if the session WireGuard
-    /// has with it is from before. The peer handshakes by itself as soon as it
-    /// sends again, at any moment, so what WireGuard has is read here, in the same step: the session
-    /// made meanwhile is kept, or, where the data plane cannot see it yet, replaced at once
-    /// (design/mesh.md section 8.4).
-    ///
-    /// Returns the endpoint handshaken with, `None` when there was nothing to do.
-    fn rehandshake_restarted(
-        &mut self,
-        peer: &PeerSpec,
-        started: SystemTime,
-    ) -> Result<Option<SocketAddr>, DataPlaneError>;
+    /// Adds `peer`, or replaces it together with its session, and starts the handshake at once
+    /// (design/mesh.md section 4.3): the peer has the new key already and may be sending into a
+    /// session this end does not have, and this end may have nothing to send that would start one.
+    fn handshake_now(&mut self, peer: &PeerSpec) -> Result<(), DataPlaneError>;
 
     /// Drops packets that enter the WireGuard port from these idle TLS loopback ports (design/mesh.md section
     /// 5.3), replacing the previous setting.

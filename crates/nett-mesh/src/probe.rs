@@ -12,7 +12,7 @@ use ring::{hkdf, hmac};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-use crate::key::PrivateKey;
+use crate::key::{PrivateKey, same};
 
 /// The in-tunnel probe port on the mesh address, listening only on `nett0`.
 pub const TUNNEL_PROBE_PORT: u16 = 41821;
@@ -31,18 +31,6 @@ pub use nett_core::transport::{RELAY_PROBE, RELAY_REPLY};
 pub const THROUGH_PROBE: u8 = 0x92;
 pub const THROUGH_REPLY: u8 = 0x93;
 
-/// Probe messages that arrive on the WireGuard port (design/mesh.md section 7.1): a peer's direct probe,
-/// the replies to this machine's direct and UDP relay probes, and through probes and replies, which a
-/// relay forwards there over UDP or the TLS transport hands there from TLS; each [`OUTER_LEN`]
-/// bytes long.
-pub const WG_PORT_MESSAGES: [u8; 5] = [
-    DIRECT_PROBE,
-    DIRECT_REPLY,
-    RELAY_REPLY,
-    THROUGH_PROBE,
-    THROUGH_REPLY,
-];
-
 /// WireGuard's cookie reply: type and length (WireGuard protocol). The mesh gets a copy of it from
 /// the WireGuard port, and from it learns that the peer is under load and WireGuard will retry with the
 /// cookie (design/mesh.md section 8.4).
@@ -51,7 +39,7 @@ pub const WG_COOKIE_LEN: usize = 64;
 
 /// Length of messages outside the tunnel.
 pub const OUTER_LEN: usize = 64;
-const MAC_LEN: usize = 16;
+pub const MAC_LEN: usize = 16;
 const MAC_AT: usize = OUTER_LEN - MAC_LEN;
 /// Upper limit of the difference between the send time and the receiver's clock, limiting replay.
 pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
@@ -64,6 +52,7 @@ const RELAY_REPORT_LEN: usize = 12;
 
 const DIRECT_KEY_LABEL: &[u8] = b"nett direct probe v1";
 const SWITCH_KEY_LABEL: &[u8] = b"nett path switch v1";
+const EXCHANGE_KEY_LABEL: &[u8] = b"nett key exchange v1";
 /// A switch message relayed through the Hub: the message, the send time and the checksum.
 pub const HUB_SWITCH_LEN: usize = SWITCH_LEN + 8 + MAC_LEN;
 
@@ -103,6 +92,12 @@ impl ProbeKey {
         Self::derive(own, peer, SWITCH_KEY_LABEL)
     }
 
+    /// The key of the two members' key exchange messages (design/mesh.md section 4.3): derived like the
+    /// direct probe key, for another purpose.
+    pub fn key_exchange(own: &PrivateKey, peer: &X25519PublicKey) -> Option<Self> {
+        Self::derive(own, peer, EXCHANGE_KEY_LABEL)
+    }
+
     fn derive(own: &PrivateKey, peer: &X25519PublicKey, label: &[u8]) -> Option<Self> {
         let secret = StaticSecret::from(*own.as_bytes());
         let own_public = PublicKey::from(&secret);
@@ -125,23 +120,15 @@ impl ProbeKey {
         Some(Self(hmac::Key::new(hmac::HMAC_SHA256, &okm[..])))
     }
 
-    fn mac(&self, data: &[u8]) -> [u8; MAC_LEN] {
+    pub(crate) fn mac(&self, data: &[u8]) -> [u8; MAC_LEN] {
         let tag = hmac::sign(&self.0, data);
         let mut out = [0u8; MAC_LEN];
         out.copy_from_slice(&tag.as_ref()[..MAC_LEN]);
         out
     }
 
-    fn verify(&self, data: &[u8], mac: &[u8]) -> bool {
-        // The truncated checksum is compared in constant time: XOR byte by byte and combine, without returning
-        // early at the first difference
-        let expected = self.mac(data);
-        mac.len() == MAC_LEN
-            && expected
-                .iter()
-                .zip(mac)
-                .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-                == 0
+    pub(crate) fn verify(&self, data: &[u8], mac: &[u8]) -> bool {
+        same(&self.mac(data), mac)
     }
 }
 
@@ -392,35 +379,29 @@ fn open_relayed(b: &[u8], key: &ProbeKey, now_ms: u64) -> Option<([u8; SWITCH_LE
 }
 
 /// A member that restarted tells a peer, through the Hub only (design/mesh.md section 8.4):
-/// `type | 0 | 0 | 0 | restart number | started ago | 0 × 4`, sealed as the switch messages relayed
-/// there.
+/// `type | 0 × 7 | started (8)`, sealed as the switch messages relayed there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartNotice {
-    /// Drawn at random as the sender's mesh starts.
-    pub restart: u32,
-    /// How long before sending the notice the sender's mesh started (ms): the receiver places the
-    /// start on its own clock, which the two machines need not agree on.
-    pub started_ago_ms: u32,
+    /// The sender's clock, in Unix milliseconds, as its mesh started.
+    pub started_ms: u64,
 }
 
 impl RestartNotice {
     pub fn seal(&self, sent_ms: u64, key: &ProbeKey) -> [u8; HUB_SWITCH_LEN] {
         let mut b = [0u8; SWITCH_LEN];
         b[0] = RESTART_NOTICE;
-        b[4..8].copy_from_slice(&self.restart.to_be_bytes());
-        b[8..12].copy_from_slice(&self.started_ago_ms.to_be_bytes());
+        b[8..].copy_from_slice(&self.started_ms.to_be_bytes());
         seal_relayed(&b, sent_ms, key)
     }
 
     /// Returns a restart notice only after verifying its format, authentication and send time.
     pub fn open(b: &[u8], key: &ProbeKey, now_ms: u64) -> Option<Self> {
         let (b, _) = open_relayed(b, key, now_ms)?;
-        if b[0] != RESTART_NOTICE || b[1..4] != [0; 3] || b[12..] != [0; 4] {
+        if b[0] != RESTART_NOTICE || b[1..8] != [0; 7] {
             return None;
         }
         Some(Self {
-            restart: u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
-            started_ago_ms: u32::from_be_bytes([b[8], b[9], b[10], b[11]]),
+            started_ms: u64::from_be_bytes(b[8..].try_into().ok()?),
         })
     }
 }
@@ -648,7 +629,7 @@ mod tests {
     use super::*;
 
     /// A restart notice opens with the pair's key while fresh, carries its send time, and is not
-    /// taken for a switch message, so a release that does not know it drops it.
+    /// taken for a switch message.
     #[test]
     fn a_restart_notice_authenticates_expires_and_is_no_switch_message() {
         let own = PrivateKey::from_bytes([3; 32]);
@@ -656,8 +637,7 @@ mod tests {
         let key = ProbeKey::path_switch(&own, &peer_secret.public_key()).expect("key");
         let theirs = ProbeKey::path_switch(&peer_secret, &own.public_key()).expect("key");
         let notice = RestartNotice {
-            restart: 0xdead_beef,
-            started_ago_ms: 1_500,
+            started_ms: 999_000,
         };
         let sealed = notice.seal(1_000_000, &key);
         assert_eq!(
@@ -670,7 +650,7 @@ mod tests {
             "too old"
         );
         let mut forged = sealed;
-        forged[4] ^= 1;
+        forged[15] ^= 1;
         assert_eq!(RestartNotice::open(&forged, &theirs, 1_000_000), None);
         assert_eq!(SwitchMessage::open(&sealed, &theirs, 1_000_000), None);
         let switch = SwitchMessage {
@@ -844,9 +824,6 @@ mod tests {
         padded[63] = 1;
         assert!(Through::verify_member(&padded, &pair_a, 1_000_700).is_none());
         assert!(Through::peek(&wire[..63]).is_none());
-        assert!(
-            WG_PORT_MESSAGES.contains(&THROUGH_PROBE) && WG_PORT_MESSAGES.contains(&THROUGH_REPLY)
-        );
     }
 
     #[test]

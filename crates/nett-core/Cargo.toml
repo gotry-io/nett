@@ -11,9 +11,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ml-kem.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-# Obfuscation keys are zeroized when dropped (hard rule 10)
+# Keys are zeroized when dropped (hard rule 10)
 zeroize.workspace = true
 
 [dev-dependencies]

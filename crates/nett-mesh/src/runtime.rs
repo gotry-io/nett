@@ -220,10 +220,14 @@ impl Runtime {
                             data,
                             at,
                         }) => {
-                            let out =
-                                worker
-                                    .engine
-                                    .on_packet(kind, from, &data, at, clock.now_ms());
+                            let out = worker.engine.on_packet(
+                                kind,
+                                from,
+                                &data,
+                                at,
+                                clock.now_ms(),
+                                &mut worker.events,
+                            );
                             worker.send_all(out);
                             tick_now = true;
                         }
@@ -270,7 +274,6 @@ impl Runtime {
                                 &message,
                                 Instant::now(),
                                 clock.now_ms(),
-                                &mut worker.events,
                             );
                             worker.send_all(out);
                             tick_now = true;

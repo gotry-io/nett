@@ -40,7 +40,7 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site path <machine> <machine>` | Choose the path between two machines, with `--direct` or `--relay <machine>`, `--transport udp\|obfs\|tls`, or both; `--auto` leaves it to measurement again (section 6.1) |
 | `nett site paths` | List the chosen paths |
 | `nett site device add <name>` | Add a device, which connects through the relay of the machine `--relay` names, and export its configuration, with `--dns <machine>` naming its DNS server; `nett site device remove <name>` revokes it (devices.md section 3) |
-| `nett site device peers <name>` | Print the peers of a device's configuration as they are now |
+| `nett site device peers <name>` | Print the peers of a device's configuration as they are now, with their preshared keys |
 | `nett site devices` | List devices |
 | `nett site allow` | Add an access rule (section 5.1) |
 | `nett site rules` | List access rules; `nett site rules remove <number>` deletes one |

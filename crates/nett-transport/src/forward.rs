@@ -48,6 +48,10 @@ const REOPEN_MAX: Duration = Duration::from_secs(60);
 /// Number of packets held before the connection is authenticated: they go to the connection's send
 /// queue, which keeps as many.
 const MAX_HELD: usize = SEND_QUEUE;
+/// How long a packet is worth holding: the mesh counts a probe as lost after 10 seconds and sends a
+/// key request anew, WireGuard its handshake after 5, and a relay takes no probe older than 30
+/// (design/mesh.md section 7.2).
+const HELD_FOR: Duration = Duration::from_secs(10);
 /// The queue of messages a connection hands to the forwarding task.
 const EVENT_QUEUE: usize = 256;
 /// A connection is replaced when nothing has come back on it for this long after a ping, or while it
@@ -286,7 +290,7 @@ async fn forward_tls(
     let mut connecting = false;
     let mut next_attempt = Instant::now();
     let mut failures = Failures::default();
-    let mut held: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut held = Held::default();
     // The mesh port that sent the probe: relay replies go back to it
     let mut probe_source: Option<SocketAddr> = None;
     let mut buf = vec![0u8; MAX_MESSAGE];
@@ -314,8 +318,8 @@ async fn forward_tls(
                         flush(l, &mut held);
                     }
                     _ => {
-                        hold(&mut held, data);
                         let now = Instant::now();
+                        held.push(data, now);
                         if link.is_none() && !connecting && now >= next_attempt {
                             connecting = true;
                             next_attempt = now + RECONNECT_DELAY;
@@ -345,9 +349,7 @@ async fn forward_tls(
                     // The first message is a held probe; the rest follow in arrival order. Without
                     // one the relay forwards nothing yet, so the mesh sends one now rather than at
                     // its next probe of this relay, which can be seconds away
-                    if let Some(i) = held.iter().position(|d| d.first() == Some(&RELAY_PROBE))
-                        && let Some(first) = held.remove(i)
-                    {
+                    if let Some(first) = held.take_probe(Instant::now()) {
                         l.tx.first(Out::Data(first));
                         l.authenticated = true;
                         flush(&l, &mut held);
@@ -384,15 +386,38 @@ async fn forward_tls(
     }
 }
 
-fn hold(held: &mut VecDeque<Vec<u8>>, data: Vec<u8>) {
-    if held.len() >= MAX_HELD {
-        held.pop_front();
+/// The packets waiting for a connection, in arrival order.
+#[derive(Default)]
+struct Held(VecDeque<(Instant, Vec<u8>)>);
+
+impl Held {
+    fn push(&mut self, data: Vec<u8>, now: Instant) {
+        self.expire(now);
+        if self.0.len() >= MAX_HELD {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, data));
     }
-    held.push_back(data);
+
+    /// The oldest relay probe still worth sending.
+    fn take_probe(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.expire(now);
+        let probe = self
+            .0
+            .iter()
+            .position(|(_, d)| d.first() == Some(&RELAY_PROBE))?;
+        self.0.remove(probe).map(|(_, data)| data)
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.0
+            .retain(|(at, _)| now.saturating_duration_since(*at) < HELD_FOR);
+    }
 }
 
-fn flush(link: &Link, held: &mut VecDeque<Vec<u8>>) {
-    for data in held.drain(..) {
+fn flush(link: &Link, held: &mut Held) {
+    held.expire(Instant::now());
+    for (_, data) in held.0.drain(..) {
         link.tx.push(Out::Data(data));
     }
 }
@@ -642,6 +667,24 @@ mod tests {
             tokio::time::sleep(KEEPALIVE).await;
             assert!(!carried.is_finished());
         }
+    }
+
+    /// What waited too long for a connection is dropped: a relay refuses an old probe, and with it the
+    /// connection it was to authenticate.
+    #[test]
+    fn a_packet_held_too_long_is_not_sent() {
+        let start = Instant::now();
+        let mut held = Held::default();
+        held.push(vec![RELAY_PROBE, 1], start);
+        held.push(vec![4, 2], start);
+        held.push(vec![RELAY_PROBE, 3], start + HELD_FOR / 2);
+        assert_eq!(
+            held.take_probe(start + HELD_FOR),
+            Some(vec![RELAY_PROBE, 3])
+        );
+        assert!(held.0.is_empty());
+        held.push(vec![RELAY_PROBE, 4], start);
+        assert_eq!(held.take_probe(start + HELD_FOR), None);
     }
 
     /// A slow line can take longer than the limit to make room for the next packet. It works all the

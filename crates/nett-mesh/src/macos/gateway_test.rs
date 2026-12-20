@@ -16,7 +16,8 @@ use crate::config::MeshPrefixes;
 use crate::dataplane::PeerSpec;
 use crate::engine::Engine;
 use crate::event::LogSink;
-use crate::key::PrivateKey;
+use crate::kex::{Exchange, Pair};
+use crate::key::{PresharedKey, PrivateKey};
 use crate::run::{Applier as _, Delivery};
 use crate::runtime::Runtime;
 use crate::testutil::{Mesh, node_id, validated};
@@ -254,6 +255,31 @@ fn lan_address() -> IpAddr {
     socket.local_addr().expect("local").ip().to_canonical()
 }
 
+/// The member's key exchange with the gateway, which answers once its desired state is in effect.
+fn agree(socket: &UdpSocket, mut exchange: Exchange, gateway: SocketAddr) -> PresharedKey {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut buf = [0u8; 2048];
+    while Instant::now() < deadline {
+        let pair = Pair {
+            path: gateway,
+            again: false,
+            active: true,
+            session: false,
+            heard: true,
+        };
+        let now_ms = nett_core::time::unix_ms(std::time::SystemTime::now());
+        if let Some(request) = exchange.poll(Instant::now(), now_ms, &pair) {
+            let _ = socket.send_to(&request, gateway);
+        }
+        if let Ok((n, _)) = socket.recv_from(&mut buf)
+            && let Some((agreed, _)) = exchange.on_response(&buf[..n], Instant::now())
+        {
+            return agreed.key;
+        }
+    }
+    panic!("the gateway answers no key request");
+}
+
 /// Requires root, as `macos_utun_smoke`.
 #[test]
 #[ignore = "needs root"]
@@ -316,6 +342,7 @@ fn a_mac_forwards_to_the_routes_it_advertises() {
 
     let [gateway_key, member_key] = keys;
     let gateway_public = gateway_key.public_key();
+    let exchange = Exchange::new(&member_key, &gateway_public).expect("exchange");
     let mut member = Member {
         plane: Plane::new(Gotatun::new(&member_key)),
         socket,
@@ -323,13 +350,6 @@ fn a_mac_forwards_to_the_routes_it_advertises() {
     };
     member.plane.set_local(vec![addresses(MEMBER).ipv4.into()]);
     let gateway_mesh = IpPrefix::host(addresses(GATEWAY).ipv4.into());
-    member.plane.sync_peers(&[PeerSpec {
-        public_key: gateway_public,
-        allowed_ips: vec![gateway_mesh, route],
-        endpoint: Some(wireguard),
-        persistent_keepalive: None,
-    }]);
-
     // The forwarder's runtime, on a thread of its own as in the daemon
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -358,6 +378,14 @@ fn a_mac_forwards_to_the_routes_it_advertises() {
         limits: Ok(crate::limits::Limits::default()),
         reply: None,
     });
+
+    member.plane.sync_peers(&[PeerSpec {
+        public_key: gateway_public,
+        preshared_key: agree(&member.socket, exchange, wireguard),
+        allowed_ips: vec![gateway_mesh, route],
+        endpoint: Some(wireguard),
+        persistent_keepalive: None,
+    }]);
 
     // TCP: the service sees the Mac's own address, and its answer reaches the member as from the
     // advertised address

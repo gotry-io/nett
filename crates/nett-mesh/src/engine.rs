@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
@@ -21,14 +21,15 @@ use nett_trust::keys::X25519PublicKey;
 use nett_trust::update::accept_update;
 
 use crate::access::{AccessRules, EdgeSpec, FilterSpec, IngressSpec};
-use crate::config::{Candidate, DesiredMesh, Reachability};
+use crate::config::{Candidate, DesiredMesh, DeviceRelayDoc, Reachability};
 use crate::dataplane::{
     DataPlane, INTERFACE_NAME, InterfaceAddress, InterfaceSpec, MESH_MTU, ObfsSpec, PeerSpec,
 };
 use crate::devices::{Device, Devices};
 use crate::event::{Event, EventSink};
 use crate::helper::{AssignedMember, RelayAssignment};
-use crate::key::PrivateKey;
+use crate::kex::SESSION_LIFE;
+use crate::key::{PresharedKey, PrivateKey};
 use crate::limits::Limits;
 use crate::loopback::LoopbackPorts;
 use crate::members::{MemberSet, OwnPolicy};
@@ -52,11 +53,6 @@ const STATS_INTERVAL: Duration = Duration::from_millis(100);
 /// A machine tells its peers that it restarted at most this long after its mesh started: later, the
 /// probes have recovered every pair (design/mesh.md section 8.4).
 const RESTART_NOTICE_WITHIN: Duration = Duration::from_secs(60);
-/// Allowed for a restart notice's trip through the Hub: the peer's start is taken this much earlier,
-/// so a session made since, which the userspace data plane dates up to a timer tick early, is never
-/// handshaken again, and one made less than this long before the restart, which is rare, is left to
-/// the probes.
-const RESTART_NOTICE_TRANSIT_MS: u64 = 1_000;
 /// After a data plane update fails, the desired state in effect is applied again after this long,
 /// then after twice as long each time, up to [`RETRY_MAX`] (design/mesh.md section 15).
 pub(crate) const RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -119,6 +115,14 @@ pub struct Engine<D> {
     hub: bool,
     reachability: Reachability,
     prober: Option<Prober>,
+    /// The preshared key with each member, from the key exchanges (design/mesh.md section 4.3); a
+    /// member without one is no WireGuard peer.
+    keys: HashMap<X25519PublicKey, PresharedKey>,
+    /// The filter for the members known now is in place, so a member that gets its key becomes a
+    /// peer at once (hard rule 6).
+    admits_peers: bool,
+    /// The relays the devices linked with this machine use.
+    device_relays: Vec<DeviceRelayDoc>,
     /// Peers already configured on the data plane: the side that follows through roaming sets the endpoint
     /// only when adding a peer, and afterwards leaves it to WireGuard's roaming.
     configured: HashSet<X25519PublicKey>,
@@ -214,6 +218,9 @@ impl<D: DataPlane> Engine<D> {
             hub: false,
             reachability: Reachability::Public,
             prober: None,
+            keys: HashMap::new(),
+            admits_peers: false,
+            device_relays: Vec::new(),
             configured: HashSet::new(),
             traffic: HashMap::new(),
             rehandshaked_at: HashMap::new(),
@@ -472,7 +479,7 @@ impl<D: DataPlane> Engine<D> {
         self.limits = limits;
         // Without a filter there is no peer either, and the next desired state installs both
         if self.filter.is_some() && !self.install_filter(events) {
-            self.sync_peers(Vec::new(), events);
+            self.remove_peers(events);
         }
     }
 
@@ -660,6 +667,7 @@ impl<D: DataPlane> Engine<D> {
         now: Option<Timestamp>,
         events: &mut impl EventSink,
     ) {
+        self.admits_peers = false;
         self.names = desired.names.clone();
         self.aliases = desired.aliases.clone();
         self.tls_relays = desired
@@ -704,10 +712,11 @@ impl<D: DataPlane> Engine<D> {
             });
             // This machine has been revoked: no communication with any peer
             if self.interface.is_some() {
-                self.sync_peers(Vec::new(), events);
+                self.remove_peers(events);
                 self.sync_routes(Vec::new(), events);
             }
             self.prober = None;
+            self.keys.clear();
             return;
         };
 
@@ -724,6 +733,10 @@ impl<D: DataPlane> Engine<D> {
                         spec,
                         listen_port: state.listen_port,
                     });
+                    // Connections in progress continue with the keys WireGuard still has
+                    for (peer, key) in state.preshared_keys {
+                        self.keys.entry(peer).or_insert(key);
+                    }
                 }
                 Ok(state) => {
                     events.emit(Event::DataPlaneFailed {
@@ -749,7 +762,7 @@ impl<D: DataPlane> Engine<D> {
         self.update_relay(desired, events);
         if !self.apply_access(desired, edge, events) {
             // Access control cannot be installed: no communication with any peer
-            self.sync_peers(Vec::new(), events);
+            self.remove_peers(events);
             return;
         }
         self.apply_ingress(events);
@@ -781,6 +794,15 @@ impl<D: DataPlane> Engine<D> {
             },
         );
         prober.monitor_device_relays(&desired.device_relays);
+        let members = self.members.members();
+        self.keys
+            .retain(|key, _| members.values().any(|m| m.mesh_public_key == *key));
+        for m in members.values() {
+            if self.keys.contains_key(&m.mesh_public_key) {
+                prober.resume_key(&m.node_id, Instant::now());
+            }
+        }
+        self.device_relays.clone_from(&desired.device_relays);
         // A transport's loopback port nobody uses is guarded, TLS and obfuscated UDP alike
         let peer_obfs = desired.peer_obfs_endpoints().values().filter(|_| !inline);
         self.tls_endpoints = desired
@@ -790,41 +812,126 @@ impl<D: DataPlane> Engine<D> {
             .chain(peer_obfs)
             .copied()
             .collect();
-        // A member without a connection is no peer: a peer kept past its connection would keep the
-        // endpoint WireGuard learned, and a `dial-only` side would keep sending it keepalives
+        self.admits_peers = true;
+        self.sync_peers(events);
+        self.update_routes(Instant::now(), events);
+        self.guard_idle_tls(events);
+    }
+
+    /// The WireGuard peers: the members this machine has a path to and a key with, and the devices linked
+    /// with it. A member without a path is none: a peer kept past its path would keep the endpoint
+    /// WireGuard learned, and a `dial-only` side would keep sending it keepalives.
+    fn peer_specs(&self) -> Vec<PeerSpec> {
+        let Some(prober) = self.prober.as_ref() else {
+            return Vec::new();
+        };
         let mut peers: Vec<PeerSpec> = self
             .members
             .members()
             .values()
-            .filter(|m| m.node_id != self.node_id && desired.paths.contains_key(&m.node_id))
-            .map(|m| {
-                // The side with path selection state always writes the intended endpoint; the side that follows through
-                // roaming writes it only when adding a peer
+            .filter(|m| m.node_id != self.node_id && prober.is_linked(&m.node_id))
+            .filter_map(|m| {
+                // The side with path selection state always writes the intended endpoint; the side that
+                // follows through roaming writes it only when adding a peer
                 let endpoint = prober.desired_endpoint(&m.node_id).or_else(|| {
                     (!self.configured.contains(&m.mesh_public_key))
                         .then(|| prober.endpoint(&m.node_id))
                         .flatten()
                 });
-                peer_spec(
-                    m,
-                    self.routes.of(&m.node_id),
-                    desired.reachability,
-                    endpoint,
-                )
+                self.member_peer(m, endpoint)
             })
             .collect();
-        peers.extend(self.devices.linked().map(|d| {
+        peers.extend(self.devices.linked().filter_map(|d| {
             // Where a `dial-only` machine reaches the device before its first handshake; from then
             // on WireGuard's roaming keeps the relay's address
-            let relay = desired
+            let relay = self
                 .device_relays
                 .iter()
                 .find(|r| r.relay == d.relay && !self.configured.contains(&d.public_key));
             device_peer(d, relay.map(|r| r.endpoint))
         }));
-        self.sync_peers(peers, events);
-        self.update_routes(Instant::now(), events);
+        peers
+    }
+
+    /// `None` while there is no key with the member.
+    fn member_peer(&self, member: &Member, endpoint: Option<SocketAddr>) -> Option<PeerSpec> {
+        let key = self.keys.get(&member.mesh_public_key)?;
+        Some(peer_spec(
+            member,
+            key.clone(),
+            self.routes.of(&member.node_id),
+            self.reachability,
+            endpoint,
+        ))
+    }
+
+    /// Gives the data plane the keys just agreed (design/mesh.md section 4.3), before the response
+    /// that tells the peer of them is sent. When a pair starts, the end that asked starts the handshake:
+    /// the other has the key by then, and two handshakes started at once cancel each other.
+    fn install_keys(&mut self, now_ms: u64, events: &mut impl EventSink) {
+        let agreed = self
+            .prober
+            .as_mut()
+            .map(Prober::take_agreed)
+            .unwrap_or_default();
+        if agreed.is_empty() {
+            return;
+        }
+        for a in &agreed {
+            self.keys.insert(a.public_key, a.key.clone());
+        }
+        // Until the filter is in place they wait; applying the desired state then takes them
+        if !self.admits_peers {
+            return;
+        }
+        // A pair may start on a transport's loopback port that was idle until now
         self.guard_idle_tls(events);
+        let mut started = Vec::new();
+        let mut sync = false;
+        for a in agreed {
+            if !a.start.is_some_and(|s| s.asked) {
+                sync = true;
+            } else if let Some(peer) = self.members.get(&a.peer).and_then(|m| {
+                let endpoint = self.prober.as_ref().and_then(|p| p.endpoint(&a.peer));
+                self.member_peer(m, endpoint)
+            }) {
+                match self.dataplane.handshake_now(&peer) {
+                    Ok(()) => {
+                        self.configured.insert(peer.public_key);
+                    }
+                    Err(e) => {
+                        events.emit(Event::DataPlaneFailed {
+                            reason: e.to_string(),
+                        });
+                        // Every peer is written again with the others
+                        sync = true;
+                    }
+                }
+            }
+            if let Some(start) = a.start {
+                self.rehandshaked_at.insert(a.public_key, now_ms);
+                started.push((a.peer, start));
+            }
+        }
+        if sync {
+            self.sync_peers(events);
+        }
+        for (node_id, start) in started {
+            let route = self.prober.as_ref().and_then(|p| p.route(&node_id));
+            let Some(path) = route.map(|r| route_label(&r)) else {
+                continue;
+            };
+            events.emit(if start.restarted {
+                Event::PathSwitched {
+                    node_id,
+                    to: path,
+                    reason: SwitchReason::PeerRestarted,
+                    rehandshake: true,
+                }
+            } else {
+                Event::KeyAgreed { node_id, path }
+            });
+        }
     }
 
     /// When this machine advertises prefixes, installs the smart gateway forwarding rules (design/mesh.md
@@ -1137,90 +1244,43 @@ impl<D: DataPlane> Engine<D> {
     }
 
     /// A switch message or a restart notice from a peer, relayed through the Hub (design/mesh.md
-    /// section 8.4). A peer that restarted lost its sessions: a session with it from before it
-    /// started, placed on this machine's clock by how long before its notice it started, is
-    /// handshaken again at once, by the decider on the path the pair is on and by a follower where
-    /// WireGuard has the peer. The data plane decides whether the session is that old, as the peer
-    /// handshakes by itself as soon as it sends again.
+    /// section 8.4).
     pub fn on_hub_message(
         &mut self,
         peer: &NodeId,
         data: &[u8],
         at: Instant,
         now_ms: u64,
-        events: &mut impl EventSink,
     ) -> Vec<Outgoing> {
-        let Some(prober) = self.prober.as_mut() else {
-            return Vec::new();
-        };
-        let out = prober.on_hub_message(peer, data, at, now_ms);
-        for (id, started_ago_ms) in prober.take_restarted() {
-            let Some(member) = self.members.get(&id) else {
-                continue;
-            };
-            // The notice took a while through the Hub: the start is taken that much earlier
-            let started_ms = now_ms
-                .saturating_sub(u64::from(started_ago_ms))
-                .saturating_sub(RESTART_NOTICE_TRANSIT_MS);
-            let path = prober.decided_path(&id);
-            let spec = peer_spec(
-                member,
-                self.routes.of(&id),
-                self.reachability,
-                path.map(|p| p.endpoint()),
-            );
-            let started = UNIX_EPOCH + Duration::from_millis(started_ms);
-            match self.dataplane.rehandshake_restarted(&spec, started) {
-                Ok(Some(endpoint)) => {
-                    self.rehandshaked_at.insert(spec.public_key, now_ms);
-                    prober.handshaking_again(&id, at);
-                    let to = path.unwrap_or_else(|| prober.route_to(&id, endpoint));
-                    events.emit(Event::PathSwitched {
-                        node_id: id,
-                        to: route_label(&to),
-                        reason: SwitchReason::PeerRestarted,
-                        rehandshake: true,
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => events.emit(Event::DataPlaneFailed {
-                    reason: e.to_string(),
-                }),
-            }
+        match self.prober.as_mut() {
+            Some(prober) => prober.on_hub_message(peer, data, at, now_ms),
+            None => Vec::new(),
         }
-        out
     }
 
-    /// Once nett-node reports the Hub session up, within [`RESTART_NOTICE_WITHIN`] of the start,
-    /// tells each peer that WireGuard shows no handshake with since the start that this machine
-    /// restarted (section 8.4): kernel WireGuard keeps its sessions across a restart, the userspace
-    /// data plane does not.
+    /// Once nett-node reports the Hub session up, within [`RESTART_NOTICE_WITHIN`] of the start, tells
+    /// each peer this machine has no key with yet that it restarted (section 8.4): the peer then asks
+    /// for one on a path that works from there. Kernel WireGuard keeps its keys across a restart of
+    /// the mesh; the userspace data plane, and every machine that rebooted, has none.
     fn tell_restart(&mut self, now: Instant, now_ms: u64) -> Vec<Outgoing> {
         let started = *self.started.get_or_insert(now);
         if self.restart_told {
             return Vec::new();
         }
-        if now.saturating_duration_since(started) >= RESTART_NOTICE_WITHIN {
+        let age = now.saturating_duration_since(started);
+        if age >= RESTART_NOTICE_WITHIN {
             self.restart_told = true;
             return Vec::new();
         }
         let Some(prober) = self.prober.as_ref() else {
             return Vec::new();
         };
-        if !self.hub || self.last_stats.is_none() {
+        if !self.hub {
             return Vec::new();
         }
         self.restart_told = true;
-        let fresh: Vec<NodeId> = prober
-            .peer_ids()
-            .filter(|(_, key)| {
-                self.traffic
-                    .get(*key)
-                    .is_some_and(|t| t.last_handshake.is_none())
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        prober.restart_notices(&fresh, now_ms, now.saturating_duration_since(started))
+        let started_ms = now_ms.saturating_sub(u64::try_from(age.as_millis()).unwrap_or(0));
+        prober.restart_notices(&prober.without_key(), started_ms, now_ms)
     }
 
     /// TLS loopback ports that no peer is using: drops packets entering the WireGuard port from them
@@ -1261,8 +1321,18 @@ impl<D: DataPlane> Engine<D> {
         }
     }
 
-    fn sync_peers(&mut self, peers: Vec<PeerSpec>, events: &mut impl EventSink) {
-        match self.dataplane.sync_peers(&peers) {
+    /// Access control is not in place, or this machine is not admitted: no communication with any peer.
+    fn remove_peers(&mut self, events: &mut impl EventSink) {
+        self.admits_peers = false;
+        self.write_peers(&[], events);
+    }
+
+    fn sync_peers(&mut self, events: &mut impl EventSink) {
+        self.write_peers(&self.peer_specs(), events);
+    }
+
+    fn write_peers(&mut self, peers: &[PeerSpec], events: &mut impl EventSink) {
+        match self.dataplane.sync_peers(peers) {
             Ok(()) => {
                 events.emit(Event::PeersApplied { peers: peers.len() });
                 self.configured = peers.iter().map(|p| p.public_key).collect();
@@ -1372,15 +1442,14 @@ impl<D: DataPlane> Engine<D> {
     /// another switch only moves its endpoint.
     fn carry_out(&mut self, switches: Vec<Switch>, now_ms: u64, events: &mut impl EventSink) {
         for switch in switches {
+            // Without a key there is no peer to move: it is added where the path layer is by then
+            if !self.keys.contains_key(&switch.public_key) {
+                continue;
+            }
             let result = if switch.rehandshake {
-                match self.members.get(&switch.peer) {
-                    Some(member) => {
-                        let spec = peer_spec(
-                            member,
-                            self.routes.of(&switch.peer),
-                            self.reachability,
-                            Some(switch.to.endpoint()),
-                        );
+                let member = self.members.get(&switch.peer);
+                match member.and_then(|m| self.member_peer(m, Some(switch.to.endpoint()))) {
+                    Some(spec) => {
                         let result = self.dataplane.rehandshake(&spec);
                         if result.is_ok() {
                             self.rehandshaked_at.insert(switch.public_key, now_ms);
@@ -1465,6 +1534,13 @@ impl<D: DataPlane> Engine<D> {
             traffic.endpoint = stat.endpoint;
             traffic.obfs = stat.port == crate::dataplane::UdpPort::Obfs;
             traffic.last_handshake = stat.last_handshake;
+            // A handshake the clock puts ahead is as fresh
+            let session = stat.last_handshake.is_some_and(|t| {
+                SystemTime::now()
+                    .duration_since(t)
+                    .map_or(true, |age| age < SESSION_LIFE)
+            });
+            prober.on_wireguard(id, stat.endpoint, stat.port, session, now);
             prober.on_bytes(id, now, stat.rx_bytes.saturating_add(stat.tx_bytes));
             if before != Some(bytes) {
                 prober.mark_active(id, now);
@@ -1591,10 +1667,13 @@ impl<D: DataPlane> Engine<D> {
                 let ever_received = last_rx.is_some()
                     || traffic.is_some_and(|t| t.rx_bytes > 0 || t.last_handshake.is_some());
                 let linked = view.as_ref().is_some_and(|v| v.linked);
+                let key = view.as_ref().map(|v| v.key).unwrap_or_default();
                 let state = if recent(last_rx) {
                     PeerState::Connected
                 } else if !linked {
                     PeerState::NoPath
+                } else if key.agreed_at.is_none() {
+                    PeerState::Connecting
                 } else if recent(traffic.and_then(|t| t.last_tx)) {
                     if ever_received {
                         PeerState::Unreachable
@@ -1663,6 +1742,10 @@ impl<D: DataPlane> Engine<D> {
                     last_handshake: traffic
                         .and_then(|t| t.last_handshake)
                         .map(status::timestamp),
+                    key_agreed: key
+                        .agreed_at
+                        .filter(|_| linked)
+                        .map(|t| status::wall_time(now, wall, t)),
                     last_received: last_rx.map(|t| status::wall_time(now, wall, t)),
                     rx_bytes: traffic.map_or(0, |t| t.rx_bytes),
                     tx_bytes: traffic.map_or(0, |t| t.tx_bytes),
@@ -1735,9 +1818,37 @@ impl<D: DataPlane> Engine<D> {
                 access_rules_version: self.access.version(),
             },
             peers,
-            problems: Vec::new(),
+            problems: self.key_problems(now, wall),
             events: Vec::new(),
         }
+    }
+
+    /// The peers that are heard and answer no key request (design/mesh.md section 4.3).
+    fn key_problems(&self, now: Instant, wall: SystemTime) -> Vec<status::Problem> {
+        let Some(prober) = self.prober.as_ref() else {
+            return Vec::new();
+        };
+        prober
+            .peer_ids()
+            .filter_map(|(id, _)| {
+                let key = prober.peer_view(id, now)?.key;
+                Some(status::Problem {
+                    kind: status::ProblemKind::KeyExchange,
+                    node: Some(NodeRef {
+                        id: id.clone(),
+                        name: self.names.get(id).cloned(),
+                    }),
+                    at: status::wall_time(now, wall, key.failing_since?),
+                    reason: match key.agreed_at {
+                        Some(_) => {
+                            "it answers probes and no key request; its last key stays in use"
+                        }
+                        None => "it answers probes and no key request, so there is no connection",
+                    }
+                    .to_owned(),
+                })
+            })
+            .collect()
     }
 
     /// The address shown in local status: a relay reached through a transport shows its TLS or
@@ -1752,7 +1863,8 @@ impl<D: DataPlane> Engine<D> {
         }
     }
 
-    /// Handles a received probe message and returns the reply to send.
+    /// Handles one of the mesh's messages and returns the reply to send. A key it agreed on is in the
+    /// data plane when this returns.
     pub(crate) fn on_packet(
         &mut self,
         kind: Incoming,
@@ -1760,11 +1872,14 @@ impl<D: DataPlane> Engine<D> {
         data: &[u8],
         at: Instant,
         now_ms: u64,
+        events: &mut impl EventSink,
     ) -> Vec<Outgoing> {
-        match self.prober.as_mut() {
-            Some(prober) => prober.on_packet(kind, from, data, at, now_ms),
-            None => Vec::new(),
-        }
+        let Some(prober) = self.prober.as_mut() else {
+            return Vec::new();
+        };
+        let out = prober.on_packet(kind, from, data, at, now_ms);
+        self.install_keys(now_ms, events);
+        out
     }
 }
 
@@ -1825,6 +1940,7 @@ fn handshake_since(last_handshake: Option<SystemTime>, rehandshaked_ms: Option<u
 
 fn peer_spec(
     member: &Member,
+    preshared_key: PresharedKey,
     routes: &[IpPrefix],
     own: Reachability,
     endpoint: Option<SocketAddr>,
@@ -1834,6 +1950,7 @@ fn peer_spec(
     let edge = member.edge.iter().map(|e| e.addresses);
     PeerSpec {
         public_key: member.mesh_public_key,
+        preshared_key,
         allowed_ips: std::iter::once(member.addresses)
             .chain(edge)
             .flat_map(|a| [IpAddr::V4(a.ipv4), IpAddr::V6(a.ipv6)])
@@ -1847,19 +1964,21 @@ fn peer_spec(
 
 /// A device linked with this machine (design/devices.md section 6): WireGuard keeps the address its
 /// packets come from; it is not a member, so it gets no keepalive and the path layer leaves it alone.
-fn device_peer(device: &Device, endpoint: Option<SocketAddr>) -> PeerSpec {
-    PeerSpec {
+fn device_peer(device: &Device, endpoint: Option<SocketAddr>) -> Option<PeerSpec> {
+    Some(PeerSpec {
         public_key: device.public_key,
+        preshared_key: device.preshared_key.clone()?,
         allowed_ips: device.addrs().into_iter().map(IpPrefix::host).collect(),
         endpoint,
         persistent_keepalive: None,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::VecSink;
+    use crate::kex::Exchange;
     use crate::store::MemoryBackend;
     use crate::testutil::{
         FAKE_AUTO_PORT, FakeDataPlane, Mesh, allow, mesh_key, node_id, validated,
@@ -3080,6 +3199,7 @@ mod tests {
 
     #[test]
     fn only_a_handshake_after_the_rehandshake_confirms_it() {
+        use std::time::UNIX_EPOCH;
         let at = |ms: u64| Some(UNIX_EPOCH + Duration::from_millis(ms));
         // No handshake yet after re-joining
         assert!(!handshake_since(None, Some(1_000)));
@@ -3090,11 +3210,11 @@ mod tests {
         assert!(handshake_since(at(1_030), Some(1_000)));
     }
 
-    /// Once nett-node has the Hub session, a machine that just started tells the peers WireGuard has
-    /// no handshake with that it restarted, once; a peer whose session kernel WireGuard kept is not
-    /// told, and nothing is sent once the first minute has passed (design/mesh.md section 8.4).
+    /// Once nett-node has the Hub session, a machine that just started tells the peers it has no key
+    /// with that it restarted, once; a peer whose key kernel WireGuard kept is not told, and nothing
+    /// is sent once the first minute has passed (design/mesh.md section 8.4).
     #[test]
-    fn a_machine_that_started_tells_the_peers_it_has_no_session_with() {
+    fn a_machine_that_started_tells_the_peers_it_has_no_key_with() {
         let mesh = Mesh::new(&[1, 2, 3]);
         let doc = mesh.desired(
             1,
@@ -3107,12 +3227,11 @@ mod tests {
         let told = |late: Duration| {
             let mut e = engine(1);
             let mut events = VecSink::default();
+            // Kernel WireGuard kept the key with 3 across the restart
+            e.dataplane.kept_keys.retain(|(k, _)| *k == mesh_key(3));
             e.apply(&validated(doc.clone()), &mut events)
                 .expect("accepted");
-            // Kernel WireGuard kept the session with 3 across the restart
-            e.dataplane
-                .handshakes
-                .insert(mesh_key(3), SystemTime::now() - Duration::from_secs(60));
+            assert_eq!(peer_keys(&e), [3]);
             let start = Instant::now();
             let hub = |out: Vec<Outgoing>| -> Vec<NodeId> {
                 out.into_iter()
@@ -3134,87 +3253,204 @@ mod tests {
             )));
             sent
         };
-        assert_eq!(told(Duration::from_secs(2)), [node_id(2)]);
+        assert_eq!(told(Duration::from_millis(300)), [node_id(2)]);
         assert!(told(RESTART_NOTICE_WITHIN).is_empty());
     }
 
-    /// A peer that says it restarted lost its sessions: a session older than the notice is
-    /// handshaken again once per restart, by the decider on the path it is on and by a follower on the
-    /// endpoint WireGuard has, and a session made since is left alone (design/mesh.md section 8.4).
+    /// A peer that says it restarted is asked for a new key at once, once per restart
+    /// (design/mesh.md section 8.4).
     #[test]
-    fn a_peer_that_restarted_is_handshaken_again() {
+    fn a_peer_that_restarted_is_asked_for_a_key() {
         let mesh = Mesh::new(&[1, 2]);
-        let wireguard: SocketAddr = "198.51.100.2:41820".parse().expect("addr");
-        let handshaken_again = |decides: bool| {
-            let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
-            if !decides {
-                // The dial-only end decides
-                doc.reachability = Reachability::Public;
-                doc.paths[0].peer_reachability = Reachability::DialOnly;
-            }
-            let mut e = engine(1);
-            let mut events = VecSink::default();
-            e.apply(&validated(doc), &mut events).expect("accepted");
-            e.dataplane
-                .set_endpoint(&mesh_key(2), wireguard)
-                .expect("endpoint");
-            let now_ms = 1_800_000_000_000u64;
-            e.dataplane.handshakes.insert(
-                mesh_key(2),
-                UNIX_EPOCH + Duration::from_millis(now_ms - 30_000),
-            );
-            let start = Instant::now();
-            e.tick(start, now_ms, &mut events);
-            // The pair's key is the same at both ends
-            let key =
-                crate::probe::ProbeKey::path_switch(&PrivateKey::from_bytes([1; 32]), &mesh_key(2))
-                    .expect("key");
-            let notice = |restart: u32, sent_ms: u64, started_ago_ms: u32| {
-                crate::probe::RestartNotice {
-                    restart,
-                    started_ago_ms,
-                }
-                .seal(sent_ms, &key)
-                .to_vec()
-            };
-            e.on_hub_message(
-                &node_id(2),
-                &notice(7, now_ms, 1_000),
-                start,
-                now_ms,
+        let mut e = engine(1);
+        let mut events = VecSink::default();
+        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
+        // The peer decides, so this end asks for nothing by itself
+        doc.reachability = Reachability::Public;
+        doc.paths[0].peer_reachability = Reachability::DialOnly;
+        e.apply(&validated(doc), &mut events).expect("accepted");
+        let now_ms = 1_800_000_000_000u64;
+        let start = Instant::now();
+        let mut asked = |e: &mut Engine<FakeDataPlane>, after: u64| {
+            e.tick(
+                start + Duration::from_millis(after),
+                now_ms + after,
                 &mut events,
-            );
-            // The same restart once more: handled already
-            e.on_hub_message(
-                &node_id(2),
-                &notice(7, now_ms, 1_000),
-                start,
-                now_ms,
-                &mut events,
-            );
-            // A later restart 2 seconds before its notice, with a session made since: the peer
-            // handshook as soon as it sent again, before its notice went out, and after the
-            // statistics were last read
-            e.dataplane.handshakes.insert(
-                mesh_key(2),
-                UNIX_EPOCH + Duration::from_millis(now_ms + 700),
-            );
-            e.on_hub_message(
-                &node_id(2),
-                &notice(8, now_ms + 1_000, 2_000),
-                start,
-                now_ms + 1_000,
-                &mut events,
-            );
-            e.dataplane
-                .rehandshakes
-                .iter()
-                .map(|p| p.endpoint)
-                .collect::<Vec<_>>()
+            )
+            .iter()
+            .filter(|o| matches!(o, Outgoing::WgPort { data, .. } if data[0] == crate::kex::KEY_REQUEST))
+            .count()
         };
-        let path: SocketAddr = "192.0.2.2:41820".parse().expect("addr");
-        assert_eq!(handshaken_again(true), [Some(path)]);
-        assert_eq!(handshaken_again(false), [Some(wireguard)]);
+        assert_eq!(asked(&mut e, 0), 0);
+        // The pair's key is the same at both ends
+        let key =
+            crate::probe::ProbeKey::path_switch(&PrivateKey::from_bytes([1; 32]), &mesh_key(2))
+                .expect("key");
+        let notice = |started_ms: u64| {
+            crate::probe::RestartNotice { started_ms }
+                .seal(now_ms, &key)
+                .to_vec()
+        };
+        e.on_hub_message(&node_id(2), &notice(7), start, now_ms);
+        assert_eq!(asked(&mut e, 100), 1);
+        // The same restart once more: handled already, so the request waits for its retry
+        e.on_hub_message(&node_id(2), &notice(7), start, now_ms);
+        assert_eq!(asked(&mut e, 200), 0);
+        e.on_hub_message(&node_id(2), &notice(8), start, now_ms);
+        assert_eq!(asked(&mut e, 300), 1);
+    }
+
+    /// Member 2 with a key pair of its own, as the other end of the exchange.
+    struct Other {
+        mesh: Mesh,
+        private: PrivateKey,
+        exchange: Exchange,
+    }
+
+    impl Other {
+        fn new() -> Self {
+            let private = PrivateKey::from_bytes([2; 32]);
+            let own = PrivateKey::from_bytes([1; 32]);
+            Self {
+                mesh: Mesh::new(&[1, 2]),
+                exchange: Exchange::new(&private, &own.public_key()).expect("exchange"),
+                private,
+            }
+        }
+
+        fn key(&self) -> X25519PublicKey {
+            self.private.public_key()
+        }
+
+        fn at() -> SocketAddr {
+            "192.0.2.2:41820".parse().expect("addr")
+        }
+
+        /// The engine of member 1, whose WireGuard has no key from before, with this state for it.
+        fn engine(&self) -> (Engine<FakeDataPlane>, crate::config::DesiredMeshDoc) {
+            let own = PrivateKey::from_bytes([1; 32]);
+            let material = |n, key| self.mesh.material_for(self.mesh.policy(n, 1), key);
+            let doc = self.mesh.desired(
+                1,
+                vec![material(1, own.public_key()), material(2, self.key())],
+            );
+            let mut dataplane = FakeDataPlane::new(own.public_key());
+            dataplane.kept_keys.clear();
+            (Engine::new(node_id(1), own, dataplane), doc)
+        }
+
+        fn request(&mut self, now: Instant) -> Vec<u8> {
+            let pair = crate::kex::Pair {
+                path: Self::at(),
+                again: false,
+                active: true,
+                session: false,
+                heard: true,
+            };
+            self.exchange.poll(now, 1_000, &pair).expect("a request")
+        }
+    }
+
+    /// The data plane has the key before the response goes out, and the end that asked starts the
+    /// handshake (design/mesh.md section 4.3).
+    #[test]
+    fn a_member_is_a_peer_once_there_is_a_key_with_it() {
+        let mut other = Other::new();
+        let (mut e, doc) = other.engine();
+        let mut events = VecSink::default();
+        e.apply(&validated(doc), &mut events).expect("accepted");
+        assert_eq!(e.dataplane.peers.as_deref(), Some(&[][..]));
+        let now = Instant::now();
+        let state = |e: &Engine<FakeDataPlane>| e.status(now, SystemTime::now(), Timestamp::now());
+        let peer = state(&e).peers.remove(0);
+        assert_eq!((peer.state, peer.key_agreed), (PeerState::Connecting, None));
+
+        // The peer asks
+        let request = other.request(now);
+        let out = e.on_packet(Incoming::WgPort, Other::at(), &request, now, 1, &mut events);
+        let [Outgoing::WgPort { to, data }] = &out[..] else {
+            panic!("{out:?}");
+        };
+        assert_eq!(*to, Other::at());
+        let (agreed, _) = other.exchange.on_response(data, now).expect("a key");
+        let peers = e.dataplane.peers.clone().expect("peers");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            (&peers[0].preshared_key, peers[0].endpoint),
+            (&agreed.key, Some(Other::at()))
+        );
+        assert!(
+            e.dataplane.handshakes_started.is_empty(),
+            "the peer starts it"
+        );
+        assert!(events.0.contains(&Event::KeyAgreed {
+            node_id: node_id(2),
+            path: "direct 192.0.2.2:41820".into(),
+        }));
+        assert!(state(&e).peers[0].key_agreed.is_some());
+
+        // This machine asks: it decides the path, so it renews
+        let mut other = Other::new();
+        let (mut e, doc) = other.engine();
+        e.apply(&validated(doc), &mut events).expect("accepted");
+        let request = e
+            .tick(now, 1_000, &mut events)
+            .into_iter()
+            .find_map(|o| match o {
+                Outgoing::WgPort { data, .. } if data[0] == crate::kex::KEY_REQUEST => Some(data),
+                _ => None,
+            })
+            .expect("a request");
+        let (response, agreed) = other
+            .exchange
+            .on_request(&request, now, 1_000)
+            .expect("answered");
+        let out = e.on_packet(
+            Incoming::WgPort,
+            Other::at(),
+            &response,
+            now,
+            1_000,
+            &mut events,
+        );
+        assert!(out.is_empty());
+        let [peer] = &e.dataplane.handshakes_started[..] else {
+            panic!("this end starts the handshake");
+        };
+        assert_eq!(Some(&peer.preshared_key), agreed.as_ref().map(|a| &a.key));
+        assert_eq!(peer.endpoint, Some(Other::at()));
+    }
+
+    /// Without the filter in place, a key agreed makes no peer (hard rule 6); it does once the filter
+    /// is.
+    #[test]
+    fn a_key_makes_no_peer_before_the_filter_is_in_place() {
+        let mut other = Other::new();
+        let (mut e, doc) = other.engine();
+        let mut events = VecSink::default();
+        e.apply(&validated(doc.clone()), &mut events)
+            .expect("accepted");
+        e.dataplane.fail_filter = Some(true);
+        let mut narrower = doc;
+        narrower.access_rules = Some(
+            other.mesh.sign(
+                &other
+                    .mesh
+                    .rules_doc(1, vec![allow("100.88.0.2/32", "100.88.0.1/32")]),
+            ),
+        );
+        e.apply(&validated(narrower), &mut events)
+            .expect("accepted");
+        let now = Instant::now();
+        let request = other.request(now);
+        let out = e.on_packet(Incoming::WgPort, Other::at(), &request, now, 1, &mut events);
+        assert_eq!(out.len(), 1);
+        assert_eq!(e.dataplane.peers.as_deref(), Some(&[][..]));
+        assert!(e.dataplane.handshakes_started.is_empty());
+
+        e.dataplane.fail_filter = None;
+        e.tick(Instant::now() + RETRY_FIRST * 2, 2_000, &mut events);
+        assert_eq!(e.dataplane.peers.as_ref().map(Vec::len), Some(1));
     }
 
     /// The transports' loopback ports are handed to be opened when the desired state is applied,
@@ -3307,8 +3543,16 @@ mod tests {
         );
         let from = SocketAddr::from(([127, 0, 0, 1], crate::config::TLS_LOOPBACK_BASE));
         let answered = |e: &mut Engine<FakeDataPlane>| {
-            !e.on_packet(Incoming::WgPort, from, &through, Instant::now(), now_ms)
-                .is_empty()
+            let sink = &mut VecSink::default();
+            !e.on_packet(
+                Incoming::WgPort,
+                from,
+                &through,
+                Instant::now(),
+                now_ms,
+                sink,
+            )
+            .is_empty()
         };
         assert!(!answered(&mut e));
         let direct_port = SocketAddr::from(([192, 0, 2, 2], 41820));
@@ -3318,7 +3562,8 @@ mod tests {
                 direct_port,
                 &through,
                 Instant::now(),
-                now_ms
+                now_ms,
+                &mut events,
             )
             .is_empty()
         );
@@ -3772,6 +4017,8 @@ mod tests {
             let added = with_list(added, anchors(&mesh, 2, Some(&laptop)), |p| {
                 mesh.recovery.sign(p).expect("sign")
             });
+            e.keys
+                .insert(mesh_key(3), PresharedKey::from_bytes([3; 32]));
             e.apply(&validated(added.clone()), &mut VecSink::default())
                 .expect("the laptop's list");
             assert_eq!(peer_keys(&e), vec![2, 3]);

@@ -814,7 +814,7 @@ jobs:
               Scenario 39 on the userspace data plane with its own filter, as on DSM and macOS | limits --userspace web --topology crates/nett-lab/topologies/limits.toml
               Scenario 31: a served port reaches a loopback service from an allowed member only, never from outside the mesh | serve --topology crates/nett-lab/topologies/serve.toml
               Hub: push, apply, the mesh keeps working when the Hub stops, catch-up after recovery, forged members and old-version rules are rejected (design/hub.md section 10) | hub --topology crates/nett-lab/topologies/direct.toml
-              Scenario 35: a machine that restarts tells its peers through the Hub, and each pair handshakes again at once, the decider on its path and the follower on its endpoint | hub-restart --topology crates/nett-lab/topologies/hub-restart.toml
+              Scenario 35: a machine that restarts tells its peers through the Hub, and each pair agrees on a new key and is connected again within 2 seconds | hub-restart --topology crates/nett-lab/topologies/hub-restart.toml
               Several signing computers: a second computer links and signs with its own key, and removing it signs again what it signed while the mesh keeps working (ADR 0036) | signers --topology crates/nett-lab/topologies/direct.toml
           - group: handshake
             title: WireGuard handshake
@@ -829,9 +829,10 @@ jobs:
               Scenario 18: probing on the WireGuard port | wgport --topology crates/nett-lab/topologies/wgport.toml
               Scenario 29: a public member's WireGuard port changes while it runs; during an outage the relays forward to the new port, and the pair returns to direct on it | port-change --topology crates/nett-lab/topologies/failover.toml
           - group: loss
-            title: Loss on the direct path
+            title: Loss on the direct path, key exchange
             scenarios: |
               Scenario 28: the direct path loses 20% for five minutes, the pair leaves it once and returns when the loss ends | lossy-direct --topology crates/nett-lab/topologies/failover.toml
+              Scenario 41: with the key exchange dropped there is no WireGuard session and a key in use stays; keys lost by a restart, under loss and with a clock an hour off are agreed again | key-exchange --topology crates/nett-lab/topologies/failover.toml
           - group: load
             title: Congestion and userspace data plane
             scenarios: |

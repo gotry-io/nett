@@ -15,7 +15,7 @@ and platform conditions live in each Cargo manifest.
 | Package | Direct | Test only | Entry points and responsibility |
 |---|---|---|---|
 | `nett-core` | — | — | IDs, names, IP prefixes, wall time, transport configuration, bounded file reads and command output |
-| `nett-proto` | — | — | HTTP types and routes in `api`, tokens, control messages, Noise and framing |
+| `nett-proto` | core | — | HTTP types and routes in `api`, tokens, control messages, Noise and framing |
 | `nett-proto-gen` | — | — | Development tool, generates `proto` Rust messages from the versioned schema |
 | `nett-trust` | core | — | Signed payloads, anchors, admission, revocations, releases, signing and backup features |
 | `nett-mesh` | core trust | — | Desired state, engine, paths, data planes, local status and helper contracts |

@@ -8,6 +8,7 @@
 //! that sent the probe, and the rest go to the WireGuard port. It holds no keys: the connection is
 //! authenticated by the first relay probe the mesh sends over it.
 
+pub mod hybrid;
 pub mod pin;
 
 #[cfg(any(test, feature = "forwarding"))]

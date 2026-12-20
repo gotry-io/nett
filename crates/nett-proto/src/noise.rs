@@ -1,27 +1,32 @@
-//! Noise_IK_25519_ChaChaPoly_BLAKE2s (design/protocol.md section 3), implemented per sections 5 and
-//! 7.5 of the Noise protocol specification: nett-node is the initiator and knows the Hub's static
-//! public key in advance (pinned at enrollment); the Hub is the responder and extracts the node's
-//! static public key from the first message. After one round trip both sides have a transport key
-//! for each direction.
+//! Noise_IKhfs_25519+MLKEM768_ChaChaPoly_BLAKE2s (design/protocol.md section 3), implemented per
+//! sections 5 and 7.5 of the Noise protocol specification and its hybrid forward secrecy extension:
+//! nett-node is the initiator and knows the Hub's static public key in advance (pinned at
+//! enrollment); the Hub is the responder and extracts the node's static public key from the first
+//! message. After one round trip both sides have a transport key for each direction, which a
+//! recording gives away only when X25519 and ML-KEM-768 are both broken (ADR 0039).
 //!
-//! Uses only ring (ChaCha20-Poly1305), x25519-dalek and blake2, which are already in the dependency
-//! tree; tests interoperate with an independent implementation (snow).
+//! Uses only ring (ChaCha20-Poly1305), x25519-dalek, blake2 and ml-kem, which are already in the
+//! dependency tree; tests interoperate with an independent implementation of the pattern (snow).
 
 use blake2::Blake2s256;
 use blake2::digest::Digest as _;
+use nett_core::kem::{self, CIPHERTEXT_LEN, DecapsulationKey, ENCAPSULATION_KEY_LEN, KemError};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// Prevents mixing with other protocols (protocol.md section 3.2).
-pub const PROLOGUE: &[u8] = b"nett-control/1";
-const PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
+pub const PROLOGUE: &[u8] = b"nett-control/2";
+const PROTOCOL_NAME: &[u8] = b"Noise_IKhfs_25519+MLKEM768_ChaChaPoly_BLAKE2s";
 /// Upper limit on a Noise message (specification section 3).
 pub const MAX_MESSAGE: usize = 65535;
 const TAG: usize = 16;
 const DH: usize = 32;
 const HASH: usize = 32;
 const BLOCK: usize = 64;
+/// `e1` and `ekem1` as sent: encrypted, with their tag.
+const SEALED_E1: usize = ENCAPSULATION_KEY_LEN + TAG;
+const SEALED_EKEM1: usize = CIPHERTEXT_LEN + TAG;
 /// Rekey after this many messages in each direction (Rekey in specification section 11.3): each end
 /// rekeys by message count and no extra messages are needed.
 pub const REKEY_EVERY: u64 = 1 << 20;
@@ -40,6 +45,15 @@ pub enum NoiseError {
     Exhausted,
     #[error("the system random number generator failed")]
     Random,
+}
+
+impl From<KemError> for NoiseError {
+    fn from(e: KemError) -> Self {
+        match e {
+            KemError::Random => Self::Random,
+            KemError::Key => Self::Malformed,
+        }
+    }
 }
 
 /// Generates a new X25519 private key.
@@ -227,6 +241,8 @@ pub struct Initiator {
     sym: Symmetric,
     s: StaticSecret,
     e: StaticSecret,
+    e1: DecapsulationKey,
+    e1_public: [u8; ENCAPSULATION_KEY_LEN],
     rs: [u8; DH],
 }
 
@@ -236,20 +252,24 @@ impl Initiator {
         let mut sym = Symmetric::new();
         // Pre-message <- s
         sym.mix_hash(&remote);
+        let (e1, e1_public) = kem::generate()?;
         Ok(Self {
             sym,
             s: local.clone(),
             e: generate_key()?,
+            e1,
+            e1_public,
             rs: remote,
         })
     }
 
-    /// First message: -> e, es, s, ss, plus the encrypted payload.
+    /// First message: -> e, es, e1, s, ss, plus the encrypted payload.
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>, NoiseError> {
         let e_pub = PublicKey::from(&self.e).to_bytes();
         let mut out = e_pub.to_vec();
         self.sym.mix_hash(&e_pub);
         self.sym.mix_key(dh(&self.e, &self.rs)?.as_ref());
+        out.extend(self.sym.encrypt_and_hash(&self.e1_public)?);
         let s_pub = PublicKey::from(&self.s).to_bytes();
         out.extend(self.sym.encrypt_and_hash(&s_pub)?);
         self.sym.mix_key(dh(&self.s, &self.rs)?.as_ref());
@@ -260,17 +280,21 @@ impl Initiator {
         Ok(out)
     }
 
-    /// Second message: <- e, ee, se, returns the payload and the transport state.
+    /// Second message: <- e, ee, ekem1, se, returns the payload and the transport state.
     pub fn read_message(mut self, message: &[u8]) -> Result<(Vec<u8>, Transport), NoiseError> {
-        if message.len() < DH + TAG || message.len() > MAX_MESSAGE {
+        if message.len() < DH + SEALED_EKEM1 + TAG || message.len() > MAX_MESSAGE {
             return Err(NoiseError::Malformed);
         }
         let mut re = [0u8; DH];
         re.copy_from_slice(&message[..DH]);
         self.sym.mix_hash(&re);
         self.sym.mix_key(dh(&self.e, &re)?.as_ref());
+        let (sealed, rest) = message[DH..].split_at(SEALED_EKEM1);
+        let ciphertext = self.sym.decrypt_and_hash(sealed)?;
+        let ciphertext = ciphertext.try_into().map_err(|_| NoiseError::Malformed)?;
+        self.sym.mix_key(self.e1.decapsulate(&ciphertext).as_ref());
         self.sym.mix_key(dh(&self.s, &re)?.as_ref());
-        let payload = self.sym.decrypt_and_hash(&message[DH..])?;
+        let payload = self.sym.decrypt_and_hash(rest)?;
         let (send, recv) = self.sym.split();
         Ok((payload, Transport::new(send, recv, self.sym.h)))
     }
@@ -281,6 +305,7 @@ pub struct Responder {
     sym: Symmetric,
     s: StaticSecret,
     re: [u8; DH],
+    re1: Option<[u8; ENCAPSULATION_KEY_LEN]>,
     rs: [u8; DH],
 }
 
@@ -292,32 +317,41 @@ impl Responder {
             sym,
             s: local.clone(),
             re: [0; DH],
+            re1: None,
             rs: [0; DH],
         }
     }
 
     /// Reads the first message and returns the payload and the initiator's static public key.
     pub fn read_message(&mut self, message: &[u8]) -> Result<(Vec<u8>, [u8; DH]), NoiseError> {
-        if message.len() < DH + DH + TAG + TAG || message.len() > MAX_MESSAGE {
+        if message.len() < DH + SEALED_E1 + DH + TAG + TAG || message.len() > MAX_MESSAGE {
             return Err(NoiseError::Malformed);
         }
         self.re.copy_from_slice(&message[..DH]);
         self.sym.mix_hash(&self.re);
         self.sym.mix_key(dh(&self.s, &self.re)?.as_ref());
-        let rs = self.sym.decrypt_and_hash(&message[DH..DH + DH + TAG])?;
+        let (sealed, rest) = message[DH..].split_at(SEALED_E1);
+        let re1 = self.sym.decrypt_and_hash(sealed)?;
+        self.re1 = Some(re1.try_into().map_err(|_| NoiseError::Malformed)?);
+        let (sealed, rest) = rest.split_at(DH + TAG);
+        let rs = self.sym.decrypt_and_hash(sealed)?;
         self.rs.copy_from_slice(&rs);
         self.sym.mix_key(dh(&self.s, &self.rs)?.as_ref());
-        let payload = self.sym.decrypt_and_hash(&message[DH + DH + TAG..])?;
+        let payload = self.sym.decrypt_and_hash(rest)?;
         Ok((payload, self.rs))
     }
 
-    /// Second message: <- e, ee, se, returns the message and the transport state.
+    /// Second message: <- e, ee, ekem1, se, returns the message and the transport state. Only after
+    /// [`Self::read_message`].
     pub fn write_message(mut self, payload: &[u8]) -> Result<(Vec<u8>, Transport), NoiseError> {
         let e = generate_key()?;
         let e_pub = PublicKey::from(&e).to_bytes();
         let mut out = e_pub.to_vec();
         self.sym.mix_hash(&e_pub);
         self.sym.mix_key(dh(&e, &self.re)?.as_ref());
+        let (ciphertext, secret) = kem::encapsulate(&self.re1.ok_or(NoiseError::Malformed)?)?;
+        out.extend(self.sym.encrypt_and_hash(&ciphertext)?);
+        self.sym.mix_key(secret.as_ref());
         self.sym.mix_key(dh(&e, &self.rs)?.as_ref());
         out.extend(self.sym.encrypt_and_hash(payload)?);
         if out.len() > MAX_MESSAGE {
@@ -377,7 +411,93 @@ impl Transport {
 mod tests {
     use super::*;
 
-    const NAME: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+    /// snow implements the pattern but names only Kyber1024 as its KEM: it runs the pattern with
+    /// ML-KEM-768 in that place, under the name nett uses.
+    fn snow_builder<'a>() -> snow::Builder<'a> {
+        let mut params: snow::params::NoiseParams =
+            "Noise_IKhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s"
+                .parse()
+                .expect("params");
+        params.name = String::from_utf8(PROTOCOL_NAME.to_vec()).expect("name");
+        let resolver = snow::resolvers::FallbackResolver::new(
+            Box::new(WithMlKem),
+            Box::new(snow::resolvers::DefaultResolver),
+        );
+        snow::Builder::with_resolver(params, Box::new(resolver))
+    }
+
+    struct WithMlKem;
+
+    impl snow::resolvers::CryptoResolver for WithMlKem {
+        fn resolve_rng(&self) -> Option<Box<dyn snow::types::Random>> {
+            None
+        }
+        fn resolve_dh(&self, _: &snow::params::DHChoice) -> Option<Box<dyn snow::types::Dh>> {
+            None
+        }
+        fn resolve_hash(&self, _: &snow::params::HashChoice) -> Option<Box<dyn snow::types::Hash>> {
+            None
+        }
+        fn resolve_cipher(
+            &self,
+            _: &snow::params::CipherChoice,
+        ) -> Option<Box<dyn snow::types::Cipher>> {
+            None
+        }
+        fn resolve_kem(&self, _: &snow::params::KemChoice) -> Option<Box<dyn snow::types::Kem>> {
+            Some(Box::new(MlKem(None)))
+        }
+    }
+
+    struct MlKem(Option<(DecapsulationKey, [u8; ENCAPSULATION_KEY_LEN])>);
+
+    impl snow::types::Kem for MlKem {
+        fn name(&self) -> &'static str {
+            "MLKEM768"
+        }
+        fn pub_len(&self) -> usize {
+            ENCAPSULATION_KEY_LEN
+        }
+        fn ciphertext_len(&self) -> usize {
+            CIPHERTEXT_LEN
+        }
+        fn shared_secret_len(&self) -> usize {
+            kem::SECRET_LEN
+        }
+        fn generate(&mut self, _: &mut dyn snow::types::Random) {
+            self.0 = Some(kem::generate().expect("key pair"));
+        }
+        fn pubkey(&self) -> &[u8] {
+            &self.0.as_ref().expect("generated").1
+        }
+        fn encapsulate(
+            &self,
+            public: &[u8],
+            secret_out: &mut [u8],
+            ciphertext_out: &mut [u8],
+        ) -> Result<(usize, usize), snow::Error> {
+            let public = public.try_into().map_err(|_| snow::Error::Kem)?;
+            let (ciphertext, secret) = kem::encapsulate(public).map_err(|_| snow::Error::Kem)?;
+            secret_out[..secret.len()].copy_from_slice(secret.as_ref());
+            ciphertext_out[..ciphertext.len()].copy_from_slice(&ciphertext);
+            Ok((secret.len(), ciphertext.len()))
+        }
+        fn decapsulate(
+            &self,
+            ciphertext: &[u8],
+            secret_out: &mut [u8],
+        ) -> Result<usize, snow::Error> {
+            let ciphertext = ciphertext.try_into().map_err(|_| snow::Error::Kem)?;
+            let secret = self
+                .0
+                .as_ref()
+                .expect("generated")
+                .0
+                .decapsulate(ciphertext);
+            secret_out[..secret.len()].copy_from_slice(secret.as_ref());
+            Ok(secret.len())
+        }
+    }
 
     fn pair() -> (StaticSecret, StaticSecret) {
         (generate_key().expect("key"), generate_key().expect("key"))
@@ -387,7 +507,7 @@ mod tests {
     fn our_initiator_talks_to_snow_as_responder() {
         let (node, hub) = pair();
         let hub_pub = PublicKey::from(&hub).to_bytes();
-        let mut snow_r = snow::Builder::new(NAME.parse().expect("params"))
+        let mut snow_r = snow_builder()
             .local_private_key(&hub.to_bytes())
             .expect("key")
             .prologue(PROLOGUE)
@@ -421,7 +541,7 @@ mod tests {
     #[test]
     fn snow_as_initiator_talks_to_our_responder() {
         let (node, hub) = pair();
-        let mut snow_i = snow::Builder::new(NAME.parse().expect("params"))
+        let mut snow_i = snow_builder()
             .local_private_key(&node.to_bytes())
             .expect("key")
             .remote_public_key(&PublicKey::from(&hub).to_bytes())
@@ -467,7 +587,7 @@ mod tests {
             Err(NoiseError::Decrypt)
         );
         // A low-order point as the ephemeral public key
-        let mut zero = vec![0u8; 32 + 48 + 16];
+        let mut zero = vec![0u8; DH + SEALED_E1 + DH + TAG + TAG];
         zero[0] = 0;
         assert_eq!(
             Responder::new(&hub).read_message(&zero),
@@ -477,6 +597,20 @@ mod tests {
             Responder::new(&hub).read_message(&[0; 10]),
             Err(NoiseError::Malformed)
         );
+    }
+
+    /// The post-quantum half counts: a Hub that answers for another encapsulation key than the node
+    /// sent is not understood, though every X25519 secret is right.
+    #[test]
+    fn the_second_message_opens_only_with_the_kem_secret() {
+        let (node, hub) = pair();
+        let mut i = Initiator::new(&node, PublicKey::from(&hub).to_bytes()).expect("initiator");
+        let mut r = Responder::new(&hub);
+        r.read_message(&i.write_message(b"hello").expect("m1"))
+            .expect("read m1");
+        r.re1 = Some(kem::generate().expect("key pair").1);
+        let (m2, _) = r.write_message(b"welcome").expect("m2");
+        assert_eq!(i.read_message(&m2).err(), Some(NoiseError::Decrypt));
     }
 
     fn session(node: &StaticSecret, hub: &StaticSecret) -> (Transport, Transport) {

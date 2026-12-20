@@ -2,11 +2,9 @@
 //! design/mesh.md section 8.4): the site and the Hub run in h; a, b and c join through the Hub, and
 //! `nett site set b --obfs` gives b its own obfuscated port, which a (kernel WireGuard) and c (the
 //! userspace data plane) reach. b's nett daemon restarts, then c's: each restart loses the sessions
-//! of the userspace data plane. b's notice through the Hub has a and c, which decide their pairs,
-//! handshake again at once, where the probes alone take about 3 seconds (scenario 34); c handshakes
-//! as soon as it sends again. d, public on kernel WireGuard, only answers c over a link with 150 ms
-//! of delay: c's notice reaches it while the handshake c began is on its way, which kernel WireGuard
-//! does not show yet.
+//! and keys of the userspace data plane. b, which a NAT keeps from asking them, tells a and c
+//! through the Hub, and they ask it for a new key at once; c asks b and d itself as it starts. d,
+//! public on kernel WireGuard, is reached over a link with 150 ms of delay each way.
 
 use std::path::Path;
 use std::time::Duration;
@@ -31,12 +29,11 @@ const WATCH: Duration = Duration::from_secs(20);
 /// How long b's nett daemon has to exit once its port needs the userspace data plane.
 const EXIT_WITHIN: Duration = Duration::from_secs(10);
 /// The longest a probe stream may stop when its peer restarts: the daemon starting, its Hub session
-/// coming up, one trip through the Hub and a handshake. The probes alone take about 3 seconds, and
-/// WireGuard alone 15.
+/// coming up, one trip through the Hub, a key exchange and a handshake.
 const RESTART_GAP_LIMIT_MS: u64 = 2_000;
 const OBFS_PORT: &str = "41920";
-/// Added to d's link in each direction: a handshake with d takes as long as c's Hub session to come
-/// up, or longer.
+/// Added to d's link in each direction, so the key exchange and the handshake with d take a round
+/// trip each of 300 ms.
 const D_DELAY_MS: u32 = 150;
 
 pub fn hub_restart(
@@ -230,7 +227,7 @@ fn back<const N: usize>(
         if name != restarted {
             let switches = switches_since(client, from_ms);
             report.check(
-                &format!("{restarted}:{name}-handshook-again-on-the-notice"),
+                &format!("{restarted}:{name}-connected-again-after-the-restart"),
                 switches
                     .iter()
                     .any(|(_, reason)| reason == "peer_restarted"),

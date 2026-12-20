@@ -4,6 +4,23 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+**This release does not connect to any earlier one**, neither machines with each other nor machines
+with the Hub. Approve it for the machines first (`nett site upgrade <machine>...`), check that each
+one runs it, then approve it for the Hub (`nett site upgrade --hub`), and last install it on the
+computer that signs the site. A machine is cut off from those on the other release until both run
+this one. Approving it for the Hub first leaves the machines without a Hub to fetch it from; they
+then take it from the website with the install script and `sudo nett install`.
+
+- Connections between machines, from machines to the Hub and from `nett site` to the Hub agree on
+  their keys with X25519 and ML-KEM-768 together, so traffic recorded today stays closed unless both
+  are broken. There is no fallback: a pair that cannot agree on such a key is not connected, and
+  `nett status` says why (ADR 0039).
+- The reverse proxy in front of a Hub has to offer the TLS group X25519MLKEM768, as Caddy does by
+  default.
+- A device's configuration has a preshared key for each machine. Configurations exported by earlier
+  releases do not connect: `nett site device peers <device>` prints the new peers, or remove the
+  device and add it again.
+- `nett status <peer>` shows when the pair's key was agreed.
 - A machine on a slow line keeps its connection to the Hub while the Hub sends it a program. Up to
   0.17.1 the Hub did not read what the machine sent meanwhile, could take it for silent after 75
   seconds and disconnect it, and the download started again from the beginning. The Hub needs this

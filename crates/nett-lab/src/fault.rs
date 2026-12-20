@@ -334,7 +334,32 @@ pub fn drop_plain_wireguard(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lifts [`block_udp`], [`block_udp_with`], [`block_udp_port_toward`] or [`drop_plain_wireguard`].
+/// Drops the key requests and responses to and from the node (design/mesh.md section 7.2), over plain
+/// UDP on any port: an attacker on the way who wants two members to do without them.
+pub fn drop_key_messages(name: &str) -> anyhow::Result<()> {
+    let ns = crate::net::netns(name);
+    let messages = format!(
+        "meta l4proto udp @th,64,8 {}-{} drop",
+        nett_mesh::kex::KEY_REQUEST,
+        nett_mesh::kex::KEY_RESPONSE
+    );
+    let rules = format!(
+        "table inet {FAULT_TABLE} {{\n\
+         chain in {{ type filter hook prerouting priority -300; {messages}; }}\n\
+         chain out {{ type filter hook output priority 0; {messages}; }}\n\
+         }}\n"
+    );
+    run_with_input(
+        "ip",
+        ["netns", "exec", &ns, "nft", "-f", "-"],
+        Some(rules.as_bytes()),
+        COMMAND_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+/// Lifts [`block_udp`], [`block_udp_with`], [`block_udp_port_toward`], [`drop_plain_wireguard`] or
+/// [`drop_key_messages`].
 pub fn unblock_udp(name: &str) -> anyhow::Result<()> {
     let ns = crate::net::netns(name);
     run(

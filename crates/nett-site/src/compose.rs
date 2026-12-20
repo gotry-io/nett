@@ -5,13 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
-use nett_core::id::NodeId;
+use nett_core::id::{CredentialId, NodeId};
 use nett_core::name::NodeName;
 use nett_core::transport::TlsCheck;
 use nett_mesh::config::{
     Candidate, DesiredMesh, DesiredMeshDoc, DeviceDoc, DeviceRelayDoc, ObfsPortDoc, ObfsSecret,
     PathDoc, PathTransport, ProbeToken, Reachability, RelayDeviceDoc, RelayDoc, RelayMemberDoc,
 };
+use nett_mesh::key::PresharedKey;
 use nett_mesh::path::{Chosen, is_decider};
 use nett_mesh::probe::KeyId;
 use nett_trust::revocation::Revocation;
@@ -345,6 +346,21 @@ fn token(key: &RelayKey, relay: &NodeId, member: &NodeId) -> ProbeToken {
     ProbeToken(out)
 }
 
+/// The WireGuard preshared key between a device and a machine (design/devices.md section 8):
+/// HMAC-SHA256 of the credential's and the machine's IDs under the site's relay key, so the
+/// exported configuration and every desired state have the same one and none is stored.
+pub fn device_key(key: &RelayKey, credential: &CredentialId, node: &NodeId) -> PresharedKey {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key.0);
+    let mut ctx = ring::hmac::Context::with_key(&key);
+    ctx.update(b"nett device psk v1");
+    ctx.update(&[0]);
+    ctx.update(credential.as_str().as_bytes());
+    ctx.update(node.as_str().as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.sign().as_ref());
+    PresharedKey::from_bytes(out)
+}
+
 /// The relay section of a machine that runs a relay: the connections that list it and their ends
 /// (design/mesh.md section 5.2), and the devices that use it with the machines each is linked with
 /// (design/devices.md section 7).
@@ -611,7 +627,11 @@ pub fn desired(state: &State, name: &NodeName) -> Result<Option<DesiredMeshDoc>,
                 Some(DeviceDoc {
                     credential: d.credential.signed.clone()?,
                     relay: d.relay.clone(),
-                    linked: device_links(state, d).contains(&me.node_id),
+                    preshared_key: state
+                        .relay_key
+                        .as_ref()
+                        .filter(|_| device_links(state, d).contains(&me.node_id))
+                        .map(|key| device_key(key, &d.credential.id, &me.node_id)),
                     name: Some(name.clone()),
                 })
             })

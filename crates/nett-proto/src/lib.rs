@@ -15,4 +15,4 @@ pub mod v1 {
 
 /// Protocol version: a different major version is incompatible; minor versions only make
 /// incremental changes (protocol.md section 9).
-pub const PROTOCOL_VERSION: &str = "1.0";
+pub const PROTOCOL_VERSION: &str = "2.0";

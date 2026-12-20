@@ -21,7 +21,7 @@ Goals:
 
 ```
 ┌─ Messages: Protobuf Envelope (sections 4, 5)
-├─ Noise channel: Noise_IK_25519_ChaChaPoly_BLAKE2s (section 3)
+├─ Noise channel: Noise_IKhfs_25519+MLKEM768_ChaChaPoly_BLAKE2s (section 3)
 ├─ WebSocket: binary frames; one WebSocket message carries one Noise message
 └─ TLS: wss://, may terminate at a reverse proxy in front of the Hub
 ```
@@ -40,18 +40,19 @@ Goals:
 
 The Noise static keys serve directly as identity keys, with no separate signing key: the channel itself provides mutual authentication, and artifacts that need independent verification (node policies, trust anchors) are signed by a signing computer's key or the recovery key (see `auth.md`).
 
-### 3.2 Handshake (IK pattern, 1 round trip)
+### 3.2 Handshake (IKhfs pattern, 1 round trip)
 
 ```
 node                                                     Hub
- │ Message 1: e, es, s, ss + encrypted payload Hello ───────►│
+ │ Message 1: e, es, e1, s, ss + encrypted payload Hello ───►│
  │                                                         │ Decrypt the node static public key → look up the node
  │                                                         │ (at enrollment: verify the admission proof in Hello)
- │◄─────────────────── Message 2: e, ee, se + encrypted payload Welcome │
+ │◄──────────── Message 2: e, ee, ekem1, se + encrypted payload Welcome │
  │ After that both sides exchange messages with the transport keys
 ```
 
-- Prologue: `nett-control/1`, to prevent mixing with other protocols;
+- `e1` is a fresh ML-KEM-768 encapsulation key and `ekem1` the ciphertext to it (Noise hfs extension, as in Tailscale's WireGuard handshake; ADR 0039): what a recording of the channel holds stays closed unless both X25519 and ML-KEM-768 are broken. Both ends use this pattern only;
+- Prologue: `nett-control/2`, to prevent mixing with other protocols;
 - The node's static public key is transmitted encrypted in message 1, so an outside observer cannot tell which node is connecting;
 - The Hub rejects unknown or revoked node public keys; on rejection it returns a clear error code and then closes the connection (see section 4.3);
 - Rekeying: a Noise rekey is performed once per 2^20 messages in each direction. Each end counts on its own, which needs no extra messages and does not depend on the clock; control connections normally reconnect and re-handshake long before this.

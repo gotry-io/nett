@@ -13,6 +13,7 @@ pub mod engine;
 pub mod event;
 pub mod forward;
 pub mod helper;
+pub mod kex;
 pub mod key;
 #[cfg(feature = "lab")]
 pub mod lab;
@@ -28,6 +29,7 @@ pub mod members;
 pub mod obfs;
 pub mod open_files;
 pub mod path;
+mod port_messages;
 pub mod probe;
 mod prober;
 pub mod punch;

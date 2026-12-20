@@ -8,14 +8,15 @@ repository.workspace = true
 publish.workspace = true
 
 # The control protocol between nett-node and the Hub (design/protocol.md): Protobuf messages
-# (generated from proto/ by nett-proto-gen), the Noise_IK_25519_ChaChaPoly_BLAKE2s channel and
-# fragmentation. Encryption uses only ring, x25519-dalek and blake2, which are already in the
-# dependency tree
+# (generated from proto/ by nett-proto-gen), the Noise IKhfs channel and
+# fragmentation. Encryption uses only ring, x25519-dalek, blake2 and ml-kem,
+# which are already in the dependency tree
 
 [lints]
 workspace = true
 
 [dependencies]
+nett-core.workspace = true
 base64.workspace = true
 blake2.workspace = true
 prost.workspace = true

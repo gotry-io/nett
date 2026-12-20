@@ -121,7 +121,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: a pair leaves a path only for a failure that another path can help, and returns only on evidence that covers the condition it left for. A hold waits on the improvement, not on one candidate. A re-handshake counts as done only when WireGuard confirms it.
 
-**Breaks when** queueing is read as loss (every path shares the bottleneck); a loss at one end of the pair, or on a link every path shares, is read as the current path's, a candidate's few probes look clean by chance, and the pair leaves for it and a better score brings it back; a candidate's sparse probes keep a loss it had by chance, which holds a much faster path back; a peer that restarts makes plain UDP fail twice within the hour while obfuscated UDP fails too, and the plain endpoint is recorded as blocked; a peer that restarts loses its sessions, its paths answer their probes again, and the pair moves between its direct paths with the dead session until WireGuard handshakes again by itself; a restart notice is judged against when it was sent, or against what WireGuard showed before the restarted machine handshook, or the handshake it began is not in what WireGuard shows yet, and the session it made, or is making, as soon as it sent again is taken for a dead one; a lossy path answers a few probes and looks recovered, or a minute of its probes comes back clean by chance, as some minute does over hours when the rule is judged again at every probe; two equal candidates take turns at being the best and each turn starts a hold again; a late packet on the old path or a peer under load makes a re-handshake miss, and the miss is read as a failure; a failover target is chosen on replies from before the failure, so the relay that stopped with the current path is taken again over its other transport; a two-ended switch is proposed through a tunnel that has not answered on the current path, and the decider switches alone; an outage the follower measured on the path it is leaving is acted on after it carried out the decider's proposal, and it waits for another proposal and then rotates away on its own; a path whose probes pass while WireGuard does not is taken back each time it answers, by a rule that does not wait out its failures.
+**Breaks when** queueing is read as loss (every path shares the bottleneck); a loss at one end of the pair, or on a link every path shares, is read as the current path's, a candidate's few probes look clean by chance, and the pair leaves for it and a better score brings it back; a candidate's sparse probes keep a loss it had by chance, which holds a much faster path back; a peer that restarts makes plain UDP fail twice within the hour while obfuscated UDP fails too, and the plain endpoint is recorded as blocked; a peer that restarts loses its sessions, its paths answer their probes again, and the pair moves between its direct paths with the dead session until WireGuard handshakes again by itself; a peer that restarted has no preshared key, or both ends have a new one and start at the same time, so that their handshakes cancel each other and WireGuard waits 5 seconds, or start on two relays and neither reaches the other, or agree on another key while the handshake with the first is on its way, which undoes it; a lossy path answers a few probes and looks recovered, or a minute of its probes comes back clean by chance, as some minute does over hours when the rule is judged again at every probe; two equal candidates take turns at being the best and each turn starts a hold again; a late packet on the old path or a peer under load makes a re-handshake miss, and the miss is read as a failure; a failover target is chosen on replies from before the failure, so the relay that stopped with the current path is taken again over its other transport; a two-ended switch is proposed through a tunnel that has not answered on the current path, and the decider switches alone; an outage the follower measured on the path it is leaving is acted on after it carried out the decider's proposal, and it waits for another proposal and then rotates away on its own; a path whose probes pass while WireGuard does not is taken back each time it answers, by a rule that does not wait out its failures.
 
 **Where it holds**
 
@@ -129,7 +129,9 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Before a candidate's score decides a switch, a check of 40 probes measures the candidates and the current path alike, and a candidate's score counts the loss it showed there: the pair leaves for loss only for a candidate measured clean, and compares one that loses alike without the loss, so a loss every path shares moves nothing, a much faster path is still taken, and a loss a candidate had by chance does not hold it back (mesh.md section 8.2);
 - A path left while losing packets returns, by whichever rule, only once at most 2 of its last 60 probes are lost and a loss check begun since then finds it clean (mesh.md section 8.2);
 - The 30-second holds last while some candidate qualifies, and the switch goes to the best one when they end (mesh.md section 8.2);
-- A path that answers its probes while its tunnel does not has lost its session, not its way: the handshake is redone once on it, as soon as it answers, before any switch, and at once when the peer says through the Hub that it restarted, only for a session from before its start, placed on this machine's clock; the data plane compares and redoes it in one step, and where WireGuard does not show a handshake the peer began, starts the new one itself (mesh.md sections 8.2 and 8.4);
+- A path that answers its probes while its tunnel does not has lost its session, not its way: the handshake is redone once on it, as soon as it answers, before any switch, with a new preshared key agreed first (mesh.md section 8.2);
+- Two members without a common preshared key agree on one before their handshake: a machine that started asks, or says through the Hub that it has none, and its peer asks at once. Only the end that received the answer starts the handshake, both go on over the path the exchange took, and a relay lets the handshake follow it (mesh.md sections 4.3, 5.2 and 8.4);
+- A re-handshake, which leaves WireGuard without a session until it completes, asks for no new preshared key, and one that overlapped a key exchange is redone once both ends have the new key (mesh.md sections 4.3 and 8.4);
 - After a re-handshake, completion is confirmed and the handshake repeated once on the same relay; a peer under load gets the time WireGuard's cookie retry needs (mesh.md section 8.4);
 - A failover, and the relay a `dial-only` decider proposes through the Hub, take only a path that answered since the failure was suspected, and the earlier replies of the paths that did not answer no longer make them a better path (mesh.md sections 8.2 and 8.4);
 - A `dial-only` decider whose pair has traffic proposes a better path through the tunnel only once the tunnel has answered since the pair moved onto the current path (mesh.md section 8.4);
@@ -160,6 +162,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:two_equally_better_paths_do_not_restart_the_hold`
 - `nett-mesh:retries_a_rehandshake_that_did_not_complete`
 - `nett-mesh:retries_an_incomplete_rehandshake_only_once`
+- `nett-mesh:a_re_handshake_asks_for_no_key`
+- `nett-mesh:a_handshake_that_crossed_a_new_key_is_redone`
 - `nett-mesh:a_completed_or_idle_rehandshake_is_not_repeated`
 - `nett-mesh:only_a_handshake_after_the_rehandshake_confirms_it`
 - `nett-mesh:waits_for_the_cookie_retry_when_the_peer_is_under_load`
@@ -173,10 +177,15 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_second_failure_within_the_hour_records_the_block`
 - `nett-mesh:a_peer_that_restarts_records_no_block`
 - `nett-mesh:a_peer_that_restarts_is_handshaken_again_as_soon_as_it_answers`
-- `nett-mesh:a_machine_that_started_tells_the_peers_it_has_no_session_with`
-- `nett-mesh:a_peer_that_restarted_is_handshaken_again`
-- `nett-mesh:a_session_the_restarted_peer_is_making_is_kept`
-- `nett-mesh:a_restarted_peer_is_handshaken_again_where_it_was`
+- `nett-mesh:a_machine_that_started_tells_the_peers_it_has_no_key_with`
+- `nett-mesh:a_peer_that_restarted_is_asked_for_a_key`
+- `nett-mesh:an_end_that_restarts_gets_a_new_key_at_once`
+- `nett-mesh:a_dial_only_end_that_restarts_meets_the_other_again`
+- `nett-mesh:both_asking_at_once_end_on_one_key_and_one_path`
+- `nett-mesh:a_request_that_crossed_another_is_given_up`
+- `nett-mesh:a_restart_notice_after_the_exchange_changes_nothing`
+- `nett-mesh:a_pair_without_a_session_exchanges_again`
+- `nett-relay:a_pair_starts_where_the_key_exchange_went`
 - `nett-mesh:a_restart_notice_authenticates_expires_and_is_no_switch_message`
 - `nett-mesh:only_plain_udp_given_up_for_obfuscated_udp_counts_as_blocked`
 - `nett-mesh:a_relay_that_never_carries_traffic_is_not_retaken_for_its_score`
@@ -184,13 +193,13 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_chosen_relay_is_used_while_it_works_and_taken_back`
 - `nett-mesh:a_chosen_relay_broken_beyond_is_left_and_not_tried_at_once`
 - `nett-mesh:a_much_faster_path_does_not_replace_a_chosen_one`
-- `lab:congestion`, `lab:lossy-direct`, `lab:faster-relay`, `lab:chosen-path`, `lab:wg-cookie`, `lab:wg-rehandshake`, `lab:wireguard-block`, `lab:obfs-restart`, `lab:hub-restart`
+- `lab:congestion`, `lab:lossy-direct`, `lab:faster-relay`, `lab:chosen-path`, `lab:wg-cookie`, `lab:wg-rehandshake`, `lab:wireguard-block`, `lab:obfs-restart`, `lab:hub-restart`, `lab:key-exchange`
 
 ## 4. Waits are bounded and nothing slow holds up a loop that must keep going
 
 **Holds**: every wait has a total time limit, and a backoff starts over once things work again; a transfer whose length depends on the link instead stops when it makes no progress, and holds up nothing while it runs. A slow disk, a slow client or a flood never stalls forwarding or a server: costly work runs off the loop, and floods are capped per source before it. A process that stops lets its sessions finish and record their end.
 
-**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a loop that waits for a connection to take what it sends does not read it meanwhile, so a peer that speaks counts as silent, or one way of a tunnel stops the other; a connection whose line went dead without a word is held until the system gives up on it; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a reconnect wait only grows; a new connection waits for what another component sends on its own schedule; a command reports done while the service is still exiting; a server exits under its long-lived connections.
+**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a loop that waits for a connection to take what it sends does not read it meanwhile, so a peer that speaks counts as silent, or one way of a tunnel stops the other; a connection whose line went dead without a word is held until the system gives up on it; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a reconnect wait only grows; a wait that grows with each attempt is shared by several paths, so the one that works gets its turn late; a new connection waits for what another component sends on its own schedule; a command reports done while the service is still exiting; a server exits under its long-lived connections.
 
 **Where it holds**
 
@@ -203,6 +212,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Each way of a TLS relay connection goes on by itself, at the member and at nett-relay, so a full upstream does not hold up the download (mesh.md section 5.3);
 - A TLS relay connection on which nothing comes back is replaced by the member after 15 seconds and dropped by nett-relay after 75 (mesh.md section 5.3); the Hub's sessions have their own keepalive (protocol.md section 8), and forwarded connections TCP's (mesh.md section 12.1);
 - nett-node's reconnect wait starts over after a session that outlasted the longest wait (protocol.md section 8);
+- Key requests of a pair that starts go round its paths, and the wait grows with each round, not with each request (mesh.md section 4.3);
 - A TLS relay connection that closes after it ran for more than a second is replaced with the next packet, and the mesh sends the probe that authenticates a new connection when the TLS transport asks, rather than at its next probe of that relay (mesh.md section 5.3);
 - nett-node runs on a thread of its own in the nett daemon: a panic there ends that run only, the mesh keeps working, and nett-node starts again after 5 seconds; stopping the service ends it and the wait before its next run (ADR 0013);
 - A program download is abandoned after 60 seconds without data, from the Hub or the website, and runs in its own task beside the session (release.md section 7);
@@ -238,6 +248,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:reconnecting_starts_over_after_a_lasting_session`
 - `nett-relay:a_closed_relay_connection_is_replaced_at_once_and_authenticated_on_request`
 - `nett-mesh:a_new_tls_connection_gets_its_probe_at_once`
+- `nett-mesh:every_path_is_asked_before_the_wait_grows`
 - `lab:relay-proxy` (a reload of the reverse proxy leaves no gap of 1 s in the probe stream, and a connection the NAT router loses without a word none of 20 s)
 - `nett-node:a_panicking_run_starts_again`
 - `nett-node:stopping_ends_a_run_and_the_wait_before_the_next`
@@ -433,7 +444,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every TCP connection that carries a tunnel's packets or a forwarded stream sends each write at once: as the UDP path would for a tunnel, and as the two ends would see it without a forwarder in between. Every UDP socket that carries a tunnel's packets holds a burst, so a short delay in reading it drops nothing.
 
-**Breaks when** a socket keeps Nagle's algorithm: a small packet waits until the one before it is acknowledged, and with probes and keepalives sharing the connection most requests through it wait a round trip and the peer's delayed acknowledgement more; or a UDP socket keeps the system's default receive buffer, which holds less than 2 ms at gigabit rates, and TCP inside the tunnel reads the drops as congestion; or WireGuard is pointed at a loopback port its transport has not opened yet, and the first handshake is refused and waits for WireGuard's retry 5 seconds later; or a change to some transport targets starts every target again and drops their connections.
+**Breaks when** a socket keeps Nagle's algorithm: a small packet waits until the one before it is acknowledged, and with probes and keepalives sharing the connection most requests through it wait a round trip and the peer's delayed acknowledgement more; or a UDP socket keeps the system's default receive buffer, which holds less than 2 ms at gigabit rates, and TCP inside the tunnel reads the drops as congestion; or WireGuard is pointed at a loopback port its transport has not opened yet, and the first handshake is refused and waits for WireGuard's retry 5 seconds later; or what was held while a relay could not be reached goes out first once it can, and the relay refuses the old probe and the connection with it; or a change to some transport targets starts every target again and drops their connections.
 
 **Where it holds**
 
@@ -441,6 +452,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A served port's forwarder turns it off on both of its connections;
 - A TLS relay connection that falls behind sends its newest packets: each end's send queue keeps 32 and drops the oldest, and the probe that opens the connection goes first and is never dropped (mesh.md section 5.3);
 - Every socket that carries tunnel traffic asks for a 1 MiB receive buffer: the WireGuard port socket, the relay's sockets, and the transports' loopback ports and the obfuscated transport's socket to its relay (userspace.md section 4);
+- What waits for a TLS relay connection is dropped after 10 seconds (mesh.md section 5.3);
 - The mesh opens each new loopback port of the transports before it points WireGuard at it, and the transports take it from there; targets that stay keep their task and connection when others change (mesh.md section 5.3);
 - On Linux the userspace data plane takes up to 64 datagrams per `recvmmsg` and sends what each wakeup produced with `sendmmsg`, in order per socket, so a burst costs a system call per batch; a datagram longer than its 2048-byte slot is not a tunnel's and is dropped (userspace.md section 4).
 
@@ -453,6 +465,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_new_port_is_open_before_its_transport_takes_it`
 - `nett-mesh:loopback_ports_are_opened_before_wireguard_is_pointed_at_them`
 - `nett-transport:a_packet_sent_before_the_transport_starts_is_not_lost`
+- `nett-transport:a_packet_held_too_long_is_not_sent`
 - `nett-transport:a_target_that_stays_keeps_its_task_when_others_change`
 - `nett-mesh:a_batch_takes_what_is_queued_and_leaves_out_what_is_too_long`
 - `nett-mesh:datagrams_go_out_in_order_batch_after_batch`

@@ -22,7 +22,7 @@ use crate::config::{
 use crate::dataplane::{
     DataPlane, DataPlaneError, InterfaceSpec, InterfaceState, PeerSpec, PeerStat, WgPortProbes,
 };
-use crate::key::PrivateKey;
+use crate::key::{PresharedKey, PrivateKey};
 use nett_core::prefix::IpPrefix;
 
 pub fn node_id(n: u8) -> NodeId {
@@ -151,7 +151,7 @@ impl Mesh {
     /// [`Self::device`], a WireGuard peer of the machine the desired state is for.
     pub fn linked_device(&self, n: u8, relay: u8) -> DeviceDoc {
         DeviceDoc {
-            linked: true,
+            preshared_key: Some(PresharedKey::from_bytes([0x40 + n; 32])),
             ..self.device(n, relay)
         }
     }
@@ -160,7 +160,7 @@ impl Mesh {
         DeviceDoc {
             credential: self.sign(&device_doc(n, addresses)),
             relay: node_id(relay),
-            linked: false,
+            preshared_key: None,
             name: Some(format!("device-{n}").parse().expect("name")),
         }
     }
@@ -177,7 +177,7 @@ impl Mesh {
                 )
                 .expect("sign"),
             relay: node_id(relay),
-            linked: false,
+            preshared_key: None,
             name: None,
         }
     }
@@ -339,6 +339,11 @@ pub struct FakeDataPlane {
     /// process started.
     pub fail_interface: u32,
     pub rehandshakes: Vec<PeerSpec>,
+    /// Peers whose handshake was started at once.
+    pub handshakes_started: Vec<PeerSpec>,
+    /// The preshared keys the interface still has from before this process, for every member of the
+    /// tests: their pairs then need no exchange.
+    pub kept_keys: Vec<(X25519PublicKey, PresharedKey)>,
     /// The idle TLS ports set on each call.
     pub tls_guards: Vec<Vec<u16>>,
     /// The filter rules and Edge settings currently installed.
@@ -389,6 +394,10 @@ impl FakeDataPlane {
             calls: Vec::new(),
             traffic: std::collections::HashMap::new(),
             handshakes: std::collections::HashMap::new(),
+            handshakes_started: Vec::new(),
+            kept_keys: (1..=99)
+                .map(|n| (mesh_key(n), PresharedKey::from_bytes([n; 32])))
+                .collect(),
         }
     }
 }
@@ -419,6 +428,7 @@ impl DataPlane for FakeDataPlane {
         Ok(InterfaceState {
             public_key: self.public_key,
             listen_port,
+            preshared_keys: self.kept_keys.clone(),
         })
     }
 
@@ -479,25 +489,20 @@ impl DataPlane for FakeDataPlane {
         )
     }
 
-    fn rehandshake_restarted(
-        &mut self,
-        peer: &PeerSpec,
-        started: std::time::SystemTime,
-    ) -> Result<Option<std::net::SocketAddr>, DataPlaneError> {
-        let stats = self.peer_stats()?;
-        let Some(stat) = stats
-            .iter()
-            .find(|s| s.public_key == peer.public_key)
-            .filter(|s| crate::dataplane::session_predates(s.last_handshake, started))
-        else {
-            return Ok(None);
-        };
-        let endpoint = peer.endpoint.or(stat.endpoint);
-        self.rehandshake(&PeerSpec {
-            endpoint,
-            ..peer.clone()
-        })?;
-        Ok(endpoint)
+    fn handshake_now(&mut self, peer: &PeerSpec) -> Result<(), DataPlaneError> {
+        if self.fail_peers {
+            return Err(DataPlaneError::Protocol {
+                op: "handshake",
+                detail: "injected failure".into(),
+            });
+        }
+        self.handshakes_started.push(peer.clone());
+        let peers = self.peers.get_or_insert_default();
+        match peers.iter_mut().find(|p| p.public_key == peer.public_key) {
+            Some(p) => *p = peer.clone(),
+            None => peers.push(peer.clone()),
+        }
+        Ok(())
     }
 
     fn guard_tls_ports(&mut self, _wg_port: u16, idle: &[u16]) -> Result<(), DataPlaneError> {

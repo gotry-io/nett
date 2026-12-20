@@ -48,7 +48,7 @@ $ nett site device remove phone
 - `nett site device add <name>` adds a device with one credential: the signing tool generates the key pair, assigns the next mesh address pair (mesh.md section 3), signs the credential, and writes the exported configuration (section 8);
 - **`--relay <machine>`** names the machine whose relay the device connects through (site.md section 4.1). Left out, it is the relay the other devices use when they all use one, or the site's only relay. It is fixed when the device is added. A machine cannot be removed, become `dial-only` or stop its relay while devices come through it;
 - **`--dns <machine>`** writes that machine's mesh address into the configuration as the device's DNS server, so the device resolves names under `nett.internal`, and `nett.internal` as its search domain, so a name alone, such as `nas`, resolves too. Every WireGuard client takes an entry of `DNS` that is not an address as a search domain (wg-quick v1.0.20260223, wireguard-apple 1.0.16-27 `dnsSearch`, wireguard-android 1.0.20260315 `dnsSearchDomains`). The device gets one ordinary rule with it, to that machine on `53/udp`, listed with the change and removable like any other. A standard WireGuard client then sends all its queries there, and the machine forwards the others to its own resolver (names-and-diagnostics.md section 2.1): while the machine is out of reach, the device resolves nothing until its tunnel is off. Whoever controls the DNS server can answer a name with the address of something else, so it is better a machine at home than the relay's. Without `--dns` the device keeps its own DNS and uses mesh addresses;
-- **`nett site device peers <name>`** prints the peers of the device's configuration as they are now, for the machines added since it was exported. nett keeps no copy of the device's private key, so it prints no whole configuration;
+- **`nett site device peers <name>`** prints the peers of the device's configuration as they are now, with their preshared keys, for the machines added since it was exported. nett keeps no copy of the device's private key, so it prints no whole configuration;
 - `nett site device remove <name>` revokes the device's credential (identity revocation, auth.md section 10.4) and deletes the rules that name it, as `remove` does for a machine (site.md section 5.1);
 - `nett site devices` lists the devices, the machine whose relay each uses and what its rules name; `--json` gives the full content;
 - Devices and machines share one namespace of names, so rules name either: `nett site allow phone gw 8081/tcp`, `nett site allow mac phone 22/tcp`. A rule with devices on both sides is refused;
@@ -114,17 +114,20 @@ DNS = <the DNS machine's mesh IPv4>, nett.internal   # only with --dns
 
 [Peer]
 PublicKey = <gw's mesh public key>
+PresharedKey = <the device's key with gw>
 Endpoint = <gw's public address>:<relay port>
 AllowedIPs = 100.88.0.2/32, fd…::2/128
 PersistentKeepalive = 25
 
 [Peer]
 PublicKey = <nas's mesh public key>
+PresharedKey = <the device's key with nas>
 Endpoint = <gw's public address>:<relay port>
 AllowedIPs = 100.88.0.4/32, fd…::4/128, <the routes nas advertises>
 ```
 
 - **`AllowedIPs`** of a peer are the machine's mesh addresses, its Edge addresses, so a service it runs behind its Edge can answer and open connections a rule allows, and the routes it advertises;
+- **`PresharedKey`** is HMAC-SHA256 under the site's relay key (site.md section 8) of the label `"nett device psk v1"`, a zero byte, the credential ID and the machine's node ID. It keeps recorded traffic closed when X25519 is broken (ADR 0039). A standard client cannot exchange keys, so it stays the same until the device gets a new credential. The site and the Hub can compute it; each machine receives the keys of the devices linked with it in its desired state;
 - **A peer for every machine** that has joined, whatever the device may reach: the rules decide which machines answer, and the configuration stays valid when rules change. A peer costs nothing until the device sends to it. The configuration therefore names every machine's public key and mesh address, but not its name;
 - **One keepalive**, on the peer of the relay's machine, which always answers: WireGuard clients send to every peer from one socket, so one mapping in the NAT in front of the device serves all peers with the same endpoint. The client would keep trying to handshake with a peer no rule lets answer, so no other peer has a keepalive;
 - A machine or route added after the configuration was exported is not in it: `nett site device peers` prints the peers to add in the device's WireGuard app;
@@ -135,7 +138,7 @@ AllowedIPs = 100.88.0.4/32, fd…::4/128, <the routes nas advertises>
 
 | Level | Content |
 |---|---|
-| Unit tests | Signing and verifying a credential; a revoked, overlapping or unsigned credential is rejected alone; a device without rules is linked with its relay's machine only, and the signed rules name it nowhere; a rule links it with its machines, and removing the device revokes it and strips its rules; a rule between devices is refused; `--dns` adds its rule; the exported configuration has a peer per joined machine, one endpoint and one keepalive. Relay: a device reaches a `dial-only` member known only by its probes, an older probe moves nothing, a member's binding is left alone, a roaming device's sessions follow its data, a machine's do not, nothing is forwarded without a link, and all of it survives a restart. A machine's filter holds every device's addresses, and what it opens to one needs a rule, while the answers to a device's own connections pass |
+| Unit tests | Signing and verifying a credential; a revoked, overlapping or unsigned credential is rejected alone; a device without rules is linked with its relay's machine only, and the signed rules name it nowhere; a rule links it with its machines, and removing the device revokes it and strips its rules; a rule between devices is refused; `--dns` adds its rule; the exported configuration has a peer per joined machine, each with the preshared key that machine's desired state has, one endpoint and one keepalive. Relay: a device reaches a `dial-only` member known only by its probes, an older probe moves nothing, a member's binding is left alone, a roaming device's sessions follow its data, a machine's do not, nothing is forwarded without a link, and all of it survives a restart. A machine's filter holds every device's addresses, and what it opens to one needs a rule, while the answers to a device's own connections pass |
 | Hub integration tests | A push with a device verifies the credential; a revoked credential never comes back; a device disappears only with a revocation |
 | Lab scenario `devices` | Network namespaces with plain `wg` as the devices, a relay on a `public` member, a member behind NAT, and kernel and userspace data planes: a device reaches what its rules allow on the relay's machine and on the member behind NAT, and nothing else; a device without rules reaches nothing; the relay's machine, sending from a device's address, reaches nothing; the member opens a connection to a device a rule allows and to no other, and neither does the relay's machine; a device that changes its address continues its connection; the relay restarts without interrupting it; through its DNS machine a device resolves a member's and a device's name and a name outside the mesh; after `device remove` the device's traffic stops |
 | Real machines | The iPhone with a WireGuard app reaches services at home that its rules allow and nothing else |

@@ -14,6 +14,7 @@ use nett_trust::keys::X25519PublicKey;
 
 use crate::config::{Candidate, DeviceRelayDoc, PeerPathConfig, ProbeToken, Reachability};
 use crate::event::Event;
+use crate::kex::{KEY_REQUEST, KEY_RESPONSE};
 use crate::key::PrivateKey;
 use crate::path::{
     Action, BUSY_RATE, CandidateView, Chosen, LATE_HORIZON, OUTSTANDING_TTL, PathKind, PathStats,
@@ -25,6 +26,11 @@ use crate::probe::{
     SwitchMessage, SwitchTarget, THROUGH_PROBE, THROUGH_REPLY, TUNNEL_PROBE_PORT, Through,
 };
 use crate::punch::{Observations, Punch, PunchEvent};
+
+mod keying;
+
+use self::keying::Keying;
+pub use self::keying::{Agreement, KeyView};
 
 /// Endpoints recorded as blocked at most; a machine has a few relays and public peers.
 pub const MAX_BLOCKED: usize = 64;
@@ -108,6 +114,7 @@ pub struct PeerView {
     pub candidates: Vec<CandidateView>,
     /// Measurement of in-tunnel probes on the current path when path selection state exists.
     pub tunnel: Option<TunnelView>,
+    pub key: KeyView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,6 +170,8 @@ struct Peer {
     linked: bool,
     public_key: X25519PublicKey,
     mesh_addrs: [IpAddr; 2],
+    /// `None` when its public key is of small order: there is no key to agree on with it.
+    keying: Option<Keying>,
     direct_key: Option<ProbeKey>,
     /// Key of the switch messages relayed through the Hub.
     switch_key: Option<ProbeKey>,
@@ -186,8 +195,9 @@ struct Peer {
     latest_probe_ms: u64,
     /// When the paths to it were last probed on request (design/status.md section 4.3).
     probed_on_request: Option<Instant>,
-    /// The restart number of the peer's latest restart notice handled (design/mesh.md section 8.4).
-    heard_restart: Option<u32>,
+    /// When the peer's mesh started, by its clock, from its latest restart notice handled
+    /// (design/mesh.md section 8.4).
+    heard_restart: Option<u64>,
     last_activity: Option<Instant>,
     /// WireGuard's byte count for this peer (received and sent), sampled for the traffic rate.
     bytes: VecDeque<(Instant, u64)>,
@@ -287,12 +297,8 @@ pub struct Prober {
     hub: bool,
     /// The mapped address that `public` nodes report to this machine (design/mesh.md section 6.1).
     observations: Observations,
-    /// Drawn as the mesh starts: what this machine's restart notices carry (design/mesh.md section
-    /// 8.4).
-    restart: u32,
-    /// Peers whose restart notice was just handled, and how long before its notice each started
-    /// (ms), for the caller; at most one per peer.
-    restarted: Vec<(NodeId, u32)>,
+    /// The keys agreed since the caller last took them.
+    agreed: Vec<Agreement>,
     /// Events to be reported by the caller.
     events: Vec<Event>,
     /// The transports' loopback ports whose packets the data plane drops before WireGuard
@@ -458,8 +464,7 @@ impl Prober {
             clock_trusted: false,
             hub: false,
             observations: Observations::default(),
-            restart: random_u32(),
-            restarted: Vec::new(),
+            agreed: Vec::new(),
             events: Vec::new(),
             guarded: BTreeSet::new(),
         }
@@ -475,13 +480,10 @@ impl Prober {
     pub fn restart_notices<'a>(
         &self,
         peers: impl IntoIterator<Item = &'a NodeId>,
+        started_ms: u64,
         now_ms: u64,
-        started_ago: Duration,
     ) -> Vec<Outgoing> {
-        let notice = RestartNotice {
-            restart: self.restart,
-            started_ago_ms: u32::try_from(started_ago.as_millis()).unwrap_or(u32::MAX),
-        };
+        let notice = RestartNotice { started_ms };
         peers
             .into_iter()
             .filter_map(|id| {
@@ -494,32 +496,15 @@ impl Prober {
             .collect()
     }
 
-    /// The peer's path that leads to `endpoint`, for a follower that names where it handshakes
-    /// again; a direct path when none of them does.
-    pub fn route_to(&self, peer: &NodeId, endpoint: SocketAddr) -> Route {
-        self.peers
-            .get(peer)
-            .and_then(|p| p.routes.iter().find(|(r, _)| r.endpoint() == endpoint))
-            .map_or(Route::Direct(endpoint), |(r, _)| *r)
-    }
-
-    /// Peers whose restart notice came since the last call, and how long before its notice each
-    /// started (ms).
-    pub fn take_restarted(&mut self) -> Vec<(NodeId, u32)> {
-        std::mem::take(&mut self.restarted)
-    }
-
-    /// The path the pair is on, where this machine decides it; `None` where it follows.
-    pub fn decided_path(&self, peer: &NodeId) -> Option<Route> {
-        Some(self.peers.get(peer)?.paths.as_ref()?.current())
-    }
-
-    /// A peer restarted and the data plane handshakes with it again on [`Self::decided_path`]:
-    /// path selection waits for that handshake (design/mesh.md section 8.4).
-    pub fn handshaking_again(&mut self, peer: &NodeId, at: Instant) {
-        if let Some(paths) = self.peers.get_mut(peer).and_then(|p| p.paths.as_mut()) {
-            paths.handshake_again(SwitchReason::PeerRestarted, at);
+    /// The path the pair is on, as this machine decides it or last saw the peer.
+    pub fn route(&self, peer: &NodeId) -> Option<Route> {
+        let p = self.peers.get(peer)?;
+        if let Some(paths) = &p.paths {
+            return Some(paths.current());
         }
+        let endpoint = self.endpoint(peer)?;
+        let known = p.routes.iter().find(|(r, _)| r.endpoint() == endpoint);
+        Some(known.map_or(Route::Direct(endpoint), |(r, _)| *r))
     }
 
     /// Takes the events to report.
@@ -600,7 +585,7 @@ impl Prober {
             // The same member keeps what was learned about it; its path selection state is kept when
             // its candidates are unchanged, and reconfigured for the new ones otherwise, so the pair stays
             // on the path it uses (both ends of a two-ended pair stay together)
-            let previous = self
+            let mut previous = self
                 .peers
                 .remove(id)
                 .filter(|p| p.public_key == member.mesh_public_key);
@@ -647,6 +632,13 @@ impl Prober {
                     p.start_unblocked();
                 }
             }
+            let mut keying = previous
+                .as_mut()
+                .and_then(|p| p.keying.take())
+                .or_else(|| Keying::new(private_key, &member.mesh_public_key));
+            if let Some(k) = keying.as_mut() {
+                k.set_decides(matches!(role, Some(Role::Decide | Role::DecideTogether)));
+            }
             let follows_together = role == Some(Role::FollowTogether);
             for (m, (route, _)) in meta.iter().zip(&routes) {
                 let (CandidateMeta::Relay { relay, key, via }, Route::Relay { endpoint, .. }) =
@@ -674,6 +666,7 @@ impl Prober {
                         IpAddr::V4(member.addresses.ipv4),
                         IpAddr::V6(member.addresses.ipv6),
                     ],
+                    keying,
                     direct_key: ProbeKey::direct(private_key, &member.mesh_public_key),
                     switch_key: ProbeKey::path_switch(private_key, &member.mesh_public_key),
                     routes,
@@ -732,12 +725,16 @@ impl Prober {
         }
     }
 
-    /// Endpoint of the current path: with path selection state it is taken from it, otherwise from the first
-    /// candidate (afterwards WireGuard's roaming follows).
+    /// Endpoint of the current path: with path selection state it is taken from it; otherwise it is where
+    /// the peer was last seen, and the first candidate before that (afterwards WireGuard's roaming
+    /// follows).
     pub fn endpoint(&self, peer: &NodeId) -> Option<SocketAddr> {
         let p = self.peers.get(peer)?;
-        match &p.paths {
-            Some(paths) => Some(paths.current().endpoint()),
+        if let Some(paths) = &p.paths {
+            return Some(paths.current().endpoint());
+        }
+        match p.keying.as_ref().and_then(Keying::followed) {
+            Some(followed) => followed,
             None => p.routes.first().map(|(r, _)| r.endpoint()),
         }
     }
@@ -783,6 +780,7 @@ impl Prober {
     /// WireGuard's received byte count for this peer changed: the peer's packets are still arriving
     /// (design/mesh.md section 8.2).
     pub fn on_receive(&mut self, peer: &NodeId, now: Instant) {
+        self.hear(peer, now);
         if let Some(paths) = self.peers.get_mut(peer).and_then(|p| p.paths.as_mut()) {
             paths.on_receive(now);
         }
@@ -808,6 +806,7 @@ impl Prober {
                     jitter_ms: t.jitter_ms(),
                 }
             }),
+            key: p.keying.as_ref().map(Keying::view).unwrap_or_default(),
         })
     }
 
@@ -877,6 +876,11 @@ impl Prober {
         self.observations.own(now)
     }
 
+    /// The desired state has a path to the peer.
+    pub fn is_linked(&self, peer: &NodeId) -> bool {
+        self.peers.get(peer).is_some_and(|p| p.linked)
+    }
+
     pub fn peer_ids(&self) -> impl Iterator<Item = (&NodeId, &X25519PublicKey)> {
         self.peers.iter().map(|(id, p)| (id, &p.public_key))
     }
@@ -928,6 +932,9 @@ impl Prober {
         }
 
         let ids: Vec<NodeId> = self.peers.keys().cloned().collect();
+        for id in &ids {
+            out.extend(self.key_tick(id, now, now_ms));
+        }
         for id in ids {
             // A switch both ends agreed on is carried out before this tick measures: what the tick
             // finds is then about the path the pair is on, and an outage of the path it just left
@@ -942,10 +949,16 @@ impl Prober {
                 .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_WINDOW)
                 || peer.together.as_ref().is_some_and(|t| t.rotation.is_some());
             let busy = busy(&peer.bytes);
+            let keyed = peer.keying.as_ref().is_some_and(Keying::has_key);
             let Some(paths) = peer.paths.as_mut() else {
                 continue;
             };
             paths.set_busy(busy);
+            // Without a key there is no tunnel to propose through, and the exchange chooses where the
+            // two ends start
+            if !keyed {
+                paths.set_hold(true);
+            }
             actions.extend(paths.tick(now, active));
             for action in actions {
                 match action {
@@ -1032,13 +1045,22 @@ impl Prober {
                         to,
                         rehandshake,
                         reason,
-                    } => switches.push(Switch {
-                        peer: id.clone(),
-                        public_key: self.peers[&id].public_key,
-                        to,
-                        rehandshake,
-                        reason,
-                    }),
+                    } => {
+                        // The peer answers on this path and not through the tunnel: it may have
+                        // restarted and have no key, which a new exchange tells (section 4.3)
+                        if reason == SwitchReason::SessionLost
+                            && let Some(k) = self.peers.get_mut(&id).and_then(|p| p.keying.as_mut())
+                        {
+                            k.renew();
+                        }
+                        switches.push(Switch {
+                            peer: id.clone(),
+                            public_key: self.peers[&id].public_key,
+                            to,
+                            rehandshake,
+                            reason,
+                        });
+                    }
                     Action::Propose { index, reason } => {
                         let round = self.next_round(now_ms);
                         if let Some(switch) = self.propose(&id, index, reason, round, now) {
@@ -1352,6 +1374,18 @@ impl Prober {
         at: Instant,
         now_ms: u64,
     ) -> Vec<Outgoing> {
+        match (kind, data.first()) {
+            // WireGuard does not read a guarded port, and key messages go there all the same: the
+            // port is no longer idle once the pair starts on it
+            (Incoming::WgPort | Incoming::ObfsPort, Some(&KEY_REQUEST)) => {
+                return self.on_key_request(kind, from, data, at, now_ms);
+            }
+            (Incoming::WgPort | Incoming::ObfsPort | Incoming::Transport, Some(&KEY_RESPONSE)) => {
+                self.on_key_response(data, at);
+                return vec![];
+            }
+            _ => {}
+        }
         if kind == Incoming::ObfsPort {
             return self
                 .on_packet(Incoming::WgPort, from, data, at, now_ms)
@@ -1393,6 +1427,7 @@ impl Prober {
                 let Some(sender) = self.by_mesh_addr.get(&from.ip()).cloned() else {
                     return vec![];
                 };
+                self.hear(&sender, at);
                 if let Some(peer) = self.peers.get_mut(&sender) {
                     for r in reports {
                         let loss = f64::from(r.loss_permille) / 1000.0;
@@ -1433,11 +1468,10 @@ impl Prober {
                 let Some(head) = OuterProbe::peek(data) else {
                     return vec![];
                 };
-                let Some(key) = self
-                    .by_key_id
-                    .get(&head.key_id)
-                    .and_then(|id| self.peers[id].direct_key.as_ref())
-                else {
+                let Some(id) = self.by_key_id.get(&head.key_id).cloned() else {
+                    return vec![];
+                };
+                let Some(key) = self.peers[&id].direct_key.as_ref() else {
                     return vec![];
                 };
                 let Some(probe) = OuterProbe::verify(data, key, now_ms) else {
@@ -1446,11 +1480,8 @@ impl Prober {
                 // Answered from any address once authenticated, as WireGuard on this port answers
                 // authenticated handshakes from any address (hard rule 2)
                 let reply = probe.reply(self.own_key_id, from).encode(key);
-                if let Some(peer) = self
-                    .by_key_id
-                    .get(&head.key_id)
-                    .and_then(|id| self.peers.get_mut(id))
-                {
+                self.hear(&id, at);
+                if let Some(peer) = self.peers.get_mut(&id) {
                     // Only a probe sent later than every one before teaches anything, so one replayed
                     // from another address teaches nothing
                     let fresh = probe.sent_ms > peer.latest_probe_ms;
@@ -1461,26 +1492,11 @@ impl Prober {
                         if let Some(punch) = peer.punch.as_mut() {
                             punch.on_probe_from(from, paths.role() == Role::FollowTogether);
                         }
-                        // A LAN address no candidate has is where the peer can be reached when another
-                        // NAT sits inside the LAN (design/mesh.md section 6)
-                        let route = Route::Direct(from);
-                        let known = peer.routes[..peer.configured]
-                            .iter()
-                            .any(|(r, _)| *r == route);
-                        if fresh
-                            && paths.role().together()
-                            && crate::lan::is_lan(from.ip())
-                            && !known
-                        {
-                            let index = paths.learn_lan(from, at);
-                            let entry = (route, PathKind::Lan);
-                            if index < peer.routes.len() {
-                                peer.routes[index] = entry;
-                            } else {
-                                peer.routes.push(entry);
-                                peer.meta.push(CandidateMeta::Direct { loopback: false });
-                            }
-                        }
+                    }
+                    // Where the peer can be reached when another NAT sits inside the LAN
+                    // (design/mesh.md section 6)
+                    if fresh {
+                        peer.learn_lan(from, at);
                     }
                 }
                 vec![Outgoing::WgPort {
@@ -1488,7 +1504,9 @@ impl Prober {
                     data: reply.to_vec(),
                 }]
             }
-            (Incoming::WgPort, Some(THROUGH_PROBE)) => self.on_through_probe(from, data, now_ms),
+            (Incoming::WgPort, Some(THROUGH_PROBE)) => {
+                self.on_through_probe(from, data, at, now_ms)
+            }
             (Incoming::WgPort, Some(THROUGH_REPLY)) => {
                 self.on_through_reply(data, at, now_ms);
                 vec![]
@@ -1514,6 +1532,10 @@ impl Prober {
                 else {
                     return vec![];
                 };
+                let outstanding = self.outstanding.get(&reply.seq).cloned();
+                if outstanding.is_some() {
+                    self.hear(&id, at);
+                }
                 // A reply comes back the way its probe went: a candidate reached through the
                 // obfuscated transport is answered through it, any other on the WireGuard port
                 let loopback = |index: usize| {
@@ -1522,7 +1544,7 @@ impl Prober {
                         Some(CandidateMeta::Direct { loopback }) if *loopback == over_transport
                     )
                 };
-                match self.outstanding.get(&reply.seq).cloned() {
+                match outstanding {
                     Some((owner, Pending::Candidate { index, local }, _))
                         if owner == id && loopback(index) =>
                     {
@@ -1595,12 +1617,18 @@ impl Prober {
             return vec![];
         };
         if let Some(notice) = RestartNotice::open(data, &key, now_ms) {
+            // It had no key with this machine: asking it gives both one, on a path that works from
+            // here (section 4.3). One whose key messages arrived since it started needs no asking,
+            // and another key now would undo the handshake it is making with the first
             if let Some(peer) = self.peers.get_mut(sender)
-                && peer.heard_restart != Some(notice.restart)
+                && peer.heard_restart != Some(notice.started_ms)
             {
-                peer.heard_restart = Some(notice.restart);
-                self.restarted.retain(|(id, _)| id != sender);
-                self.restarted.push((sender.clone(), notice.started_ago_ms));
+                peer.heard_restart = Some(notice.started_ms);
+                if let Some(k) = peer.keying.as_mut()
+                    && !k.heard_since(notice.started_ms)
+                {
+                    k.renew();
+                }
             }
             return vec![];
         }
@@ -1738,17 +1766,15 @@ impl Prober {
             }
         }
         let targets = punch.probe_targets(now);
+        let mut punched = None;
         if let Some(addr) = punch.punched() {
             let index = paths.set_punched(addr);
-            let route = (Route::Direct(addr), PathKind::Direct);
-            if index < peer.routes.len() {
-                peer.routes[index] = route;
-            } else {
-                peer.routes.push(route);
-                peer.meta.push(CandidateMeta::Direct { loopback: false });
-            }
+            punched = Some((index, addr));
         }
         let events = punch.take_events();
+        if let Some((index, addr)) = punched {
+            peer.put_direct(index, addr, PathKind::Direct);
+        }
         let key = peer.direct_key.clone();
         if round_used {
             self.round = next_round;
@@ -1862,22 +1888,29 @@ impl Prober {
 
     /// A peer's through probe, forwarded by a relay (ADR 0029): answered, once its member checksum
     /// holds, to where it came from, as a direct probe is.
-    fn on_through_probe(&self, from: SocketAddr, data: &[u8], now_ms: u64) -> Vec<Outgoing> {
+    fn on_through_probe(
+        &mut self,
+        from: SocketAddr,
+        data: &[u8],
+        at: Instant,
+        now_ms: u64,
+    ) -> Vec<Outgoing> {
         let Some(head) = Through::peek(data) else {
             return vec![];
         };
-        let Some(key) = self
-            .by_key_id
-            .get(&head.sender)
-            .and_then(|id| self.peers[id].direct_key.as_ref())
-        else {
+        let Some(id) = self.by_key_id.get(&head.sender).cloned() else {
+            return vec![];
+        };
+        let Some(key) = self.peers[&id].direct_key.as_ref() else {
             return vec![];
         };
         match Through::verify_member(data, key, now_ms) {
             Some(probe) if probe.kind == THROUGH_PROBE && probe.receiver == self.own_key_id => {
+                let reply = probe.encode_reply(key).to_vec();
+                self.hear(&id, at);
                 vec![Outgoing::WgPort {
                     to: from,
-                    data: probe.encode_reply(key).to_vec(),
+                    data: reply,
                 }]
             }
             _ => vec![],
@@ -1903,6 +1936,7 @@ impl Prober {
         if reply.kind != THROUGH_REPLY || reply.receiver != self.own_key_id {
             return;
         }
+        self.hear(&id, at);
         let Some((
             owner,
             Pending::Through {
@@ -1987,6 +2021,8 @@ fn random_u32() -> u32 {
 mod tests {
     use super::*;
     use crate::config::{Candidate, ProbeToken};
+    use crate::dataplane::UdpPort;
+    use crate::key::PresharedKey;
     use crate::probe::{OuterProbe, OuterReply, RELAY_REPLY};
     use crate::testutil::{Mesh, node_id};
     use nett_trust::admission::admit;
@@ -2019,6 +2055,71 @@ mod tests {
         prober: Prober,
         wg: SocketAddr,
         mesh: SocketAddr,
+        /// What the prober is started with: its key pair, and its paths.
+        n: u8,
+        reach: Reachability,
+        paths: BTreeMap<NodeId, PeerPathConfig>,
+        /// The key WireGuard has for the peer.
+        key: Option<PresharedKey>,
+    }
+
+    impl Node {
+        fn new(n: u8, reach: Reachability, paths: BTreeMap<NodeId, PeerPathConfig>) -> Self {
+            Self {
+                id: node_id(n),
+                prober: Prober::new(&keypair(n).1),
+                wg: addr(&format!("203.0.113.{n}:41820")),
+                mesh: addr(&format!("100.88.0.{n}:41821")),
+                n,
+                reach,
+                paths,
+                key: None,
+            }
+        }
+
+        fn configure(&mut self, members: &BTreeMap<NodeId, Member>) {
+            self.prober.update(
+                &self.id,
+                self.reach,
+                &keypair(self.n).0,
+                members,
+                &self.paths,
+                Loopbacks::NONE,
+            );
+        }
+
+        fn peer(&self) -> NodeId {
+            node_id(3 - self.n)
+        }
+
+        /// WireGuard kept the pair's key, the same at both ends.
+        fn resume(&mut self) {
+            self.key = Some(PresharedKey::from_bytes([7; 32]));
+            self.prober.resume_key(&self.peer(), Instant::now());
+        }
+
+        /// The machine starts again: nothing is left of its keys and sessions.
+        fn restart(&mut self, members: &BTreeMap<NodeId, Member>) {
+            let trusted = self.prober.clock_trusted;
+            self.prober = Prober::new(&keypair(self.n).1);
+            self.prober.set_clock_trusted(trusted);
+            self.key = None;
+            self.configure(members);
+        }
+
+        /// What the engine does: the keys agreed go to the data plane.
+        fn take_keys(&mut self) -> Vec<Agreement> {
+            let agreed = self.prober.take_agreed();
+            if let Some(a) = agreed.last() {
+                self.key = Some(a.key.clone());
+            }
+            agreed
+        }
+    }
+
+    /// Both ends hold the same key, so WireGuard has a session between them.
+    fn keyed(a: &Node, b: &Node) -> bool {
+        a.key.is_some() && a.key == b.key
     }
 
     /// A (dial-only, decider) reaches B (public) via direct or relay R; the simulated network delivers
@@ -2038,9 +2139,11 @@ mod tests {
         /// In-tunnel packets from B to A are additionally queued this long (B's uplink is filled, the queue is
         /// deep).
         tunnel_queue: Duration,
+        members: BTreeMap<NodeId, Member>,
         /// In-tunnel replies in the queue: (delivery time, content).
         queued: Vec<(Instant, Vec<u8>)>,
         now: Instant,
+        now_ms: u64,
         switches: Vec<(Instant, Switch)>,
     }
 
@@ -2060,8 +2163,7 @@ mod tests {
         /// A starts with these endpoints recorded as blocked, as after a restart.
         fn with_blocked(blocked: BTreeSet<SocketAddr>) -> Self {
             let mesh = Mesh::new(&[1, 2]);
-            let (a_priv, a_pub) = keypair(1);
-            let (b_priv, b_pub) = keypair(2);
+            let (a_pub, b_pub) = (keypair(1).1, keypair(2).1);
             let anchors =
                 TrustAnchors::from_doc(&mesh.desired(1, vec![]).trust_anchors).expect("anchors");
             let members: BTreeMap<NodeId, Member> = [(1, a_pub), (2, b_pub)]
@@ -2102,41 +2204,24 @@ mod tests {
                 )]
                 .into()
             };
-            let mut a = Node {
-                id: node_id(1),
-                prober: Prober::new(&a_pub),
-                wg: addr("203.0.113.1:41820"),
-                mesh: addr("100.88.0.1:41821"),
-            };
+            let mut a = Node::new(
+                1,
+                Reachability::DialOnly,
+                paths(2, Reachability::Public, TOKEN_A, "198.51.100.2:41820"),
+            );
             let mut b = Node {
-                id: node_id(2),
-                prober: Prober::new(&b_pub),
                 wg: addr("198.51.100.2:41820"),
-                mesh: addr("100.88.0.2:41821"),
+                ..Node::new(
+                    2,
+                    Reachability::Public,
+                    paths(1, Reachability::DialOnly, TOKEN_B, "203.0.113.1:41820"),
+                )
             };
             a.prober.set_blocked(blocked);
-            a.prober.update(
-                &a.id,
-                Reachability::DialOnly,
-                &a_priv,
-                &members,
-                &paths(2, Reachability::Public, TOKEN_A, "198.51.100.2:41820"),
-                Loopbacks::NONE,
-            );
-            b.prober.update(
-                &b.id,
-                Reachability::Public,
-                &b_priv,
-                &members,
-                &paths(1, Reachability::DialOnly, TOKEN_B, "203.0.113.1:41820"),
-                Loopbacks::NONE,
-            );
             for node in [&mut a, &mut b] {
-                let peer = if node.id == node_id(1) {
-                    node_id(2)
-                } else {
-                    node_id(1)
-                };
+                node.configure(&members);
+                node.resume();
+                let peer = node.peer();
                 node.prober.mark_active(&peer, Instant::now());
             }
             Self {
@@ -2148,8 +2233,10 @@ mod tests {
                 b_wg_to_relay: true,
                 relay_forwards_through: true,
                 tunnel_queue: Duration::ZERO,
+                members,
                 queued: Vec::new(),
                 now: Instant::now(),
+                now_ms: 1_800_000_000_000,
                 switches: Vec::new(),
             }
         }
@@ -2159,7 +2246,7 @@ mod tests {
             let head = OuterProbe::peek(data)?;
             for token in [TOKEN_A, TOKEN_B] {
                 let key = ProbeKey::from_token(&token);
-                if let Some(p) = OuterProbe::verify(data, &key, 0) {
+                if let Some(p) = OuterProbe::verify(data, &key, self.now_ms) {
                     let reply = OuterReply {
                         kind: RELAY_REPLY,
                         key_id: head.key_id,
@@ -2174,6 +2261,9 @@ mod tests {
         }
 
         fn current_up(&self) -> bool {
+            if !keyed(&self.a, &self.b) {
+                return false;
+            }
             match self.a.prober.desired_endpoint(&self.b.id) {
                 Some(e) if e == self.relay => self.relay_up && self.b_wg_to_relay,
                 _ => self.direct_up,
@@ -2183,41 +2273,53 @@ mod tests {
         /// Delivers a packet sent by a node; the other side's reply is delivered back immediately (the
         /// round-trip time is treated as 0, determined by the granularity of tick).
         fn deliver(&mut self, from_a: bool, out: Outgoing) {
+            self.a.take_keys();
+            self.b.take_keys();
             let up = self.current_up();
             let (src, dst) = if from_a {
                 (&mut self.a, &mut self.b)
             } else {
                 (&mut self.b, &mut self.a)
             };
-            let now = self.now;
+            let (now, now_ms) = (self.now, self.now_ms);
             match out {
-                // A through probe: R forwards it to the other end and that end's reply back, over
-                // R's legs to both (the checks on R are nett-relay's)
+                // A through probe or a key request: R forwards it to the other end and that end's
+                // answer back, over R's legs to both (the checks on R are nett-relay's)
                 Outgoing::WgPort { to, data }
-                    if to == self.relay && data.first() == Some(&THROUGH_PROBE) =>
+                    if to == self.relay
+                        && matches!(data.first(), Some(&(THROUGH_PROBE | KEY_REQUEST))) =>
                 {
                     if self.relay_up && self.relay_forwards_through && self.b_wg_to_relay {
                         let relay = self.relay;
-                        for reply in dst.prober.on_packet(Incoming::WgPort, relay, &data, now, 0) {
+                        for reply in
+                            dst.prober
+                                .on_packet(Incoming::WgPort, relay, &data, now, now_ms)
+                        {
                             if let Outgoing::WgPort { to, data } = reply
                                 && to == relay
                             {
-                                src.prober.on_packet(Incoming::WgPort, relay, &data, now, 0);
+                                src.prober
+                                    .on_packet(Incoming::WgPort, relay, &data, now, now_ms);
                             }
                         }
                     }
                 }
                 Outgoing::Tunnel { data, .. } if up => {
-                    for reply in dst
-                        .prober
-                        .on_packet(Incoming::Tunnel, src.mesh, &data, now, 0)
+                    for reply in
+                        dst.prober
+                            .on_packet(Incoming::Tunnel, src.mesh, &data, now, now_ms)
                     {
                         if let Outgoing::Tunnel { data, .. } = reply {
                             if from_a && !self.tunnel_queue.is_zero() {
                                 self.queued.push((now + self.tunnel_queue, data));
                             } else {
-                                src.prober
-                                    .on_packet(Incoming::Tunnel, dst.mesh, &data, now, 0);
+                                src.prober.on_packet(
+                                    Incoming::Tunnel,
+                                    dst.mesh,
+                                    &data,
+                                    now,
+                                    now_ms,
+                                );
                             }
                         }
                     }
@@ -2230,17 +2332,17 @@ mod tests {
                     {
                         let src = if from_a { &mut self.a } else { &mut self.b };
                         src.prober
-                            .on_packet(Incoming::WgPort, self.relay, &reply, now, 0);
+                            .on_packet(Incoming::WgPort, self.relay, &reply, now, now_ms);
                     }
                 }
                 Outgoing::WgPort { data, .. } if self.direct_up => {
                     for reply in dst
                         .prober
-                        .on_packet(Incoming::WgPort, src.wg, &data, now, 0)
+                        .on_packet(Incoming::WgPort, src.wg, &data, now, now_ms)
                     {
                         if let Outgoing::WgPort { data, .. } = reply {
                             src.prober
-                                .on_packet(Incoming::WgPort, dst.wg, &data, now, 0);
+                                .on_packet(Incoming::WgPort, dst.wg, &data, now, now_ms);
                         }
                     }
                 }
@@ -2252,7 +2354,8 @@ mod tests {
             let end = self.now + d;
             while self.now < end {
                 self.now += Duration::from_millis(100);
-                let now = self.now;
+                self.now_ms += 100;
+                let (now, now_ms) = (self.now, self.now_ms);
                 let (due, rest) = std::mem::take(&mut self.queued)
                     .into_iter()
                     .partition::<Vec<_>, _>(|(at, _)| *at <= now);
@@ -2260,15 +2363,21 @@ mod tests {
                 for (at, data) in due {
                     self.a
                         .prober
-                        .on_packet(Incoming::Tunnel, self.b.mesh, &data, at, 0);
+                        .on_packet(Incoming::Tunnel, self.b.mesh, &data, at, now_ms);
                 }
                 // With traffic: while the current path works, B's packets keep arriving
-                if self.current_up() {
+                let up = self.current_up();
+                if up {
                     let b = self.b.id.clone();
                     self.a.prober.on_receive(&b, now);
                 }
-                let (a_out, a_switches) = self.a.prober.tick(self.now, 0);
-                let (b_out, b_switches) = self.b.prober.tick(self.now, 0);
+                for node in [&mut self.a, &mut self.b] {
+                    let peer = node.peer();
+                    node.prober
+                        .on_wireguard(&peer, None, UdpPort::WireGuard, up, now);
+                }
+                let (a_out, a_switches) = self.a.prober.tick(self.now, self.now_ms);
+                let (b_out, b_switches) = self.b.prober.tick(self.now, self.now_ms);
                 assert!(b_switches.is_empty(), "the follower never switches");
                 self.switches
                     .extend(a_switches.into_iter().map(|s| (self.now, s)));
@@ -2554,8 +2663,7 @@ mod tests {
 
         fn build(punch: bool) -> Self {
             let mesh = Mesh::new(&[1, 2]);
-            let (a_priv, a_pub) = keypair(1);
-            let (b_priv, b_pub) = keypair(2);
+            let (a_pub, b_pub) = (keypair(1).1, keypair(2).1);
             let anchors =
                 TrustAnchors::from_doc(&mesh.desired(1, vec![]).trust_anchors).expect("anchors");
             let members: BTreeMap<NodeId, Member> = [(1, a_pub), (2, b_pub)]
@@ -2588,44 +2696,25 @@ mod tests {
                     )]
                     .into()
                 };
-            let mut a = Node {
-                id: node_id(1),
-                prober: Prober::new(&a_pub),
-                wg: addr("203.0.113.1:41820"),
-                mesh: addr("100.88.0.1:41821"),
+            let punch = |mut candidates: Vec<Candidate>| {
+                candidates.extend(punch.then_some(Candidate::Punch));
+                candidates
             };
-            let mut b = Node {
-                id: node_id(2),
-                prober: Prober::new(&b_pub),
-                wg: addr("192.0.2.2:41820"),
-                mesh: addr("100.88.0.2:41821"),
-            };
-            a.prober.update(
-                &a.id,
+            let mut a = Node::new(
+                1,
                 Reachability::DialOnly,
-                &a_priv,
-                &members,
-                &paths(2, {
-                    let mut c = vec![relay(0, TOKEN_A), relay(1, TOKEN_A)];
-                    c.extend(punch.then_some(Candidate::Punch));
-                    c
-                }),
-                Loopbacks::NONE,
+                paths(2, punch(vec![relay(0, TOKEN_A), relay(1, TOKEN_A)])),
             );
-            b.prober.update(
-                &b.id,
+            let mut b = Node::new(
+                2,
                 Reachability::DialOnly,
-                &b_priv,
-                &members,
-                &paths(1, {
-                    let mut c = vec![relay(1, TOKEN_B), relay(0, TOKEN_B)];
-                    c.extend(punch.then_some(Candidate::Punch));
-                    c
-                }),
-                Loopbacks::NONE,
+                paths(1, punch(vec![relay(1, TOKEN_B), relay(0, TOKEN_B)])),
             );
             let now = Instant::now();
-            for (node, peer) in [(&mut a, node_id(2)), (&mut b, node_id(1))] {
+            for node in [&mut a, &mut b] {
+                node.configure(&members);
+                node.resume();
+                let peer = node.peer();
                 node.prober.mark_active(&peer, now);
                 node.prober.set_clock_trusted(true);
             }
@@ -2653,8 +2742,7 @@ mod tests {
 
         /// A new desired state for B: its candidates to A are now `candidates`.
         fn reconfigure_b(&mut self, candidates: Vec<Candidate>) {
-            let (b_priv, _) = keypair(2);
-            let paths = [(
+            self.b.paths = [(
                 node_id(1),
                 PeerPathConfig {
                     reachability: Reachability::DialOnly,
@@ -2663,15 +2751,7 @@ mod tests {
                 },
             )]
             .into();
-            let b = self.b.id.clone();
-            self.b.prober.update(
-                &b,
-                Reachability::DialOnly,
-                &b_priv,
-                &self.members,
-                &paths,
-                Loopbacks::NONE,
-            );
+            self.b.configure(&self.members);
         }
 
         /// B's candidate through relay `i`, as configured at the start.
@@ -2691,6 +2771,9 @@ mod tests {
         }
 
         fn tunnel_up(&mut self, lossy: bool) -> bool {
+            if !keyed(&self.a, &self.b) {
+                return false;
+            }
             let (a, b) = self.endpoints();
             // The punched direct path: both ends point to the other side's mapped address
             if a == Some(self.mapped[1]) && b == Some(self.mapped[0]) {
@@ -2712,6 +2795,8 @@ mod tests {
 
         fn deliver(&mut self, from_a: bool, out: Outgoing) {
             let (now, now_ms) = (self.now, self.now_ms);
+            self.a.take_keys();
+            self.b.take_keys();
             match out {
                 Outgoing::Tunnel { data, .. } => {
                     if !self.tunnel_up(true) {
@@ -2743,7 +2828,25 @@ mod tests {
                     if !self.relay_up[i] {
                         return;
                     }
-                    let src = if from_a { &mut self.a } else { &mut self.b };
+                    let (src, dst) = if from_a {
+                        (&mut self.a, &mut self.b)
+                    } else {
+                        (&mut self.b, &mut self.a)
+                    };
+                    if data.first() == Some(&KEY_REQUEST) {
+                        for reply in dst
+                            .prober
+                            .on_packet(Incoming::WgPort, to, &data, now, now_ms)
+                        {
+                            if let Outgoing::WgPort { to: back, data } = reply
+                                && back == to
+                            {
+                                src.prober
+                                    .on_packet(Incoming::WgPort, to, &data, now, now_ms);
+                            }
+                        }
+                        return;
+                    }
                     for token in [TOKEN_A, TOKEN_B] {
                         let key = ProbeKey::from_token(&token);
                         if let Some(p) = OuterProbe::verify(&data, &key, now_ms) {
@@ -2849,6 +2952,14 @@ mod tests {
                 for (_, from_a, data) in due {
                     self.through_hub(from_a, data);
                 }
+                self.a.take_keys();
+                self.b.take_keys();
+                let up = self.tunnel_up(false);
+                for node in [&mut self.a, &mut self.b] {
+                    let peer = node.peer();
+                    node.prober
+                        .on_wireguard(&peer, None, UdpPort::WireGuard, up, now);
+                }
                 let (a_out, a_sw) = self.a.prober.tick(self.now, self.now_ms);
                 let (b_out, b_sw) = if self.now >= self.b_from {
                     self.b.prober.tick(self.now, self.now_ms)
@@ -2868,6 +2979,213 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Neither end has a key: they agree on one over the direct path and start there.
+    #[test]
+    fn a_pair_without_a_key_agrees_on_one() {
+        let mut net = Net::new();
+        net.a.restart(&net.members);
+        net.b.restart(&net.members);
+        net.run(Duration::from_millis(200));
+        assert!(keyed(&net.a, &net.b));
+        assert_eq!(net.a.prober.desired_endpoint(&net.b.id), Some(net.b.wg));
+        net.a.prober.mark_active(&net.b.id, net.now);
+        net.run(Duration::from_secs(20));
+        assert!(
+            net.a.prober.peers[&net.b.id]
+                .paths
+                .as_ref()
+                .expect("paths")
+                .tunnel_established()
+        );
+    }
+
+    /// With the direct path down, the exchange goes to the next one, and the pair starts there.
+    #[test]
+    fn the_exchange_goes_from_path_to_path() {
+        let mut net = Net::new();
+        net.direct_up = false;
+        net.a.restart(&net.members);
+        net.b.restart(&net.members);
+        net.run(Duration::from_millis(1_500));
+        assert!(keyed(&net.a, &net.b));
+        assert_eq!(net.a.prober.desired_endpoint(&net.b.id), Some(net.relay));
+    }
+
+    /// One end restarts while the pair is in use: the key both have is a new one within a second,
+    /// whichever end it was, and the follower's is told by where its request came from.
+    #[test]
+    fn an_end_that_restarts_gets_a_new_key_at_once() {
+        for restarts_a in [true, false] {
+            let mut net = Net::new();
+            net.run(Duration::from_secs(10));
+            let before = net.b.key.clone();
+            assert!(before.is_some() && keyed(&net.a, &net.b));
+            let members = net.members.clone();
+            let node = if restarts_a { &mut net.a } else { &mut net.b };
+            node.restart(&members);
+            net.run(Duration::from_secs(1));
+            assert!(keyed(&net.a, &net.b), "restarts a: {restarts_a}");
+            assert_ne!(net.b.key, before);
+            assert_eq!(net.a.prober.desired_endpoint(&net.b.id), Some(net.b.wg));
+        }
+    }
+
+    /// A re-handshake ends the session until it completes: that asks for no key, which would undo it. A
+    /// session still missing 15 seconds later does.
+    #[test]
+    fn a_re_handshake_asks_for_no_key() {
+        let mut net = Net::new();
+        net.run(Duration::from_secs(30));
+        assert!(keyed(&net.a, &net.b));
+        let b = net.b.id.clone();
+        let asks = |net: &mut Net, after: Duration| {
+            let (now, now_ms) = (net.now + after, net.now_ms + after.as_millis() as u64);
+            net.a.prober.mark_active(&b, now);
+            net.a
+                .prober
+                .on_wireguard(&b, None, UdpPort::WireGuard, false, now);
+            net.a.prober.key_tick(&b, now, now_ms).is_some()
+        };
+        assert!(!asks(&mut net, Duration::from_millis(100)));
+        assert!(!asks(&mut net, Duration::from_secs(14)));
+        assert!(asks(&mut net, Duration::from_secs(16)));
+    }
+
+    /// A restart notice that arrives once the restarted peer was heard asks for nothing: another key
+    /// would undo the handshake the two are making. One from a later start does.
+    #[test]
+    fn a_restart_notice_after_the_exchange_changes_nothing() {
+        let mut net = Net::new();
+        net.run(Duration::from_secs(10));
+        let started_ms = net.now_ms;
+        net.b.restart(&net.members);
+        net.run(Duration::from_secs(1));
+        let key = net.b.key.clone();
+        assert!(key.is_some() && keyed(&net.a, &net.b));
+        let told = |net: &mut Net, started_ms: u64| {
+            let a = net.a.id.clone();
+            let out = net.b.prober.restart_notices([&a], started_ms, net.now_ms);
+            let [Outgoing::Hub { data, .. }] = out.as_slice() else {
+                panic!("one notice: {out:?}");
+            };
+            let from = net.b.id.clone();
+            net.a
+                .prober
+                .on_hub_message(&from, data, net.now, net.now_ms);
+            net.run(Duration::from_secs(1));
+        };
+        told(&mut net, started_ms);
+        assert_eq!((&net.a.key, &net.b.key), (&key, &key));
+        let later = net.now_ms;
+        told(&mut net, later);
+        assert!(keyed(&net.a, &net.b));
+        assert_ne!(net.a.key, key);
+    }
+
+    /// The key is renewed every two minutes while the pair is used.
+    #[test]
+    fn a_pair_in_use_renews_its_key() {
+        let mut net = Net::new();
+        net.run(Duration::from_secs(5));
+        let mut keys = vec![net.a.key.clone()];
+        for _ in 0..(6 * 60) {
+            let (a, b) = (net.a.id.clone(), net.b.id.clone());
+            net.a.prober.mark_active(&b, net.now);
+            net.b.prober.mark_active(&a, net.now);
+            net.run(Duration::from_secs(1));
+            assert!(keyed(&net.a, &net.b));
+            if keys.last() != Some(&net.a.key) {
+                keys.push(net.a.key.clone());
+            }
+        }
+        assert_eq!(keys.len(), 4);
+    }
+
+    /// Both ends `dial-only` and without a key, whichever relays work: they agree through one that
+    /// does and start on it together, also when one end starts later.
+    #[test]
+    fn a_dial_only_pair_without_a_key_starts_on_one_relay() {
+        for relay_up in [[true, true], [true, false], [false, true]] {
+            for late in [0, 300, 4_000] {
+                let mut pair = Pair::new();
+                pair.relay_up = relay_up;
+                pair.a.restart(&pair.members);
+                pair.b.restart(&pair.members);
+                pair.b_from = pair.now + Duration::from_millis(late);
+                pair.run(Duration::from_secs(12));
+                assert!(keyed(&pair.a, &pair.b), "{relay_up:?} {late}");
+                let (a, b) = pair.endpoints();
+                assert_eq!(a, b, "{relay_up:?} {late}");
+                assert!(pair.tunnel_up(false), "{relay_up:?} {late}");
+            }
+        }
+    }
+
+    /// One end of a `dial-only` pair restarts after the pair moved to the second relay: both meet on
+    /// one relay again, with a new key.
+    #[test]
+    fn a_dial_only_end_that_restarts_meets_the_other_again() {
+        for restarts_a in [true, false] {
+            let mut pair = Pair::new();
+            pair.relay_up = [false, true];
+            pair.run(Duration::from_secs(60));
+            pair.relay_up = [true, true];
+            pair.run(Duration::from_secs(5));
+            assert!(pair.tunnel_up(false));
+            let before = pair.a.key.clone();
+            let members = pair.members.clone();
+            let node = if restarts_a { &mut pair.a } else { &mut pair.b };
+            node.restart(&members);
+            pair.run(Duration::from_secs(2));
+            assert!(pair.tunnel_up(false), "restarts a: {restarts_a}");
+            assert_ne!(pair.a.key, before);
+        }
+    }
+
+    /// A peer that answers probes and no key request is reported once, and no longer as soon as it
+    /// answers.
+    #[test]
+    fn an_exchange_that_fails_is_reported() {
+        let mut net = Net::new();
+        net.b.restart(&net.members);
+        net.b.prober.peers.get_mut(&net.a.id).expect("a").keying = None;
+        net.a.restart(&net.members);
+        net.run(Duration::from_secs(60));
+        let b = net.b.id.clone();
+        let failing = |net: &Net| {
+            let view = net.a.prober.peer_view(&b, net.now).expect("view");
+            (
+                view.key.agreed_at.is_some(),
+                view.key.failing_since.is_some(),
+            )
+        };
+        assert_eq!(failing(&net), (false, true));
+        let events = net.a.prober.take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::KeyExchangeFailing { .. }))
+                .count(),
+            1
+        );
+        net.b.restart(&net.members);
+        net.run(Duration::from_secs(16));
+        assert_eq!(failing(&net), (true, false));
+    }
+
+    /// A member the desired state has no path to gets no key.
+    #[test]
+    fn a_member_without_a_path_gets_no_answer() {
+        let mut net = Net::new();
+        net.b.paths.clear();
+        net.a.restart(&net.members);
+        net.b.restart(&net.members);
+        net.run(Duration::from_secs(20));
+        assert_eq!((&net.a.key, &net.b.key), (&None, &None));
+        assert!(net.b.prober.without_key().is_empty());
+        assert_eq!(net.a.prober.without_key(), [net.b.id.clone()]);
     }
 
     #[test]
@@ -3043,6 +3361,7 @@ mod tests {
             .into(),
             loopbacks,
         );
+        a.resume_key(&node_id(2), Instant::now());
         let key = ProbeKey::direct(&b_priv, &a_pub).expect("key");
         (a, key, KeyId::of(b_pub.as_bytes()))
     }

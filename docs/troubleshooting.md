@@ -23,6 +23,8 @@ On the computer that holds the site, `nett site status` shows every machine as t
   nett filters `nett0` itself and denies everything the access rules do not allow, so this opens nothing more. `nett doctor` and `sudo nett install` say when ufw is in the way.
 - **DSM's firewall** on a Synology NAS applies to `nett0` too. When it denies what no rule allows, add an allow rule for the mesh prefixes in Control Panel → Security → Firewall; as with ufw, nett's own filter still decides what gets through. nett does not read DSM's firewall settings, so `nett doctor` reports nothing about them: look there when other machines see the NAS as unreachable ([design/dsm.md](design/dsm.md) section 9).
 
+- **`no new key with peer ...`** in `nett status`: the peer answers, but the two cannot agree on a key, without which they are not connected ([design/mesh.md](design/mesh.md) section 4.3). Check that both run the same release (`nett --version`, or `nett site status` for all): releases before 0.18 do not connect to later ones. Otherwise something on the way drops UDP packets of about 1300 bytes while smaller ones pass; nett tries the pair's other paths by itself.
+
 ## A relay behind a reverse proxy does not connect
 
 Members reach such a relay through the proxy on its machine, by the domain given to `nett site relay --domain` ([design/mesh.md](design/mesh.md) section 5.3). When the TLS path to it fails, the member's log (`journalctl -u nett` on Linux) gives the reason in a `TLS relay connection failed` warning, when the failure starts or its reason changes and every 10 minutes while it lasts:

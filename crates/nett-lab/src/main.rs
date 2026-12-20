@@ -76,6 +76,8 @@ const USAGE: &str = "usage:
       filters in its own data plane, as on DSM)
   nett-lab run chosen-path --topology failover.toml --nett <path/to/nett> --out <dir>
       (scenario 40: the pair moves to the chosen relay, leaves it while it fails and returns to it)
+  nett-lab run key-exchange --topology failover.toml --nett <path/to/nett> --out <dir>
+      (scenario 41: without the key exchange there is no session; a key in use outlives its failure)
   nett-lab run hub --topology direct.toml --nett <path/to/nett> --out <dir> [--soak SECONDS]
       (nett-hub next to nett; --soak then keeps changing and pinging, samples memory into
       soak.csv, rests 10 minutes and checks that memory stayed flat)
@@ -277,6 +279,7 @@ fn run() -> anyhow::Result<bool> {
                 "access" => scenario::access(&topology, &nett()?, &out)?,
                 "serve" => scenario::serve(&topology, &nett()?, &out)?,
                 "limits" => scenario::limits(&topology, &nett()?, &out)?,
+                "key-exchange" => scenario::key_exchange(&topology, &nett()?, &out)?,
                 "chosen-path" => scenario::chosen_path(&topology, &nett()?, &out)?,
                 "hub" => scenario::hub(&topology, &nett()?, &out, soak)?,
                 "hub-relay" => scenario::hub_relay(&topology, &nett()?, &out)?,

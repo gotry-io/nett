@@ -158,6 +158,7 @@ Checked items are met; the others say what verifies them.
   - [x] Batched receive and send in the userspace data plane on Linux (`recvmmsg`, `sendmmsg`): obfuscated UDP to a machine's port at 95-99% of plain kernel WireGuard on one CPU (design/obfuscation.md section 9)
   - [x] The userspace data plane under a handshake flood: the pair leaves a path for its loss only for one measured to lose less, and compares paths that lose alike on latency (mesh.md section 8.2); the loss is the socket's buffer filling while the kernel processes the flood (design/userspace.md section 9)
 - [x] A Mac as a smart gateway, forwarding connections as on DSM ([design/mesh.md](design/mesh.md) section 10.2; CI, through a utun; on the site, the reverse proxy on an entry node reaches a web service on a virtual machine through the Mac that runs it, and its other ports stay closed)
+- [ ] Post-quantum key exchange (ADR 0039): between members, with the Hub, and a preshared key for devices. It comes with 0.18, to which no earlier release connects
 - Then QUIC transport
 - Hole punching when both sides are behind symmetric NAT (port guessing)
 - A Mac laptop changing networks and waking from sleep, measured when one joins a site (the mesh's handling of network changes is in [design/userspace.md](design/userspace.md) section 6.4)

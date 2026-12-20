@@ -111,7 +111,8 @@ impl ServerCertVerifier for SystemCertificates {
 /// TLS 1.2 as well, which some proxies still end at.
 pub fn connector(check: &TlsCheck) -> Result<TlsConnector, ConnectError> {
     if let TlsCheck::Fingerprint(fingerprint) = check {
-        return crate::pin::connector(*fingerprint)
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        return crate::pin::connector(provider, *fingerprint)
             .map_err(|e| ConnectError::Config(e.to_string()));
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());

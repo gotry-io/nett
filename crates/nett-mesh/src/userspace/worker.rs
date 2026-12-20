@@ -53,7 +53,7 @@ pub(super) enum Command {
         SyncSender<Result<(), UnknownPeer>>,
     ),
     Rehandshake(PeerSpec, SyncSender<Result<(), UnknownPeer>>),
-    RehandshakeRestarted(PeerSpec, SystemTime, SyncSender<Option<SocketAddr>>),
+    HandshakeNow(PeerSpec, SyncSender<()>),
     Stats(SyncSender<Vec<PeerStat>>),
     Filter(FilterSpec, SyncSender<()>),
     /// The kernel's netfilter has its first rule set in place (design/userspace.md section 4.2).
@@ -437,9 +437,10 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                 Command::Rehandshake(peer, reply) => {
                     let _ = reply.send(self.plane.rehandshake(&peer));
                 }
-                Command::RehandshakeRestarted(peer, started, reply) => {
-                    let now = SystemTime::now();
-                    let _ = reply.send(self.plane.rehandshake_restarted(&peer, started, now));
+                Command::HandshakeNow(peer, reply) => {
+                    self.plane.handshake_now(&peer, Instant::now(), out);
+                    self.execute(out);
+                    let _ = reply.send(());
                 }
                 Command::Stats(reply) => {
                     let _ = reply.send(self.plane.stats(SystemTime::now()));

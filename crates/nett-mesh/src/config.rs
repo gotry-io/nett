@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use nett_core::prefix::IpPrefix;
 
+use crate::key::PresharedKey;
 use crate::probe::TUNNEL_PROBE_PORT;
 
 /// The site exports this file and the mesh reads it from the machine's configuration directory.
@@ -83,10 +84,10 @@ pub struct DeviceDoc {
     pub credential: SignedPayload,
     /// The member whose relay the device uses. Not signed: a relay only sees ciphertext.
     pub relay: NodeId,
-    /// This machine is a WireGuard peer of the device. Not signed: the signed rules decide what the
-    /// device reaches here (design/devices.md section 4).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub linked: bool,
+    /// This machine is a WireGuard peer of the device, with this preshared key (design/devices.md
+    /// section 8). Not signed: the signed rules decide what the device reaches here (section 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<PresharedKey>,
     /// The device's name, not signed, used only for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<NodeName>,
