@@ -815,6 +815,7 @@ jobs:
               Scenario 31: a served port reaches a loopback service from an allowed member only, never from outside the mesh | serve --topology crates/nett-lab/topologies/serve.toml
               Hub: push, apply, the mesh keeps working when the Hub stops, catch-up after recovery, forged members and old-version rules are rejected (design/hub.md section 10) | hub --topology crates/nett-lab/topologies/direct.toml
               Scenario 35: a machine that restarts tells its peers through the Hub, and each pair agrees on a new key and is connected again within 2 seconds | hub-restart --topology crates/nett-lab/topologies/hub-restart.toml
+              Relays through the Hub: the pair moves to the other relay together when theirs stops, onto the LAN, to TLS without UDP, and back (design/hub.md section 9) | hub-relay --topology crates/nett-lab/topologies/hub-relay.toml
               Several signing computers: a second computer links and signs with its own key, and removing it signs again what it signed while the mesh keeps working (ADR 0036) | signers --topology crates/nett-lab/topologies/direct.toml
           - group: handshake
             title: WireGuard handshake

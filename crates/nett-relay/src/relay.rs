@@ -205,9 +205,10 @@ struct Member {
     /// Where the latest probe of a `dial-only` member came from, its WireGuard port, and when it was
     /// sent: a device's handshakes for the member go there (design/devices.md section 7).
     probed: Option<(SocketAddr, u64)>,
-    /// Where its latest probe over TLS or the obfuscated port came from, and when it was sent: like
-    /// `probed`, where a key request for it goes before it has an address.
-    transport: Option<(PeerAddr, u64)>,
+    /// The TLS connection and the source on the obfuscated port its latest probe over each came from,
+    /// and when it was sent: with `probed`, every place the member is known to be.
+    tls: Option<(ConnId, u64)>,
+    obfs: Option<(SocketAddr, u64)>,
     /// The address of a `public` member in the assignment.
     assigned: Option<SocketAddr>,
     /// Where the handshakes and through probes for this member go: a `public` member's assigned
@@ -240,13 +241,25 @@ impl Member {
     /// came from, for a member that started again may have no address from a handshake, or an old
     /// one.
     fn asked_at(&self) -> Vec<PeerAddr> {
-        let probed = self.probed.map(|(at, _)| PeerAddr::Udp(at));
-        let transport = self.transport.map(|(at, _)| at);
-        let mut out: Vec<PeerAddr> = probed.into_iter().chain(transport).collect();
+        let mut out: Vec<PeerAddr> = self.probed_at().collect();
         if out.is_empty() {
             out.extend(self.bound);
         }
         out
+    }
+
+    /// Where its latest probes came from, one address per port of the relay.
+    fn probed_at(&self) -> impl Iterator<Item = PeerAddr> {
+        let udp = self.probed.map(|(at, _)| PeerAddr::Udp(at));
+        let obfs = self.obfs.map(|(at, _)| PeerAddr::Obfs(at));
+        let tls = self.tls.map(|(conn, _)| PeerAddr::Tls(conn));
+        [udp, obfs, tls].into_iter().flatten()
+    }
+
+    /// Whether what comes from `addr` comes from this member, as far as its probes and handshakes
+    /// have told.
+    fn is_at(&self, addr: PeerAddr) -> bool {
+        self.bound == Some(addr) || self.probed_at().any(|at| at == addr)
     }
 }
 
@@ -347,7 +360,8 @@ impl Relay {
                     key_id: KeyId::of(m.public_key.as_bytes()),
                     probe_key: m.token.as_ref().map(|t| ProbeKey::from_token(&t.0)),
                     probed: None,
-                    transport: None,
+                    tls: None,
+                    obfs: None,
                     assigned: m.address,
                     bound: m.address.map(|a| {
                         if m.obfs {
@@ -442,9 +456,10 @@ impl Relay {
             return Outcome::Drop(Drop::TableFull);
         }
         let started = self.started.get(&(from, receiver)).map(|(at, _)| *at);
+        let meets = started.or_else(|| self.other_ends_handshake(receiver, from));
         let probed = self.members[receiver].probed;
         let (bound, candidates) = match (self.members[receiver].bound, probed) {
-            _ if started.is_some() => (None, started.into_iter().collect()),
+            _ if meets.is_some() => (None, meets.into_iter().collect()),
             (_, Some((at, _))) if self.may_be_device(from) => (None, vec![PeerAddr::Udp(at)]),
             (Some(bound), _) => (Some(bound), Vec::new()),
             (None, _) => (None, self.candidates_for(receiver, from)),
@@ -467,6 +482,28 @@ impl Relay {
             },
         );
         outcome
+    }
+
+    /// Where a `dial-only` receiver's own latest handshake with the member at `from` came from, while
+    /// it waits for its response. A member's binding is one for all its links and may be a standby
+    /// connection, from which it takes nothing while no link uses it (design/mesh.md section 5.3);
+    /// its own handshake says where this link is.
+    fn other_ends_handshake(&self, receiver: usize, from: PeerAddr) -> Option<PeerAddr> {
+        let to = &self.members[receiver];
+        if !to.learns() {
+            return None;
+        }
+        self.pending
+            .values()
+            .filter(|p| {
+                p.src != from
+                    && p.receiver != receiver
+                    && to.is_at(p.src)
+                    && self.members[p.receiver].is_at(from)
+                    && self.connections.contains(&pair(receiver, p.receiver))
+            })
+            .max_by_key(|p| p.at)
+            .map(|p| p.src)
     }
 
     /// Whether a handshake from `from` can be a device's, which does not say who sent it: over plain
@@ -696,11 +733,20 @@ impl Relay {
         if !m.learns() {
             return;
         }
-        let PeerAddr::Udp(at) = from else {
-            if m.transport.is_none_or(|(_, latest)| sent_ms > latest) {
-                m.transport = Some((from, sent_ms));
+        let at = match from {
+            PeerAddr::Udp(at) => at,
+            PeerAddr::Tls(conn) => {
+                if m.tls.is_none_or(|(_, latest)| sent_ms > latest) {
+                    m.tls = Some((conn, sent_ms));
+                }
+                return;
             }
-            return;
+            PeerAddr::Obfs(at) => {
+                if m.obfs.is_none_or(|(_, latest)| sent_ms > latest) {
+                    m.obfs = Some((at, sent_ms));
+                }
+                return;
+            }
         };
         if m.probed.is_some_and(|(_, latest)| sent_ms <= latest) {
             return;
@@ -917,8 +963,8 @@ impl Relay {
                 m.bound = None;
                 m.unconfirmed = None;
             }
-            if m.transport.is_some_and(|(at, _)| Some(at) == gone) {
-                m.transport = None;
+            if m.tls.is_some_and(|(at, _)| at == conn) {
+                m.tls = None;
             }
             if m.unconfirmed.is_some_and(|(previous, _)| previous == gone) {
                 m.unconfirmed = None;
@@ -1111,7 +1157,8 @@ impl Relay {
             let before = &self.members[o];
             if m.learns() && !m.is_device() {
                 m.probed = before.probed;
-                m.transport = before.transport;
+                m.tls = before.tls;
+                m.obfs = before.obfs;
             }
             if m.learns() && before.bound.is_some() {
                 m.bound = before.bound;
@@ -1386,6 +1433,70 @@ mod tests {
         );
         assert_eq!(r.handle(d, &data(51), now, 0), Outcome::Forward(e));
         assert_eq!(r.handle(e, &data(42), now, 0), Outcome::Forward(d));
+    }
+
+    /// Both members keep a standby connection to the relay, which authenticated before anything else
+    /// came, and both now choose the relay over plain UDP. On each of them WireGuard drops what
+    /// comes in on the standby connection, so the handshake meets where the other's own came from:
+    /// the same over the obfuscated port.
+    #[test]
+    fn two_members_that_left_their_standby_connections_meet() {
+        for over in [PeerAddr::Udp, PeerAddr::Obfs] {
+            let mut r = dial_only_pair();
+            let now = Instant::now();
+            let (d, e) = (
+                over(sock("203.0.113.4:40000")),
+                over(sock("192.0.2.5:50000")),
+            );
+            for (member, conn, at) in [(4, 4, d), (5, 5, e)] {
+                assert!(matches!(
+                    r.handle(at, &own_probe(member, 1_000), now, 1_000),
+                    Outcome::Reply(_)
+                ));
+                // The standby connection's probe is the later one
+                assert!(
+                    r.authenticate(ConnId(conn), &own_probe(member, 1_001), 1_001)
+                        .is_some()
+                );
+            }
+            assert_eq!(
+                r.handle(d, &initiation(41, &E), now, 1_001),
+                Outcome::Forward(PeerAddr::Tls(ConnId(5))),
+                "nothing says yet that E has left its connection"
+            );
+            assert_eq!(
+                r.handle(e, &initiation(51, &D), now, 1_001),
+                Outcome::Forward(d)
+            );
+            assert_eq!(
+                r.handle(d, &response(42, 51, &E), now, 1_001),
+                Outcome::Forward(e)
+            );
+            assert_eq!(r.handle(d, &data(51), now, 1_001), Outcome::Forward(e));
+            assert_eq!(r.handle(e, &data(42), now, 1_001), Outcome::Forward(d));
+        }
+    }
+
+    /// A handshake of the receiver's with someone else, and one from an address that is not the
+    /// receiver's, say nothing about where this pair meets.
+    #[test]
+    fn only_the_other_ends_own_handshake_moves_this_one() {
+        let mut r = dial_only_pair();
+        let now = Instant::now();
+        let (d, e) = (addr("203.0.113.4:40000"), addr("192.0.2.5:50000"));
+        for (member, conn, at) in [(4, 4, d), (5, 5, e)] {
+            r.handle(at, &own_probe(member, 1_000), now, 1_000);
+            assert!(
+                r.authenticate(ConnId(conn), &own_probe(member, 1_001), 1_001)
+                    .is_some()
+            );
+        }
+        r.handle(d, &initiation(41, &C), now, 1_001);
+        r.handle(addr("198.51.100.66:1"), &initiation(43, &E), now, 1_001);
+        assert_eq!(
+            r.handle(e, &initiation(51, &D), now, 1_001),
+            Outcome::Forward(PeerAddr::Tls(ConnId(4)))
+        );
     }
 
     #[test]

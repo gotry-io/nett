@@ -61,7 +61,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: whatever is computed, bound, opened or started from configuration or from the program is redone when that source changes, while running and across restarts, and redone until it succeeds when setting it up failed: what made it fail, such as a device the system provides later, can pass with no source changing. A saved or learned copy never outranks a newer source.
 
-**Breaks when** something is set up once at startup and the configuration changes later; a snapshot of the configuration taken before a batch of input is used for input that arrives after the configuration changed; saved state is restored over an assignment that changed while it was saved; a learned value is preferred to a configured one that has since changed, and the event that would teach the new value never comes; a member reaches one relay from two sockets, and the one it last used for a path of its own is taken for where every member reaches it; a helper process or a service manager keeps running the program or the unit it started with, or two mechanisms each restart it for the same change, one of them before the change has proved itself; a counter goes away with the artifact that carried it; what was set up for a connection outlives it, as a WireGuard peer that kept the endpoint it learned and its keepalive after the rules stopped connecting the pair.
+**Breaks when** something is set up once at startup and the configuration changes later; a snapshot of the configuration taken before a batch of input is used for input that arrives after the configuration changed; saved state is restored over an assignment that changed while it was saved; a learned value is preferred to a configured one that has since changed, and the event that would teach the new value never comes; a member reaches one relay from two sockets, and the one it last used for a path of its own is taken for where every member reaches it; the one address a relay keeps for a member is a standby connection that its WireGuard takes nothing from, while both ends of a link meet over another; a helper process or a service manager keeps running the program or the unit it started with, or two mechanisms each restart it for the same change, one of them before the change has proved itself; a counter goes away with the artifact that carried it; what was set up for a connection outlives it, as a WireGuard peer that kept the endpoint it learned and its keepalive after the rules stopped connecting the pair.
 
 **Where it holds**
 
@@ -73,6 +73,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A record of a blocked endpoint ends once no candidate leads to that endpoint, so a peer that moved to another address or port is tried there (obfuscation.md section 5);
 - The program of a release that could not be fetched is fetched again later, by nodes and by the Hub, after 1 minute and then twice as long each time up to an hour; a version is marked failed only when fetching again cannot change the outcome (release.md section 7);
 - The version of a machine's advertised routes keeps counting after all of them are removed;
+- A handshake between two `dial-only` members through a relay goes to where the other end's own handshake for that link came from, once there is one, rather than to its binding, which is one address for all its links (mesh.md section 5.2);
 - A new desired state that changes a pair's candidates keeps the pair on the path it uses, with what was measured and reported of it, instead of starting the pair over: one end of a two-ended pair starting from the first relay while the other stays split the pair until it met again (mesh.md section 8.4);
 - A candidate a new desired state adds is probed every second for its first minute, as one at startup, also while the direct path in use is within 5 ms, where a candidate tried and never answered is left alone: a peer's new obfuscated port is taken without a restart (mesh.md section 7);
 - `nett site status` lists the problems of a machine that applied the latest push from the status it reports when that changes, not from the reason it gave when applying, which describes that moment only (hub.md section 3.4);
@@ -89,6 +90,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-relay:the_relays_own_machine_stays_on_loopback`
 - `nett-relay:a_session_a_public_member_starts_from_another_socket_leaves_its_binding`
 - `nett-relay:a_public_members_tls_session_moves_to_its_next_connection`
+- `nett-relay:two_members_that_left_their_standby_connections_meet`
+- `nett-relay:only_the_other_ends_own_handshake_moves_this_one`
 - `nett-relay:obfuscated_addresses_survive_a_restart`
 - `nett-node:a_new_version_that_keeps_exiting_is_rolled_back` (the relay restarts once per settled upgrade)
 - `nett-node:an_upgrade_restarts_the_relay_once_with_its_new_unit`
@@ -113,7 +116,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_machine_forwards_for_its_devices_only` (a query sent right after the machine learned its device)
 - `nett-mesh:a_peer_goes_with_its_connection`
 - `nett-mesh:limits_are_installed_on_their_own_and_fail_closed`
-- `lab:port-change`, `lab:relay-restart`, `lab:machine-obfs`, `lab:limits` (each data plane)
+- `lab:port-change`, `lab:relay-restart`, `lab:machine-obfs`, `lab:hub-relay`, `lab:limits` (each data plane)
 
 **Not yet guarded**: the restart of the relay by `sudo nett install` with a new program. It needs a second, different build of nett installed as root in one CI job, which the install flow does not build; until it does, it is watched when each release is installed on real machines.
 
