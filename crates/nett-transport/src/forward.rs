@@ -11,18 +11,22 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 use nett_core::transport::{
     MAX_MESSAGE, ObfsTarget, RELAY_PROBE, RELAY_REPLY, TlsCheck, TlsTarget, TransportConfig,
 };
 use nett_mesh::helper::HelperSource;
 use nett_mesh::loopback::LoopbackPorts;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::client;
@@ -46,6 +50,13 @@ const REOPEN_MAX: Duration = Duration::from_secs(60);
 const MAX_HELD: usize = SEND_QUEUE;
 /// The queue of messages a connection hands to the forwarding task.
 const EVENT_QUEUE: usize = 256;
+/// A connection is replaced when nothing has come back on it for this long after a ping, or while it
+/// takes nothing more. The mesh counts a probe as lost after 10 seconds (design/mesh.md section 7),
+/// and a WireGuard peer that only receives sends a keepalive every 10: a working connection behind a
+/// deep queue is heard from sooner.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a connection that ends may take to say so: one that takes nothing more is dropped.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Interval for asking the mesh whether it has a new configuration: each question is a message to
 /// its worker thread.
 const CONFIG_POLL: Duration = Duration::from_secs(1);
@@ -406,33 +417,106 @@ async fn connection(
     if events.send(Event::Connected(tx)).await.is_err() {
         return;
     }
+    let reason = carry(ws, &mut rx, &events).await;
+    tracing::info!(relay = %addr, reason, "TLS relay connection closed");
+    drop(events.send(Event::Closed).await);
+}
+
+/// Why a connection ends that is taken as dead.
+const SILENT: &str = "nothing comes back on it";
+
+/// Carries messages both ways over one connection until it ends, and says why it did. Each way goes
+/// on by itself: while the connection takes nothing more, what arrives on it is still read. A line
+/// can go dead with neither end told, so each probe of the relay is followed by a ping on the
+/// connection itself, and when nothing at all comes back within [`ANSWER_TIMEOUT`] the connection
+/// ends (design/mesh.md section 5.3).
+async fn carry<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: WebSocketStream<S>,
+    rx: &mut queue::Receiver<Out>,
+    events: &mpsc::Sender<Event>,
+) -> &'static str {
     let (mut sink, mut source) = ws.split();
-    loop {
-        tokio::select! {
-            incoming = source.next() => match incoming {
-                Some(Ok(Message::Binary(data))) => {
+    // Counts what has come in, so the sending way can tell whether anything did since
+    let heard = AtomicU64::new(0);
+    let incoming = async {
+        while let Some(Ok(message)) = source.next().await {
+            heard.fetch_add(1, Ordering::Relaxed);
+            match message {
+                Message::Binary(data) => {
                     if events.send(Event::Message(data.to_vec())).await.is_err() {
                         break;
                     }
                 }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Message::Ping(_) | Message::Pong(_) => {}
                 _ => break,
-            },
-            outgoing = rx.recv() => {
-                let message = match outgoing {
-                    Some(Out::Data(data)) => Message::binary(data),
-                    Some(Out::Ping) => Message::Ping(Vec::new().into()),
-                    None => break,
-                };
-                if sink.send(message).await.is_err() {
-                    break;
+            }
+        }
+        "ended by the far end"
+    };
+    let outgoing = async {
+        // When the last ping was sent, and what had come in by then
+        let mut pinged: Option<(tokio::time::Instant, u64)> = None;
+        loop {
+            // A ping that something has followed is answered
+            pinged = pinged.filter(|(_, before)| heard.load(Ordering::Relaxed) == *before);
+            let due = pinged.map(|(at, _)| at + ANSWER_TIMEOUT);
+            let out = tokio::select! {
+                out = rx.recv() => out,
+                () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)),
+                    if due.is_some() =>
+                {
+                    if pinged.is_some_and(|(_, before)| heard.load(Ordering::Relaxed) == before) {
+                        return SILENT;
+                    }
+                    continue;
+                }
+            };
+            let Some(out) = out else {
+                return "its port closed";
+            };
+            let ping = match &out {
+                Out::Data(data) => data.first() == Some(&RELAY_PROBE),
+                Out::Ping => true,
+            };
+            if let Out::Data(data) = out
+                && let Err(reason) = send(&mut sink, Message::binary(data), &heard).await
+            {
+                return reason;
+            }
+            if ping && pinged.is_none() {
+                pinged = Some((tokio::time::Instant::now(), heard.load(Ordering::Relaxed)));
+                let ping = Message::Ping(Vec::new().into());
+                if let Err(reason) = send(&mut sink, ping, &heard).await {
+                    return reason;
                 }
             }
         }
+    };
+    let reason = tokio::select! {
+        reason = incoming => reason,
+        reason = outgoing => reason,
+    };
+    drop(tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await);
+    reason
+}
+
+/// Waits until the connection has taken `message`; an error says why it is to end: it failed, or
+/// nothing came in either for [`ANSWER_TIMEOUT`]. A slow line alone may need longer than that: the system
+/// takes more only once a good part of a large buffer has gone out.
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    message: Message,
+    heard: &AtomicU64,
+) -> Result<(), &'static str> {
+    let mut sending = sink.send(message);
+    loop {
+        let before = heard.load(Ordering::Relaxed);
+        match tokio::time::timeout(ANSWER_TIMEOUT, &mut sending).await {
+            Ok(sent) => return sent.map_err(|_| "it failed"),
+            Err(_) if heard.load(Ordering::Relaxed) == before => return Err(SILENT),
+            Err(_) => {}
+        }
     }
-    tracing::info!(relay = %addr, "TLS relay connection closed");
-    drop(sink.close().await);
-    drop(events.send(Event::Closed).await);
 }
 
 #[cfg(test)]
@@ -483,6 +567,101 @@ mod tests {
         );
         assert_eq!(failures.connected(), 602);
         assert_eq!(failures.failed("timed out", at(700)), Some(1));
+    }
+
+    /// A connection that takes nothing more for now is still read: with a line slower one way than
+    /// the other, waiting for the slow way held the fast one to its pace, and two ends that each
+    /// wait for the other to read would both stop.
+    #[tokio::test]
+    async fn the_relay_is_read_while_what_goes_to_it_waits() {
+        let (near, mut far) = pair(1024).await;
+        let (tx, mut rx) = queue::queue();
+        let (events, mut received) = mpsc::channel(EVENT_QUEUE);
+        tokio::spawn(async move { carry(near, &mut rx, &events).await });
+        for n in 0..20u8 {
+            // More than the connection holds, and the far end reads none of it
+            tx.push(Out::Data(vec![4; 1400]));
+            let message = tokio::time::timeout(Duration::from_secs(2), async {
+                far.send(Message::binary(vec![4, n])).await.expect("sent");
+                received.recv().await
+            });
+            match message.await {
+                Ok(Some(Event::Message(data))) => assert_eq!(data, [4, n]),
+                _ => panic!("message {n} was not read"),
+            }
+        }
+    }
+
+    /// Both ends of a connection that holds `size` bytes each way, the member's first.
+    async fn pair(
+        size: usize,
+    ) -> (
+        WebSocketStream<tokio::io::DuplexStream>,
+        WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (near, far) = tokio::io::duplex(size);
+        (
+            WebSocketStream::from_raw_socket(near, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(far, Role::Server, None).await,
+        )
+    }
+
+    /// A line can go dead with neither end told, as when a router restarts and forgets the
+    /// connection. The relay then answers nothing, or the connection takes nothing more; either way
+    /// it ends, so the next packet makes a new one, rather than when the system gives up on it after
+    /// a quarter of an hour.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_connection_gone_silent_is_given_up() {
+        let (events, _received) = mpsc::channel(EVENT_QUEUE);
+        // The second connection holds less than the packet: not even a ping gets onto it
+        for (size, packet) in [(64 * 1024, vec![RELAY_PROBE; 64]), (16, vec![4; 1400])] {
+            let (near, _silent) = pair(size).await;
+            let (tx, mut rx) = queue::queue();
+            tx.push(Out::Data(packet));
+            let start = tokio::time::Instant::now();
+            let ended = tokio::time::timeout(KEEPALIVE * 10, carry(near, &mut rx, &events)).await;
+            assert!(ended.is_ok(), "still held after {:?}", start.elapsed());
+            assert!(start.elapsed() <= ANSWER_TIMEOUT + CLOSE_TIMEOUT);
+        }
+    }
+
+    /// A relay that answers keeps its connection, however little there is to carry: no probe or
+    /// packet comes back here, only what the far end's WebSocket library sends by itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_connection_that_is_only_quiet_is_kept() {
+        let (near, mut far) = pair(64 * 1024).await;
+        let (events, _received) = mpsc::channel(EVENT_QUEUE);
+        let (tx, mut rx) = queue::queue();
+        let carried = tokio::spawn(async move { carry(near, &mut rx, &events).await });
+        tokio::spawn(async move { while let Some(Ok(_)) = far.next().await {} });
+        for _ in 0..20 {
+            tx.push(Out::Data(vec![RELAY_PROBE; 64]));
+            tokio::time::sleep(KEEPALIVE).await;
+            tx.push(Out::Ping);
+            tokio::time::sleep(KEEPALIVE).await;
+            assert!(!carried.is_finished());
+        }
+    }
+
+    /// A slow line can take longer than the limit to make room for the next packet. It works all the
+    /// same while something comes back on it, as the keepalives of a WireGuard peer that only
+    /// receives do every 10 seconds, so its connection is kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_connection_that_is_slow_is_kept() {
+        let (near, mut far) = pair(256).await;
+        let (events, mut received) = mpsc::channel(EVENT_QUEUE);
+        let (tx, mut rx) = queue::queue();
+        let carried = tokio::spawn(async move { carry(near, &mut rx, &events).await });
+        for data in [vec![RELAY_PROBE; 64], vec![4; 1400]] {
+            tx.push(Out::Data(data));
+        }
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            far.send(Message::binary(vec![4; 32])).await.expect("open");
+            assert!(received.recv().await.is_some());
+        }
+        assert!(!carried.is_finished(), "{:?}", carried.await);
     }
 
     /// Inside the mesh (macOS) the forwarding takes the mesh's configuration: a

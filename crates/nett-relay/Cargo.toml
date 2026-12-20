@@ -33,4 +33,6 @@ zeroize.workspace = true
 [dev-dependencies]
 # Test directories removed when a test ends
 tempfile.workspace = true
+# The paused clock: a test of a time limit does not wait for it
+tokio = { workspace = true, features = ["test-util"] }
 

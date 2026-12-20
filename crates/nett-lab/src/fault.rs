@@ -6,12 +6,14 @@
 use anyhow::Context as _;
 use serde_json::Value;
 
-use crate::cmd::{COMMAND_TIMEOUT, run, run_with_input};
+use crate::cmd::{COMMAND_TIMEOUT, run, run_in, run_with_input};
 use crate::net::Underlay;
 
 /// The nftables table holding the blocking rules, kept apart from the NAT rules and deleted as a
 /// whole when lifted.
 const FAULT_TABLE: &str = "nettlab_fault";
+/// The table of [`forget_connections`], which holds beside other faults.
+const FORGOTTEN_TABLE: &str = "nettlab_forgotten";
 // Inbound blocking hooks prerouting at priority -300: before connection tracking, and before the
 // rule with which the mesh copies probe packets (input, -150). Hooked on input, a blocked
 // probe would still be copied to the mesh and get a reply, which does not match "the packet
@@ -178,6 +180,54 @@ pub fn block_wireguard_upstream(underlay: &Underlay, name: &str) -> anyhow::Resu
         COMMAND_TIMEOUT,
     )?;
     Ok(())
+}
+
+/// The NAT router in front of a node loses the node's TCP connections to `port`, as one that
+/// restarted does: their packets are dropped both ways and neither end is told, while new connections
+/// pass. Returns the node's ports of those connections.
+pub fn forget_connections(
+    underlay: &Underlay,
+    name: &str,
+    port: u16,
+) -> anyhow::Result<Vec<String>> {
+    let (ns, _) = underlay
+        .switch_port(name)
+        .with_context(|| format!("no link for `{name}`"))?;
+    anyhow::ensure!(
+        ns != crate::net::INET_NETNS,
+        "`{name}` needs to be behind a NAT router for this fault"
+    );
+    let ip = underlay.node(name).context("planned node")?.ipv4;
+    let node_ns = crate::net::netns(name);
+    let to = format!(":{port}");
+    let ports: Vec<String> = run_in(
+        &node_ns,
+        "ss",
+        ["-tnH", "state", "established", "dport", "=", &to],
+    )?
+    .lines()
+    // Receive queue, send queue, local address, peer address
+    .filter_map(|l| l.split_whitespace().nth(2)?.rsplit_once(':'))
+    .map(|(_, port)| port.to_owned())
+    .collect();
+    anyhow::ensure!(!ports.is_empty(), "`{name}` has no connection to {to}");
+    let set = ports.join(", ");
+    let rules = format!(
+        "table inet {FORGOTTEN_TABLE} {{\n\
+         chain forget {{\n\
+         type filter hook forward priority 0;\n\
+         ip saddr {ip} tcp sport {{ {set} }} tcp dport {port} drop\n\
+         ip daddr {ip} tcp dport {{ {set} }} tcp sport {port} drop\n\
+         }}\n\
+         }}\n"
+    );
+    run_with_input(
+        "ip",
+        ["netns", "exec", &ns, "nft", "-f", "-"],
+        Some(rules.as_bytes()),
+        COMMAND_TIMEOUT,
+    )?;
+    Ok(ports)
 }
 
 /// Lifts [`block_udp_upstream`].

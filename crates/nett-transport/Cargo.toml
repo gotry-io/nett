@@ -44,4 +44,5 @@ rustls-platform-verifier.workspace = true
 thiserror.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+# The paused clock: a test of a time limit does not wait for it
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "test-util"] }

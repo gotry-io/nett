@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::server::{AUTH_TIMEOUT, MAX_TLS_CONNECTIONS, MAX_UNAUTHENTICATED};
 use nett_core::transport::MAX_MESSAGE;
+use nett_transport::forward::{CLOSE_TIMEOUT, KEEPALIVE};
 use nett_transport::queue;
 
 /// Time limit for the TLS and WebSocket handshakes.
@@ -150,6 +151,10 @@ async fn connection(
     }
 }
 
+/// A member sends a keepalive every 25 seconds; one that has sent nothing for three of them is taken
+/// as gone, and its connection gives up its place.
+const MEMBER_IDLE: Duration = KEEPALIVE.saturating_mul(3);
+
 /// The messages of one connection, both ways through a loopback socket of its own. The relay's
 /// messages to it wait in a queue that keeps the newest [`queue::SEND_QUEUE`] while the connection
 /// falls behind (design/mesh.md section 5.3).
@@ -181,40 +186,40 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     });
-    let deadline = tokio::time::sleep(AUTH_TIMEOUT);
-    tokio::pin!(deadline);
-    let mut answered = false;
     let (mut sink, mut source) = ws.split();
-    loop {
-        tokio::select! {
-            incoming = source.next() => match incoming {
+    // Each way goes on by itself, as at the member's end (nett-transport)
+    let incoming = async {
+        while let Ok(Some(Ok(message))) = tokio::time::timeout(MEMBER_IDLE, source.next()).await {
+            match message {
                 // An empty message would read as a close to the relay
-                Some(Ok(Message::Binary(data))) if !data.is_empty() && data.len() <= MAX_MESSAGE => {
+                Message::Binary(data) if !data.is_empty() && data.len() <= MAX_MESSAGE => {
                     drop(socket.send_to(&data, relay()).await);
                 }
-                Some(Ok(Message::Binary(_))) => {}
                 // Keepalives are answered automatically by the WebSocket library
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
                 _ => break,
-            },
-            outgoing = rx.recv() => match outgoing {
-                Some(data) => {
-                    if !answered {
-                        answered = true;
-                        counted.answered();
-                    }
-                    if sink.send(Message::binary(data)).await.is_err() {
-                        break;
-                    }
-                }
-                None => break,
-            },
-            // The relay answers only a connection that authenticated
-            () = &mut deadline, if !answered => break,
+            }
         }
+    };
+    let outgoing = async {
+        // The relay answers only a connection that authenticated
+        let Ok(mut next) = tokio::time::timeout(AUTH_TIMEOUT, rx.recv()).await else {
+            return;
+        };
+        counted.answered();
+        while let Some(data) = next {
+            if sink.send(Message::binary(data)).await.is_err() {
+                return;
+            }
+            next = rx.recv().await;
+        }
+    };
+    tokio::select! {
+        () = incoming => {}
+        () = outgoing => {}
     }
     reader.abort();
-    drop(sink.close().await);
+    drop(tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await);
     drop(socket.send_to(&[], relay()).await);
 }
 
@@ -433,6 +438,74 @@ mod tests {
             stop.send(()).expect("entry running");
             server.await.expect("task").expect("serve");
         });
+    }
+
+    /// A member that takes nothing more for now is still read, as at the other end of the
+    /// connection (nett-transport).
+    #[tokio::test]
+    async fn a_member_is_read_while_what_goes_to_it_waits() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
+        let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
+        let (near, far) = tokio::io::duplex(1024);
+        let near = WebSocketStream::from_raw_socket(near, Role::Server, None).await;
+        let mut far = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
+        tokio::spawn(messages(near, handoff, Counted::new(Arc::default())));
+        let mut buf = [0u8; 64];
+        for n in 0..20u8 {
+            let (len, from) = tokio::time::timeout(Duration::from_secs(2), async {
+                far.send(Message::binary(vec![4, n])).await.expect("sent");
+                relay.recv_from(&mut buf).await.expect("received")
+            })
+            .await
+            .unwrap_or_else(|_| panic!("message {n} was not read"));
+            assert_eq!(buf[..len], [4, n]);
+            // More than the connection holds, and the member reads none of it
+            relay.send_to(&[4; 1400], from).await.expect("sent");
+        }
+    }
+
+    /// A member whose line died says nothing more, and neither end is told: its connection ends
+    /// after three keepalives are missed and gives up its place, while one that only sends those
+    /// keeps it.
+    #[tokio::test]
+    async fn a_member_gone_silent_gives_up_its_place() {
+        use nett_core::transport::{RELAY_PROBE, RELAY_REPLY};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
+        let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let near = WebSocketStream::from_raw_socket(near, Role::Server, None).await;
+        let mut far = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
+        let counts = Arc::new(Counts::default());
+        tokio::spawn(messages(near, handoff, Counted::new(counts.clone())));
+        // The relay answers the first message, so the connection is authenticated
+        far.send(Message::binary(vec![RELAY_PROBE]))
+            .await
+            .expect("sent");
+        let mut buf = [0u8; 64];
+        let (_, from) = relay.recv_from(&mut buf).await.expect("received");
+        relay.send_to(&[RELAY_REPLY], from).await.expect("sent");
+        assert!(matches!(far.next().await, Some(Ok(Message::Binary(_)))));
+
+        tokio::time::pause();
+        for _ in 0..20 {
+            tokio::time::sleep(KEEPALIVE).await;
+            far.send(Message::Ping(Vec::new().into()))
+                .await
+                .expect("open");
+            assert!(matches!(far.next().await, Some(Ok(Message::Pong(_)))));
+        }
+        assert_eq!(counts.open.load(Ordering::Acquire), 1);
+        let start = tokio::time::Instant::now();
+        let end = tokio::time::timeout(KEEPALIVE * 10, far.next()).await;
+        assert!(matches!(end, Ok(Some(Ok(Message::Close(_))))), "{end:?}");
+        // The clock's timers fire on whole milliseconds
+        let late = start.elapsed().checked_sub(MEMBER_IDLE);
+        assert!(
+            late.is_some_and(|l| l < Duration::from_millis(10)),
+            "{late:?}"
+        );
     }
 
     /// The public entry's clients are nett's own members, which retry: a connection over the bound

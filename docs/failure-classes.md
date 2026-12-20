@@ -190,7 +190,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every wait has a total time limit, and a backoff starts over once things work again; a transfer whose length depends on the link instead stops when it makes no progress, and holds up nothing while it runs. A slow disk, a slow client or a flood never stalls forwarding or a server: costly work runs off the loop, and floods are capped per source before it. A process that stops lets its sessions finish and record their end.
 
-**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a loop that waits for a connection to take what it sends does not read it meanwhile, so a peer that speaks counts as silent; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a reconnect wait only grows; a new connection waits for what another component sends on its own schedule; a command reports done while the service is still exiting; a server exits under its long-lived connections.
+**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a loop that waits for a connection to take what it sends does not read it meanwhile, so a peer that speaks counts as silent, or one way of a tunnel stops the other; a connection whose line went dead without a word is held until the system gives up on it; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a reconnect wait only grows; a new connection waits for what another component sends on its own schedule; a command reports done while the service is still exiting; a server exits under its long-lived connections.
 
 **Where it holds**
 
@@ -200,6 +200,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The userspace data plane caps handshake messages per source and in total before the session layer (userspace.md section 4.1);
 - The Hub handles a bounded number of connections, each in a task of its own off the loop that accepts them, with a time limit on its TLS handshake and on its request head; a connection carries one request, so none is kept open idle; the Hub reads a few link requests at a time, each within a time limit; and when it stops, a connection that has sent nothing ends and the requests being answered get a bounded time (hub.md sections 4 and 8, protocol.md section 11);
 - The Hub reads a node's session while what it sends waits for the node's connection, with a bound on what waits and a time limit on a connection that takes nothing; nett-node gives a message up after a time limit (protocol.md sections 8 and 11);
+- Each way of a TLS relay connection goes on by itself, at the member and at nett-relay, so a full upstream does not hold up the download (mesh.md section 5.3);
+- A TLS relay connection on which nothing comes back is replaced by the member after 15 seconds and dropped by nett-relay after 75 (mesh.md section 5.3); the Hub's sessions have their own keepalive (protocol.md section 8), and forwarded connections TCP's (mesh.md section 12.1);
 - nett-node's reconnect wait starts over after a session that outlasted the longest wait (protocol.md section 8);
 - A TLS relay connection that closes after it ran for more than a second is replaced with the next packet, and the mesh sends the probe that authenticates a new connection when the TLS transport asks, rather than at its next probe of that relay (mesh.md section 5.3);
 - nett-node runs on a thread of its own in the nett daemon: a panic there ends that run only, the mesh keeps working, and nett-node starts again after 5 seconds; stopping the service ends it and the wait before its next run (ADR 0013);
@@ -227,10 +229,16 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-hub:answers_wait_for_a_node_in_a_bounded_number`
 - `nett-hub:a_connection_stalls_only_while_it_takes_nothing`
 - `nett-node:sending_to_a_line_that_takes_nothing_is_given_up`
+- `nett-transport:the_relay_is_read_while_what_goes_to_it_waits`
+- `nett-relay:a_member_is_read_while_what_goes_to_it_waits`
+- `nett-transport:a_relay_connection_gone_silent_is_given_up`
+- `nett-transport:a_relay_connection_that_is_only_quiet_is_kept`
+- `nett-transport:a_relay_connection_that_is_slow_is_kept`
+- `nett-relay:a_member_gone_silent_gives_up_its_place`
 - `nett-node:reconnecting_starts_over_after_a_lasting_session`
 - `nett-relay:a_closed_relay_connection_is_replaced_at_once_and_authenticated_on_request`
 - `nett-mesh:a_new_tls_connection_gets_its_probe_at_once`
-- `lab:relay-proxy` (a reload of the reverse proxy leaves no gap of 1 s in the probe stream)
+- `lab:relay-proxy` (a reload of the reverse proxy leaves no gap of 1 s in the probe stream, and a connection the NAT router loses without a word none of 20 s)
 - `nett-node:a_panicking_run_starts_again`
 - `nett-node:stopping_ends_a_run_and_the_wait_before_the_next`
 - `nett-node:what_the_hub_does_not_deliver_is_unavailable`

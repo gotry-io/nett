@@ -3,7 +3,8 @@
 //! listens on r1's mesh address. With all of a's UDP blocked, a reaches b over TLS through Caddy
 //! once Caddy serves a certificate for r1's domain, never while it serves one for another name, and
 //! warns about that name once; a reload of Caddy closes the connection, and a is back on it within
-//! the handshakes' round trips. Given an idle
+//! the handshakes' round trips; when a's NAT router loses the connection without a word, a replaces
+//! it within seconds. Given an idle
 //! period, the pair then rests on that path and every nett process's memory is measured, with the
 //! system's CA certificates loaded at each handshake as on a real machine.
 
@@ -45,6 +46,11 @@ const RECONNECT: Duration = Duration::from_secs(10);
 /// margin a slower machine needs. Waiting for the mesh's own probes to find the path broken takes
 /// two in-tunnel probes a second apart (section 8.2), longer than this.
 const RELOAD_GAP_MS: u64 = 1000;
+/// How long a has to replace a connection the router lost, and the longest gap that may cause: the
+/// next probe of the relay is at most a few seconds away, its ping goes unanswered for 15 seconds
+/// (design/mesh.md section 5.3), and the handshakes follow.
+const REPLACED: Duration = Duration::from_secs(30);
+const LOST_GAP_MS: u64 = 20_000;
 /// The system's CA certificates on Debian and Ubuntu, which the CI runner and the lab image run.
 const SYSTEM_CA_FILE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
@@ -199,6 +205,28 @@ pub fn relay_proxy(
         reconnected.is_ok() && back.is_ok() && probes.max_gap_ms < RELOAD_GAP_MS,
         format!(
             "before {before:?}; {reconnected:?}; longest probe gap {} ms; {}",
+            probes.max_gap_ms,
+            back.err().map(|e| format!("{e:#}")).unwrap_or_default()
+        ),
+    );
+
+    // The router loses the connection and tells neither end: a notices by itself and connects again
+    let before = Connections::read(a);
+    let lost_at = now_ms();
+    let lost = crate::fault::forget_connections(&lab.underlay, "a", 443)?;
+    let replaced = wait_connections(a, REPLACED, |now| {
+        now.closed > before.closed && now.connected > before.connected
+    });
+    let replaced_after = now_ms() - lost_at;
+    std::thread::sleep(Duration::from_secs(5));
+    let probes = probe_stats(&probe_file, lost_at, now_ms())?;
+    let back = wait_path(nett, a, b, RECONNECT, |k| k == PathKindDoc::RelayTls);
+    report.check(
+        "lost-connection:replaced",
+        replaced.is_ok() && back.is_ok() && probes.max_gap_ms < LOST_GAP_MS,
+        format!(
+            "a's ports {lost:?}; before {before:?}; {replaced:?} after {replaced_after} ms; longest \
+             probe gap {} ms; {}",
             probes.max_gap_ms,
             back.err().map(|e| format!("{e:#}")).unwrap_or_default()
         ),

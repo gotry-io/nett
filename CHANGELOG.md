@@ -8,6 +8,14 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   0.17.1 the Hub did not read what the machine sent meanwhile, could take it for silent after 75
   seconds and disconnect it, and the download started again from the beginning. The Hub needs this
   release for it.
+- On a TLS relay path, uploading over a line whose upstream is full no longer slows the download: on a
+  simulated line with 2 Mbit/s up and 50 Mbit/s down, 49 Mbit/s of download remain instead of 4. The
+  machine that uploads needs this release for it, and the relay for the opposite case, a full
+  downstream that slows the upload.
+- A TLS relay connection whose line goes dead without a word, as when the home router restarts or the
+  machine changes networks, is replaced within 20 seconds. Up to 0.17.1 nett used it until the
+  system gave up on it, about a quarter of an hour later, and a machine with no other path was cut off
+  for that long. The machine that connects needs this release for it.
 
 ## [0.17.1] - 2026-12-20
 
