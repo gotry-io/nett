@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{Sink, SinkExt as _, StreamExt as _};
 use nett_core::file::read_bounded;
 use nett_mesh::config::{DesiredMeshDoc, MAX_DESIRED_BYTES};
 use nett_mesh::status::{PeerState, ReloadOutcome, StatusDoc, StatusSource};
@@ -53,6 +53,9 @@ const BACKUP_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// The Hub backup this machine keeps, next to the desired state.
 pub const BACKUP_FILE: &str = "hub-backup.enc";
 const MISSED_PINGS: u32 = 3;
+/// How long one message may wait for the connection to take it. What a node sends is small and fits
+/// the socket's buffer, so one that waits this long has found a line as dead as missed replies do.
+const SEND_TIMEOUT: Duration = PING_EVERY.saturating_mul(MISSED_PINGS);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper limit on waiting for the first desired state at enrollment.
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -214,7 +217,10 @@ struct Outbox {
 }
 
 impl Outbox {
-    async fn send(&mut self, ws: &mut Ws, body: Body) -> Result<(), SessionError> {
+    async fn send<S>(&mut self, ws: &mut S, body: Body) -> Result<(), SessionError>
+    where
+        S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    {
         self.next_id += 1;
         self.next_stream += 1;
         let env = envelope(self.next_id, body);
@@ -223,8 +229,9 @@ impl Outbox {
             frame::encode(&env, &mut self.next_id, self.next_stream).map_err(|e| broken(&e))?
         {
             let ct = self.transport.encrypt(&message).map_err(|e| broken(&e))?;
-            ws.send(Message::Binary(ct.into()))
+            tokio::time::timeout(SEND_TIMEOUT, ws.send(Message::Binary(ct.into())))
                 .await
+                .map_err(|_| broken(&"the connection takes nothing of what is sent"))?
                 .map_err(|e| broken(&e))?;
         }
         Ok(())
@@ -1057,6 +1064,38 @@ mod tests {
     #[test]
     fn node_envelopes_omit_the_wall_clock() {
         assert_eq!(envelope(1, Body::Ping(Ping {})).sent_at, None);
+    }
+
+    /// A line that takes nothing ends the session after a bounded time, although the session's loop
+    /// counts no missed replies while it sends.
+    #[tokio::test(start_paused = true)]
+    async fn sending_to_a_line_that_takes_nothing_is_given_up() {
+        use nett_proto::noise::{Responder, generate_key};
+        let hub = generate_key().expect("key");
+        let public = x25519_dalek::PublicKey::from(&hub).to_bytes();
+        let mut node = Initiator::new(&generate_key().expect("key"), public).expect("initiator");
+        let mut responder = Responder::new(&hub);
+        responder
+            .read_message(&node.write_message(&[]).expect("first message"))
+            .expect("read");
+        let (reply, _) = responder.write_message(&[]).expect("second message");
+        let mut out = Outbox {
+            transport: node.read_message(&reply).expect("read").1,
+            next_id: 1,
+            next_stream: 0,
+        };
+        // Smaller than one message, and nobody reads the other end
+        let (near, _far) = tokio::io::duplex(16);
+        let mut line = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            near,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let start = tokio::time::Instant::now();
+        let sent = out.send(&mut line, Body::Ping(Ping {})).await;
+        assert!(matches!(sent, Err(SessionError::Broken(_))), "{sent:?}");
+        assert_eq!(start.elapsed(), SEND_TIMEOUT);
     }
 
     fn manifest(version: &str) -> Vec<u8> {

@@ -4,6 +4,8 @@
 //! arrives with an admission proof is handled as enrollment. After that it sends down the desired
 //! state, and records acknowledgments, the inventory, local status and the learned public address.
 
+use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +15,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State as AxumState};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse as _, Response};
+use futures_util::{Sink, SinkExt as _, StreamExt as _};
 use nett_core::id::NodeId;
 use nett_proto::api::CONNECT_PATH;
 use nett_proto::frame::{self, Reassembler};
@@ -30,12 +33,19 @@ use crate::now;
 
 /// Handshake time limit.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long saying goodbye to a node may take when the Hub stops.
+/// How long saying goodbye to a node may take when the Hub ends the session.
 const GOODBYE_TIMEOUT: Duration = Duration::from_secs(1);
 /// A node sends a Ping every 25 seconds (protocol.md section 8); the connection is closed after
 /// this long with no message at all.
 const KEEPALIVE_SECS: u32 = 25;
 const IDLE: Duration = Duration::from_secs(KEEPALIVE_SECS as u64 * 3);
+/// Messages that may wait for a node's connection when one more is added: what the Hub sends by
+/// itself waits for an empty queue, so only answers add to it.
+const MAX_WAITING: usize = 256;
+/// The connection is closed after it has taken nothing of what waits for it for this long. A slow line
+/// behind a proxy can take a minute or two to make room in full buffers; a node that reads nothing for
+/// as long as that ends the session itself (protocol.md section 8).
+const STALLED: Duration = Duration::from_secs(300);
 /// Upper limit on a local status report.
 const MAX_STATUS: usize = 512 * 1024;
 /// Number of addresses taken in `Inventory`.
@@ -273,15 +283,33 @@ fn timestamp() -> prost_types::Timestamp {
     }
 }
 
-/// An outgoing message: numbering, fragment stream and Noise encryption.
+/// What goes to a node: messages are numbered and encrypted as they are added, and wait here until
+/// the connection takes them, so the session goes on reading meanwhile (protocol.md section 8).
 struct Outbox {
     transport: Transport,
     next_id: u64,
     next_stream: u64,
+    waiting: VecDeque<Message>,
+    /// While something is not written yet: when the connection last took a message, or when the first
+    /// began to wait.
+    writing: Option<tokio::time::Instant>,
 }
 
 impl Outbox {
-    async fn send(&mut self, socket: &mut WebSocket, body: Body) -> Result<(), String> {
+    fn new(transport: Transport) -> Self {
+        Self {
+            transport,
+            next_id: 1,
+            next_stream: 0,
+            waiting: VecDeque::new(),
+            writing: None,
+        }
+    }
+
+    fn push(&mut self, body: Body) -> Result<(), String> {
+        if self.waiting.len() >= MAX_WAITING {
+            return Err("the node takes too little of what it asks for".into());
+        }
         self.next_id += 1;
         self.next_stream += 1;
         let env = envelope(self.next_id, body);
@@ -292,13 +320,52 @@ impl Outbox {
                 .transport
                 .encrypt(&message)
                 .map_err(|e| e.to_string())?;
-            socket
-                .send(Message::Binary(ct.into()))
-                .await
-                .map_err(|e| e.to_string())?;
+            self.waiting.push_back(Message::Binary(ct.into()));
         }
+        self.writing.get_or_insert_with(tokio::time::Instant::now);
         Ok(())
     }
+
+    /// Writes everything that waits. Dropping the future loses nothing: the next call goes on where
+    /// this one was.
+    async fn write<S>(&mut self, sink: &mut S) -> Result<(), String>
+    where
+        S: Sink<Message, Error = axum::Error> + Unpin,
+    {
+        loop {
+            poll_fn(|cx| sink.poll_ready_unpin(cx))
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some(message) = self.waiting.pop_front() else {
+                break;
+            };
+            sink.start_send_unpin(message).map_err(|e| e.to_string())?;
+            self.writing = Some(tokio::time::Instant::now());
+        }
+        poll_fn(|cx| sink.poll_flush_unpin(cx))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.writing = None;
+        Ok(())
+    }
+
+    /// Tells the node why the session ends, if its connection still takes it.
+    async fn farewell<S>(&mut self, sink: &mut S, body: Body)
+    where
+        S: Sink<Message, Error = axum::Error> + Unpin,
+    {
+        if self.push(body).is_ok() {
+            let _ = tokio::time::timeout(GOODBYE_TIMEOUT, self.write(sink)).await;
+        }
+    }
+}
+
+/// What a node asked for that goes out once nothing else waits for its connection: one of each at
+/// most, a newer request in place of the one before.
+#[derive(Default)]
+struct Asked {
+    program: Option<Sending>,
+    backup: Option<crate::hub::Backup>,
 }
 
 /// The program of a release being sent to a node: one per session (protocol.md section 11), read
@@ -488,15 +555,12 @@ async fn serve(
     mut switches: tokio::sync::mpsc::Receiver<(NodeId, Vec<u8>)>,
     observed: Option<IpAddr>,
 ) -> Result<(), String> {
-    let mut out = Outbox {
-        transport,
-        next_id: 1,
-        next_stream: 0,
-    };
+    let mut out = Outbox::new(transport);
+    let (mut sink, mut source) = socket.split();
     let mut changes = hub.subscribe();
     let mut releases = hub.subscribe_release();
     releases.mark_unchanged();
-    send_desired(hub, node, node_version, socket, &mut out).await?;
+    send_desired(hub, node, node_version, &mut out).await?;
     // While live views are open the machine samples (design/hub.md section 5): asked at once when
     // the first opens or the session starts, then every few seconds
     let mut views = hub.views.watch();
@@ -504,11 +568,21 @@ async fn serve(
     renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reassembler = Reassembler::default();
     let mut budget = Budget::new();
-    let mut sending: Option<Sending> = None;
+    let mut asked = Asked::default();
     let idle = tokio::time::sleep(IDLE);
     tokio::pin!(idle);
     loop {
-        let next = sending.as_ref().map(|s| {
+        // What the Hub sends by itself waits until the connection has taken what came before
+        let quiet = out.writing.is_none();
+        if quiet && let Some(backup) = asked.backup.take() {
+            out.push(Body::Backup(Backup {
+                sha256: backup.sha256.to_vec(),
+                data: backup.sealed.as_ref().clone(),
+            }))?;
+            continue;
+        }
+        let stalled = out.writing.map(|since| since + STALLED);
+        let next = asked.program.as_ref().map(|s| {
             (
                 s.file.clone(),
                 s.offset,
@@ -516,28 +590,23 @@ async fn serve(
             )
         });
         tokio::select! {
-            message = socket.recv() => {
+            message = source.next() => {
                 let Some(message) = message else { return Ok(()) };
                 match message.map_err(|e| e.to_string())? {
                     Message::Binary(ct) => {
                         idle.as_mut().reset(tokio::time::Instant::now() + IDLE);
                         if !budget.take(tokio::time::Instant::now()) {
-                            out.send(
-                                socket,
-                                Body::Error(ProtoError {
-                                    code: ErrorCode::RateLimited as i32,
-                                    message: "too many messages".to_owned(),
-                                    related_id: 0,
-                                }),
-                            )
-                            .await
-                            .ok();
+                            let refusal = Body::Error(ProtoError {
+                                code: ErrorCode::RateLimited as i32,
+                                message: "too many messages".to_owned(),
+                                related_id: 0,
+                            });
+                            out.farewell(&mut sink, refusal).await;
                             return Err("the node sent too many messages".into());
                         }
                         let pt = out.transport.decrypt(&ct).map_err(|e| e.to_string())?;
                         if let Some(env) = reassembler.push(&pt).map_err(|e| e.to_string())?
-                            && !handle(hub, node, socket, &mut out, env, observed, &mut sending)
-                                .await?
+                            && !handle(hub, node, &mut out, env, observed, &mut asked).await?
                         {
                             return Ok(());
                         }
@@ -546,24 +615,24 @@ async fn serve(
                     _ => {}
                 }
             }
-            changed = changes.changed() => {
+            written = out.write(&mut sink), if !quiet => written?,
+            changed = changes.changed(), if quiet => {
                 if changed.is_err() {
                     return Ok(());
                 }
-                send_desired(hub, node, node_version, socket, &mut out).await?;
+                send_desired(hub, node, node_version, &mut out).await?;
             }
-            changed = releases.changed() => {
+            changed = releases.changed(), if quiet => {
                 if changed.is_err() {
                     return Ok(());
                 }
-                send_release(hub, node, socket, &mut out).await?;
+                send_release(hub, node, &mut out).await?;
             }
-            Some((from, message)) = switches.recv() => {
-                out.send(socket, Body::PathSwitch(PathSwitch {
+            Some((from, message)) = switches.recv(), if quiet => {
+                out.push(Body::PathSwitch(PathSwitch {
                     node_id: from.to_string(),
                     message,
-                }))
-                .await?;
+                }))?;
             }
             changed = views.changed() => {
                 if changed.is_err() {
@@ -571,12 +640,12 @@ async fn serve(
                 }
                 renew.reset_immediately();
             }
-            _ = renew.tick(), if *views.borrow() > 0 => {
-                out.send(socket, Body::SampleRequest(crate::live::LiveViews::request())).await?;
+            _ = renew.tick(), if quiet && *views.borrow() > 0 => {
+                out.push(Body::SampleRequest(crate::live::LiveViews::request()))?;
             }
-            // One part per turn of the loop, so the session keeps answering while it sends
-            part = next_part(next), if sending.is_some() => {
-                let Some(s) = sending.as_mut() else { continue };
+            // One part at a time, so whatever else there is to send goes between two of them
+            part = next_part(next), if quiet && asked.program.is_some() => {
+                let Some(s) = asked.program.as_mut() else { continue };
                 match part {
                     Ok(data) => {
                         let offset = s.offset;
@@ -590,24 +659,29 @@ async fn serve(
                         });
                         if s.offset >= s.size {
                             tracing::debug!(node_id = %node, version = %s.version, target = %s.target, "program sent");
-                            sending = None;
+                            asked.program = None;
                         }
-                        out.send(socket, body).await?;
+                        out.push(body)?;
                     }
                     Err(e) => {
                         tracing::warn!(node_id = %node, error = %e, "reading the program being sent");
                         let request = s.request;
-                        sending = None;
-                        out.send(socket, not_found(request)).await?;
+                        asked.program = None;
+                        out.push(not_found(request))?;
                     }
                 }
             }
             () = replaced.notified() => return Ok(()),
             () = &mut idle => return Err("no message within the keepalive window".into()),
+            () = tokio::time::sleep_until(stalled.unwrap_or_else(tokio::time::Instant::now)),
+                if stalled.is_some() =>
+            {
+                return Err("the connection takes nothing of what is sent".into());
+            }
             () = hub.stopping() => {
                 let reason = "the Hub is stopping";
                 let goodbye = Body::Goodbye(Goodbye { reason: reason.to_owned() });
-                let _ = tokio::time::timeout(GOODBYE_TIMEOUT, out.send(socket, goodbye)).await;
+                out.farewell(&mut sink, goodbye).await;
                 return Err(reason.into());
             }
         }
@@ -618,21 +692,16 @@ async fn serve(
 async fn handle(
     hub: &Hub,
     node: &NodeId,
-    socket: &mut WebSocket,
     out: &mut Outbox,
     env: Envelope,
     observed: Option<IpAddr>,
-    sending: &mut Option<Sending>,
+    asked: &mut Asked,
 ) -> Result<bool, String> {
     match env.body {
         Some(Body::Ping(_)) => {
-            out.send(
-                socket,
-                Body::Pong(Pong {
-                    server_time: Some(timestamp()),
-                }),
-            )
-            .await?;
+            out.push(Body::Pong(Pong {
+                server_time: Some(timestamp()),
+            }))?;
         }
         Some(Body::StateAck(ack)) => {
             let result = |p: &nett_proto::v1::PartitionAck| match AckResult::try_from(p.result) {
@@ -778,16 +847,7 @@ async fn handle(
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            Ok(Some(backup)) => {
-                out.send(
-                    socket,
-                    Body::Backup(Backup {
-                        sha256: backup.sha256.to_vec(),
-                        data: backup.sealed.as_ref().clone(),
-                    }),
-                )
-                .await?;
-            }
+            Ok(Some(backup)) => asked.backup = Some(backup),
             Ok(None) => {}
             Err(e) => tracing::warn!(error = %e, "making a Hub backup"),
         },
@@ -811,7 +871,7 @@ async fn handle(
             match opened {
                 Some((file, size)) => {
                     tracing::info!(node_id = %node, version = %fetch.version, target = %fetch.target, "sending the program of the release");
-                    *sending = Some(Sending {
+                    asked.program = Some(Sending {
                         request: env.id,
                         version: fetch.version,
                         target: fetch.target,
@@ -821,8 +881,8 @@ async fn handle(
                     });
                 }
                 None => {
-                    *sending = None;
-                    out.send(socket, not_found(env.id)).await?;
+                    asked.program = None;
+                    out.push(not_found(env.id))?;
                 }
             }
         }
@@ -838,7 +898,6 @@ async fn send_desired(
     hub: &Hub,
     node: &NodeId,
     node_version: &str,
-    socket: &mut WebSocket,
     out: &mut Outbox,
 ) -> Result<(), String> {
     let Some(site) = hub.site().await else {
@@ -864,45 +923,35 @@ async fn send_desired(
             content: release.bytes.clone(),
         });
     }
-    out.send(
-        socket,
-        Body::DesiredState(DesiredState {
-            generation: site.generation,
-            base_generation: 0,
-            partitions,
-        }),
-    )
-    .await
+    out.push(Body::DesiredState(DesiredState {
+        generation: site.generation,
+        base_generation: 0,
+        partitions,
+    }))
 }
 
 /// A new release manifest alone, as an increment on the current generation (protocol.md
 /// section 6.1).
-async fn send_release(
-    hub: &Hub,
-    node: &NodeId,
-    socket: &mut WebSocket,
-    out: &mut Outbox,
-) -> Result<(), String> {
+async fn send_release(hub: &Hub, node: &NodeId, out: &mut Outbox) -> Result<(), String> {
     let (Some(site), Some(release)) = (hub.site().await, hub.release_for(node).await) else {
         return Ok(());
     };
-    out.send(
-        socket,
-        Body::DesiredState(DesiredState {
-            generation: site.generation,
-            base_generation: site.generation,
-            partitions: vec![Partition {
-                kind: PartitionKind::Release as i32,
-                content: release.bytes.clone(),
-            }],
-        }),
-    )
-    .await
+    out.push(Body::DesiredState(DesiredState {
+        generation: site.generation,
+        base_generation: site.generation,
+        partitions: vec![Partition {
+            kind: PartitionKind::Release as i32,
+            content: release.bytes.clone(),
+        }],
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt as _;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     #[test]
     fn hub_envelopes_include_whole_unix_seconds() {
@@ -923,6 +972,137 @@ mod tests {
         let later = start + std::time::Duration::from_secs(1);
         let refill = (0..1000).take_while(|_| budget.take(later)).count();
         assert_eq!(refill, MESSAGES_PER_SECOND as usize);
+    }
+
+    /// The two ends of a session's encryption: the Hub's and the node's.
+    fn session() -> (Transport, Transport) {
+        use nett_proto::noise::{Initiator, generate_key};
+        let hub = generate_key().expect("key");
+        let public = x25519_dalek::PublicKey::from(&hub).to_bytes();
+        let mut node = Initiator::new(&generate_key().expect("key"), public).expect("initiator");
+        let mut responder = Responder::new(&hub);
+        responder
+            .read_message(&node.write_message(&[]).expect("first message"))
+            .expect("read");
+        let (reply, hub) = responder.write_message(&[]).expect("second message");
+        (hub, node.read_message(&reply).expect("read").1)
+    }
+
+    /// A connection that has room for `room` messages and flushes only what it took.
+    #[derive(Default)]
+    struct Line {
+        room: usize,
+        taken: Vec<Message>,
+    }
+
+    impl Sink<Message> for Line {
+        type Error = axum::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), axum::Error>> {
+            if self.room > 0 {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), axum::Error> {
+            self.room -= 1;
+            self.taken.push(message);
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), axum::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), axum::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Writes as far as the line has room and drops the future there, as the session's loop does
+    /// when a message arrives; says whether everything was written.
+    fn write_some(out: &mut Outbox, line: &mut Line, room: usize) -> bool {
+        line.room = room;
+        match out.write(line).now_or_never() {
+            Some(written) => {
+                written.expect("written");
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_a_node_arrives_whole_and_in_order() {
+        let (hub, mut node) = session();
+        let mut out = Outbox::new(hub);
+        let mut line = Line::default();
+        // The second one is larger than one message
+        let bodies: Vec<Body> = [10, 3 * frame::MAX_ENVELOPE, 20]
+            .into_iter()
+            .map(|len| {
+                Body::PathSwitch(PathSwitch {
+                    node_id: "node_x".into(),
+                    message: vec![7; len],
+                })
+            })
+            .collect();
+        for body in &bodies {
+            out.push(body.clone()).expect("room");
+        }
+        let mut interrupted = 0;
+        while !write_some(&mut out, &mut line, 1) {
+            interrupted += 1;
+        }
+        assert!(interrupted > bodies.len(), "{interrupted}");
+        assert!(out.writing.is_none());
+
+        let mut reassembler = Reassembler::default();
+        let mut got = Vec::new();
+        for message in line.taken {
+            let Message::Binary(ct) = message else {
+                panic!("not binary")
+            };
+            let pt = node.decrypt(&ct).expect("in the order it was encrypted");
+            got.extend(reassembler.push(&pt).expect("frame").and_then(|e| e.body));
+        }
+        assert!(got == bodies);
+    }
+
+    /// A node that asks and takes nothing cannot make the Hub hold answers without limit.
+    #[tokio::test]
+    async fn answers_wait_for_a_node_in_a_bounded_number() {
+        let mut out = Outbox::new(session().0);
+        for _ in 0..MAX_WAITING {
+            out.push(Body::Pong(Pong::default())).expect("room");
+        }
+        assert!(out.push(Body::Pong(Pong::default())).is_err());
+        assert_eq!(out.waiting.len(), MAX_WAITING);
+    }
+
+    /// What counts as stalled is a connection that takes nothing, not one that is slow: the time
+    /// starts over with every message it takes, and not with one more that waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_stalls_only_while_it_takes_nothing() {
+        let mut out = Outbox::new(session().0);
+        let mut line = Line::default();
+        let start = tokio::time::Instant::now();
+        let minute = Duration::from_secs(60);
+        assert_eq!(out.writing, None);
+        out.push(Body::Pong(Pong::default())).expect("room");
+        tokio::time::advance(minute).await;
+        out.push(Body::Pong(Pong::default())).expect("room");
+        assert!(!write_some(&mut out, &mut line, 0));
+        assert_eq!(out.writing, Some(start));
+        assert!(!write_some(&mut out, &mut line, 1));
+        assert_eq!(out.writing, Some(start + minute));
+        tokio::time::advance(minute).await;
+        assert!(!write_some(&mut out, &mut line, 0));
+        assert_eq!(out.writing, Some(start + minute));
+        assert!(write_some(&mut out, &mut line, 2));
+        assert_eq!(out.writing, None);
     }
 
     fn headers(xff: &[&str]) -> HeaderMap {

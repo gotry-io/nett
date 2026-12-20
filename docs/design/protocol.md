@@ -203,6 +203,7 @@ message Task {
 | Item | Rule |
 |---|---|
 | Keepalive | A `Ping` every 25 seconds (also to keep intermediate proxies from dropping the connection as idle); 3 consecutive unanswered pings count as disconnected |
+| Reading while sending | The Hub reads a node's connection while what it sends waits for it. Every message counts as a sign of life, and a node silent for 75 seconds is disconnected; a slow line can need longer than that to make room for the next part of a program, and the node's pings, read meanwhile, keep the session. What the Hub sends by itself (a new desired state, the next part of a program) waits until the connection has taken what came before; only answers join the queue (section 11). Tailscale's DERP server and NetBird's relay likewise read and write a client's connection independently, and close it when one write takes longer than 2 and 10 seconds (Tailscale v1.106.7 `derp/derpserver/derpserver.go`, `runWriter`; NetBird v0.85.2 `relay/server/peer.go`, `relay/server/listener/ws/conn.go`). The Hub allows 5 minutes: those carry packets that are worth nothing later, the Hub a program that is. A node sends only small messages, which fit its socket's buffer, in the loop it reads in, and ends the session when one waits for 75 seconds |
 | Reconnection | Exponential backoff, starting at 1 second with a cap of 60 seconds, with random jitter; it starts again at 1 second after a `Goodbye` from the Hub, and after a session that lasted longer than 60 seconds |
 | Endpoint selection | The node connects to the one address in its Hub configuration (hub.md section 7), which does not go through the mesh. Several endpoints are not built yet: the node then tries the endpoints in the Hub-delivered list concurrently and picks the first to complete the handshake; after connecting to a fallback endpoint, it periodically retries the preferred one. The list keeps at least one endpoint that does not go through the mesh: the control connection can route through the mesh but must not rely on it alone, otherwise one wrong mesh configuration would leave the node never receiving a correction again. A fallback endpoint through another entry node is forwarded to the Hub by that reverse proxy, and the user maintains that configuration |
 | Session | No session resumption; every reconnect performs a fresh handshake and gets a full snapshot |
@@ -246,9 +247,11 @@ message Task {
 | Link requests | 4 read at a time, each at most 64 KiB and within 10 seconds; a larger one is refused with HTTP 413 before it is parsed, and one more with HTTP 503 before its body is read (hub.md section 4) |
 | Requests of the owner | The owner token is checked before the body is read; a pushed site is at most 4 MiB, as a desired state file is |
 | Messages per session | 50 per second on average, bursts of 200; a node above that gets `RATE_LIMITED` and the session closes |
+| Messages waiting for a node's connection | 256; a node whose answers would exceed that is disconnected. A connection that takes nothing of what waits for 5 minutes is closed |
 | `PathSwitch` queued for a node | 16; further ones are dropped |
 | Live views | 4 streams at a time, 64 messages queued for each; a full queue drops its oldest and tells the view to read the status again (top.md section 6) |
 | Program streams | One per session; parts of 48 KiB read from disk as they are sent |
+| Hub backup asked for | One per session waits to be sent |
 | Acknowledgement reasons | 1024 characters kept |
 | Events | 100 per machine, kept 30 days (hub.md section 8) |
 

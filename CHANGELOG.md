@@ -4,6 +4,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A machine on a slow line keeps its connection to the Hub while the Hub sends it a program. Up to
+  0.17.1 the Hub did not read what the machine sent meanwhile, could take it for silent after 75
+  seconds and disconnect it, and the download started again from the beginning. The Hub needs this
+  release for it.
+
 ## [0.17.1] - 2026-12-20
 
 - `sudo nett trust` lists what a machine has accepted: the trust anchors, members, access rules,

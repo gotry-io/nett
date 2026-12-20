@@ -426,6 +426,118 @@ async fn switch_messages_pass_between_connected_members() {
     );
 }
 
+/// A line between a machine and the Hub that, once `held`, takes nothing more of what the Hub sends
+/// and still passes what the machine sends, as a slow one does while its buffers are full.
+async fn line(hub: &str, held: tokio::sync::watch::Receiver<bool>) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let to = hub.trim_start_matches("https://").to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    tokio::spawn(async move {
+        loop {
+            let (near, _) = listener.accept().await.expect("accept");
+            let far = tokio::net::TcpStream::connect(&to).await.expect("the Hub");
+            let ((mut from_node, mut to_node), (mut from_hub, mut to_hub)) =
+                (near.into_split(), far.into_split());
+            let mut held = held.clone();
+            tokio::spawn(async move { tokio::io::copy(&mut from_node, &mut to_hub).await });
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                while held.wait_for(|held| !held).await.is_ok() {
+                    match from_hub.read(&mut buf).await {
+                        Ok(n) if n > 0 && to_node.write_all(&buf[..n]).await.is_ok() => {}
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+    format!("https://127.0.0.1:{port}")
+}
+
+/// The Hub keeps reading a machine whose line takes nothing more of the program being sent to it: its
+/// pings count, so a download over a slow line is not cut off as a machine gone silent, and what it
+/// sends for other members goes on (protocol.md section 8).
+#[tokio::test]
+async fn a_machine_is_heard_while_a_program_waits_for_its_line() {
+    let (hub, app, token, site, mut state, linked_tmp) =
+        linked("gateway-slow", "https://127.0.0.1").await;
+    state
+        .allow(&["mac".into()], &["nas".into()], vec![tcp(22)], None)
+        .expect("allow");
+    resign(&site, &mut state);
+    assert_eq!(push(&app, &token, &state).await.0, StatusCode::OK);
+    let target = "x86_64-unknown-linux-musl";
+    let version: nett_trust::release::Version = "9.9.9".parse().expect("version");
+    // More than the sockets' buffers on the way hold
+    let program = vec![7u8; nett_trust::release::MAX_PROGRAM_BYTES];
+    let releases = linked_tmp.path().join(nett_hub::mirror::DIR);
+    std::fs::create_dir_all(&releases).expect("releases");
+    std::fs::write(releases.join(format!("nett-{version}-{target}")), &program).expect("program");
+    let manifest = release_key().manifest(version, target, "https://127.0.0.1:9/nett", &program);
+    assert!(hub.take_release(manifest).await.expect("held").is_empty());
+
+    let direct = serve(hub.clone()).await;
+    let (hold, held) = tokio::sync::watch::channel(false);
+    let slow = line(&direct, held).await;
+    let mut ends = Vec::new();
+    let mut links = Vec::new();
+    for (n, key, url) in [("mac", 2, &slow), ("nas", 3, &direct)] {
+        let (tmp, dir) = temp_dir(&format!("gateway-slow-{n}"));
+        let id = state.machine(&name(n)).expect("machine").node_id.clone();
+        let agent = node(url, id.as_str(), identity(key), &dir);
+        links.push(agent.link.clone());
+        let (coordination, sent, received) = coordination();
+        tokio::spawn(async move { agent.session(&mut None, &coordination).await });
+        acked(&hub, id.as_str(), 1).await;
+        ends.push((id, sent, received, tmp));
+    }
+
+    let path = ends[0].3.path().join("nett.new");
+    let mut file = nett_node::fetch::ProgramFile::create(&path).expect("file");
+    let link = links.remove(0);
+    let fetched = tokio::spawn(async move {
+        nett_node::fetch::from_hub(&link, "9.9.9", target, &mut file)
+            .await
+            .map(|()| file.finish())
+    });
+    for _ in 0..200 {
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    hold.send(true).expect("the line");
+    let nas = ends[1].0.clone();
+    for n in 0..20u8 {
+        ends[0]
+            .1
+            .send(nett_mesh::coord::PathSwitchLine {
+                peer: nas.clone(),
+                message: vec![n],
+            })
+            .await
+            .expect("queued");
+        let got = tokio::time::timeout(Duration::from_secs(5), ends[1].2.recv())
+            .await
+            .unwrap_or_else(|_| panic!("message {n} was not read while the line was held"))
+            .expect("open");
+        assert_eq!(got.message, vec![n]);
+        // The Hub goes on filling the line meanwhile
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    hold.send(false).expect("the line");
+    tokio::time::timeout(Duration::from_secs(60), fetched)
+        .await
+        .expect("in time")
+        .expect("no panic")
+        .expect("fetched from the Hub")
+        .expect("written");
+    assert!(std::fs::read(&path).expect("read") == program);
+}
+
 /// A stopping Hub says goodbye to each connected machine and records when it was last seen and the
 /// disconnection before it exits.
 #[tokio::test]
