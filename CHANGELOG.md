@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-20
+
 - `sudo nett trust` lists what a machine has accepted: the trust anchors, members, access rules,
   routes, devices and revocations, each with the key that signed it. It reads the machine's own trust
   store, verifies every signature again and asks neither the Hub nor the nett service.
@@ -19,12 +21,12 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   (ADR 0038).
 - After `nett-hub restore`, the next `nett site` command lists what was signed since the backup and
   pushes it back to the Hub once you confirm, also when the command only shows the site, as
-  `nett site status` does. Up to 0.17 only the next change brought it back, and until then the Hub
+  `nett site status` does. Up to 0.17.0 only the next change brought it back, and until then the Hub
   stayed at the backup without a word. Run it first on the computer that made the latest change.
 - `nett doctor` and `nett status` report that nett-relay has not asked for its ports only on a relay
   that serves TLS. On a relay with UDP only, which has no nett-relay, `nett doctor` reported a
   problem where there was none.
-- nett writes a machine's desired state readable by root only (`0600`) in every case. Up to 0.17 a
+- nett writes a machine's desired state readable by root only (`0600`) in every case. Up to 0.17.0 a
   machine that joined a Hub gave the file mode `0640` when it had to create it again; it lies in a
   directory only root can enter.
 
