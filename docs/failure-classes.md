@@ -441,7 +441,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 ## 10. A secret is readable only where it is meant to go
 
-**Holds**: private keys, tokens, obfuscation keys and the site's relay key are written out only where they are meant to go: the files that keep them (`0600`; a desired state nett-node writes new is `0640`, in a directory only root enters, ADR 0035), and the messages that deliver them to the process that uses them. Everywhere else, a log line, an error, an event file or a `Debug` print, they read as redacted (hard rule 10).
+**Holds**: private keys, tokens, obfuscation keys and the site's relay key are written out only where they are meant to go: the files that keep them (`0600`, ADR 0035), and the messages that deliver them to the process that uses them. Everywhere else, a log line, an error, an event file or a `Debug` print, they read as redacted (hard rule 10).
 
 **Breaks when** a type that holds a secret derives `Debug` or `Serialize`, and a structure that contains it is logged or written to an event file whole.
 
@@ -451,7 +451,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Each key type prints as redacted: the mesh's private key, probe tokens, obfuscation keys, the relay key and the backup key;
 - The transport configuration, which the lab's event file writes whole, serializes its obfuscation keys as redacted; it goes to the transport in memory only;
 - A file that keeps a key is written to a temporary file of its own, `0600` from creation, and published whole; a key, a recovery key and the first site state are published only where no entry has the name, a link included, so concurrent creators never mix one's key with the other's certificate; removing such a file also removes the temporary copies interrupted writes of it left (ADR 0035);
-- The desired state is never written through a link, whose target's permissions it would take.
+- A private file, the desired state included, takes nothing from what it replaces: neither the mode of the file before it nor, through a link, the place or the permissions of another file.
 
 **Guards**
 
@@ -461,8 +461,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-core:a_failed_replacement_leaves_only_the_original_entry`
 - `nett-site:initializing_a_site_leaves_existing_directory_entries_alone`
 - `nett-cli:replacing_a_program_never_removes_an_unrelated_temporary_file`
-- `nett-node:desired_state_never_inherits_a_symlink_targets_permissions`
-- `nett-node:desired_state_is_replaced_whole_and_keeps_its_mode`
+- `nett-core:a_private_file_takes_nothing_from_what_it_replaces`
+- `nett-node:the_desired_state_is_written_private`
 - `nett-core:a_serialized_configuration_carries_no_key`
 - `nett-mesh:loads_wireguard_keys_with_strict_permissions`
 - `nett-mesh:relay_credentials_are_redacted_in_desired_state_debug_output`

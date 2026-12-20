@@ -179,6 +179,36 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).expect("entries").count(), 1);
     }
 
+    /// A private file takes nothing from what it replaces: not the wider mode of an older file,
+    /// and a link in its place is itself replaced, leaving the file it led to as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_takes_nothing_from_what_it_replaces() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("desired.json");
+        let public = dir.path().join("public");
+        let mode = |path: &Path| {
+            let metadata = std::fs::symlink_metadata(path).expect("entry");
+            assert!(metadata.is_file(), "{} is a file", path.display());
+            metadata.permissions().mode() & 0o777
+        };
+        std::fs::write(&public, b"existing").expect("public file");
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::copy(&public, &path).expect("an older file with a wider mode");
+        assert_eq!(mode(&path), 0o644);
+        write_private(&path, b"secret").expect("replaced");
+        assert_eq!(mode(&path), 0o600);
+
+        std::fs::remove_file(&path).expect("removed");
+        std::os::unix::fs::symlink(&public, &path).expect("linked");
+        write_private(&path, b"secret").expect("the link replaced");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read(&path).expect("written"), b"secret");
+        assert_eq!(std::fs::read(&public).expect("unrelated"), b"existing");
+        assert_eq!(mode(&public), 0o644);
+    }
+
     /// What a crashed writer left is not taken for the writer's own, and removing the file
     /// removes it, while other files stay.
     #[cfg(unix)]

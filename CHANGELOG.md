@@ -7,6 +7,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 - `nett doctor` and `nett status` report that nett-relay has not asked for its ports only on a relay
   that serves TLS. On a relay with UDP only, which has no nett-relay, `nett doctor` reported a
   problem where there was none.
+- nett writes a machine's desired state readable by root only (`0600`) in every case. Up to 0.17 a
+  machine that joined a Hub gave the file mode `0640` when it had to create it again; it lies in a
+  directory only root can enter.
 
 ## [0.17.0] - 2026-12-20
 
