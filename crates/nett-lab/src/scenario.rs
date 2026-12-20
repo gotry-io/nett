@@ -15,6 +15,7 @@ use crate::material::{self, Generated, LabNode, key_from_wg_text};
 use crate::net::Underlay;
 use crate::topology::Topology;
 
+mod chosen_path;
 mod devices;
 mod faster_relay;
 mod forwarding;
@@ -32,6 +33,7 @@ mod serve;
 mod signers;
 mod throughput;
 mod wireguard_block;
+pub use chosen_path::chosen_path;
 pub use devices::devices;
 pub use faster_relay::faster_relay;
 pub use forwarding::{PROMPT, gateway_forwarding};

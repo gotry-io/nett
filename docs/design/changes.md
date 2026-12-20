@@ -137,7 +137,7 @@ trait Action {
 | `device.add` | Device | High | Yes | `devices:propose` | Web console |
 | `device_credential.create` | Device credential | High | Yes | `devices:propose` | Web console |
 | `access_rule.create` / `update` / `delete` (when widening access, including label changes that make a rule's expansion larger) | Access rule | High | Yes | `access-rules:propose` | Web console |
-| `link.set_policy` | Link | Medium | Yes | `links:propose` | Web console |
+| `link.set_path` | Link | Medium | Yes | `links:propose` | Web console |
 | `node.advertise_routes` | Node | High | Yes | `nodes:propose` | Web console |
 | `node.set_roles` (smart gateway, edge) | Node | High | Yes | `nodes:propose` | Web console |
 

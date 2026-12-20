@@ -313,6 +313,9 @@ pub struct CandidateStatus {
     pub rtt_ms: Option<f64>,
     pub loss: Option<f64>,
     pub state: CandidateStateDoc,
+    /// The user chose it with `nett site path` (design/mesh.md section 8.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

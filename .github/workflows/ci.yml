@@ -794,6 +794,7 @@ jobs:
               Scenario 33: a machine's own obfuscated port, with plain WireGuard to it dropped, directly and through a relay, and the data plane following the port | machine-obfs --topology crates/nett-lab/topologies/machine-obfs.toml
               Scenario 34: the machine with the obfuscated port and a member reaching it restart together, and nothing is recorded as blocked | obfs-restart --topology crates/nett-lab/topologies/machine-obfs.toml
               Scenario 25: a relay much faster than direct takes a quiet pair, and a bulk transfer moves it back | faster-relay --topology crates/nett-lab/topologies/failover.toml
+              Scenario 40: a chosen relay takes the pair from direct, is left while it fails and taken back | chosen-path --topology crates/nett-lab/topologies/failover.toml
           - group: nat
             title: NAT, hole punching, MTU and access control
             scenarios: |

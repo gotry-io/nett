@@ -674,6 +674,7 @@ pub fn generate(
                     peer: peer.node_id.clone(),
                     peer_reachability: topo.node(other)?.reachability,
                     candidates,
+                    choice: None,
                 })
             })
             .collect();
@@ -692,6 +693,7 @@ pub fn generate(
                                 LISTEN_PORT,
                             ),
                         }],
+                        choice: None,
                     });
                 }
             }

@@ -43,6 +43,7 @@ One record per decision with a long-term architectural impact: context, decision
 | [0035](0035-local-state-publication.md) | Writing nett's files | Accepted |
 | [0036](0036-several-signing-computers.md) | Several signing computers | Accepted |
 | [0037](0037-limits-set-on-the-machine.md) | Limits set on the machine | Accepted |
+| [0038](0038-chosen-paths.md) | Paths the user chooses | Accepted |
 
 Template:
 

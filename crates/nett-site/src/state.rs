@@ -12,8 +12,8 @@ use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_core::transport::{CertFingerprint, DomainName, TlsCheck};
 use nett_mesh::config::{
-    AliasTarget, MAX_ALIASES, MAX_DEVICES, MAX_MEMBERS, MeshPrefixes, ObfsPadding, Reachability,
-    is_local_listen, is_reserved_port,
+    AliasTarget, MAX_ALIASES, MAX_DEVICES, MAX_MEMBERS, MeshPrefixes, ObfsPadding, PathChoice,
+    Reachability, is_local_listen, is_reserved_port,
 };
 use nett_mesh::lan::LanAddress;
 use nett_trust::admission::AdmissionMaterial;
@@ -94,6 +94,18 @@ pub struct State {
     /// when a relay first offers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_padding: Option<ObfsPadding>,
+    /// The paths the user chose for pairs of machines (design/mesh.md section 8.6), sorted by pair.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_choices: Vec<ChosenPath>,
+}
+
+/// What the user chose for the paths of one pair of machines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChosenPath {
+    /// Sorted, as [`crate::compose::Pair`] is.
+    pub between: (NodeId, NodeId),
+    pub choice: PathChoice,
 }
 
 /// A device that joins with one WireGuard credential (design/devices.md).
@@ -580,6 +592,7 @@ impl State {
             aliases: BTreeMap::new(),
             hub_upgrade_to: None,
             obfs_padding: None,
+            path_choices: Vec::new(),
         }
     }
 
@@ -614,6 +627,20 @@ impl State {
             .iter()
             .find(|(_, m)| m.node_id == *node)
             .map(|(name, _)| name)
+    }
+
+    /// What the user chose for the paths of a pair.
+    pub fn path_choice(&self, between: &(NodeId, NodeId)) -> Option<&PathChoice> {
+        self.path_choices
+            .iter()
+            .find(|c| c.between == *between)
+            .map(|c| &c.choice)
+    }
+
+    /// The machine name for a node ID, or the ID itself for one the site does not have.
+    pub fn node_label(&self, node: &NodeId) -> String {
+        self.name_of(node)
+            .map_or_else(|| node.to_string(), ToString::to_string)
     }
 
     pub fn by_id(&self, node: &NodeId) -> Option<&Machine> {

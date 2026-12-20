@@ -368,15 +368,18 @@ pub(crate) fn peer_detail(doc: &StatusDoc, p: &PeerStatus, now: Timestamp) -> St
                 c.endpoint.to_string(),
                 c.rtt_ms.map_or_else(dash, ms),
                 c.loss.map_or_else(dash, loss),
-                match c.state {
-                    CandidateStateDoc::Current => "current",
-                    CandidateStateDoc::Ok => "ok",
-                    CandidateStateDoc::Failing => "failing",
-                    CandidateStateDoc::Untested => "untested",
-                    CandidateStateDoc::Blocked => "blocked",
-                    CandidateStateDoc::Other => "-",
-                }
-                .to_owned(),
+                format!(
+                    "{}{}",
+                    match c.state {
+                        CandidateStateDoc::Current => "current",
+                        CandidateStateDoc::Ok => "ok",
+                        CandidateStateDoc::Failing => "failing",
+                        CandidateStateDoc::Untested => "untested",
+                        CandidateStateDoc::Blocked => "blocked",
+                        CandidateStateDoc::Other => "-",
+                    },
+                    if c.chosen { ", chosen" } else { "" }
+                ),
             ]);
         }
         out.push_str(&table(&rows));
@@ -497,6 +500,7 @@ fn switch_reason(reason: &str) -> String {
         "high_loss" => "high loss".to_owned(),
         "better_type" => "better path type".to_owned(),
         "better_score" => "faster path".to_owned(),
+        "chosen" => "chosen path".to_owned(),
         "session_lost" => "session lost".to_owned(),
         "peer_restarted" => "peer restarted".to_owned(),
         "handshake_incomplete" => "handshake did not complete".to_owned(),
@@ -780,6 +784,43 @@ PROBLEMS
 2m ago  desired state rejected, still using the previous one: listen port 41821 is one nett itself uses
 "
         );
+    }
+
+    /// The candidate table marks what the user chose, and the machine's own limits are in the
+    /// overview (design/mesh.md sections 8.6 and 12.2); a status without either reads as before.
+    #[test]
+    fn chosen_paths_and_limits_are_shown() {
+        let now = Timestamp::from_unix_seconds(NOW);
+        let plain = doc();
+        assert!(!overview(&plain, now).contains("refuses"));
+        let mut d = doc();
+        d.node.limits =
+            serde_json::from_value(serde_json::json!({"routes": true, "ports": ["22/tcp"]}))
+                .expect("limits");
+        assert!(
+            overview(&d, now).contains("refuses  22/tcp, routes"),
+            "{}",
+            overview(&d, now)
+        );
+        let peer = d
+            .peers
+            .iter_mut()
+            .find(|p| p.candidates.len() == 2)
+            .expect("edge-vps");
+        peer.candidates[1].chosen = true;
+        let peer = peer.clone();
+        let out = peer_detail(&d, &peer, now);
+        let state = |address: &str| {
+            let line = out
+                .lines()
+                .find(|l| l.contains(address) && l.contains(" ms "));
+            line.and_then(|l| l.split("  ").last())
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(state("203.0.113.10:41820"), "current", "{out}");
+        assert_eq!(state("198.51.100.20:41822"), "ok, chosen", "{out}");
     }
 
     /// nett-relay serves the relay's TLS port; a relay without one has nothing for it to ask.

@@ -111,6 +111,7 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 - [ ] The same on the site: a phone with a WireGuard app and with a proxy app's WireGuard outbound, both with a peer per machine on one endpoint
 - [x] Export of standard WireGuard configurations (configuration file and QR code)
 - [x] Hostname aliases (`hostnames`) and names for devices: `nett site alias`, and `nett site device add --dns` for names through a machine ([design/names-and-diagnostics.md](design/names-and-diagnostics.md) section 2; CI, `access` and `devices` scenarios)
+- [x] Chosen paths (ADR 0038): `nett site path` has a pair use the direct path, a relay or a transport while it works (CI, scenario 40)
 - [x] On entry nodes the reverse proxy hands the TLS transport to nett-relay by domain name, and members verify that relay by CA certificates and domain name: `nett site relay --domain` (CI, scenario 36 with Caddy); the Hub's Compose example with Caddy includes this section
 - [x] TLS transport on macOS (in the nett daemon, ADR 0013)
 
@@ -173,7 +174,6 @@ Checked items are met; the others say what verifies them.
 
 - **Home Assistant OS app** (ADR 0017): nett's image on the host network, upgraded like the container, and its app repository. Until then a Home Assistant at home is reached through a smart gateway that advertises its address (stage 8).
 - **Web console and passkeys** (ADR 0024): a graphical interface on the same API and the same site state on the Hub. View first: nodes, members and devices, access rules, and for each pair of nodes the current path, transport, latency and loss; then passkey login and signing, and change sets (design/changes.md)
-- **Policy overrides for a link**: prefer the direct path, pin a relay or pin the transport, beyond what measurement chooses (design/mesh.md section 8.1)
 
 ## To be discussed
 

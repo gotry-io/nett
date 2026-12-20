@@ -137,6 +137,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - When several better types answer, the switch goes to the best of them, not through each in turn (mesh.md section 8.2);
 - A plain endpoint is recorded as blocked, and avoided from then on, only once its failure lasts: 5 minutes without an answer while obfuscated UDP carries the pair, or a second failure within the hour; one failure it recovers from, such as a first handshake lost at start-up, records nothing, and a failure of obfuscated UDP to the same peer ends the suspicion, as the peer or the network was down (obfuscation.md section 5);
 - A pair on the obfuscated path to the peer's own port moves to a much faster relay only over obfuscated UDP: being faster never gives up obfuscation (mesh.md section 8.2, obfuscation.md section 5);
+- A path the user chose is of a better type than every other, under the same rules: it is left when it fails, returns on its own answers and waits out its failures, and only being faster never takes the pair off it (mesh.md section 8.6);
 - A path that keeps failing waits, longer each time, before any rule that moves the pair to a better path takes it again; a failover takes it only when nothing else answered, and leaving for loss never does (mesh.md section 8.2).
 
 **Guards**
@@ -180,7 +181,10 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:only_plain_udp_given_up_for_obfuscated_udp_counts_as_blocked`
 - `nett-mesh:a_relay_that_never_carries_traffic_is_not_retaken_for_its_score`
 - `nett-mesh:a_loss_does_not_keep_moving_the_pair_to_a_relay_that_never_carries_traffic`
-- `lab:congestion`, `lab:lossy-direct`, `lab:faster-relay`, `lab:wg-cookie`, `lab:wg-rehandshake`, `lab:wireguard-block`, `lab:obfs-restart`, `lab:hub-restart`
+- `nett-mesh:a_chosen_relay_is_used_while_it_works_and_taken_back`
+- `nett-mesh:a_chosen_relay_broken_beyond_is_left_and_not_tried_at_once`
+- `nett-mesh:a_much_faster_path_does_not_replace_a_chosen_one`
+- `lab:congestion`, `lab:lossy-direct`, `lab:faster-relay`, `lab:chosen-path`, `lab:wg-cookie`, `lab:wg-rehandshake`, `lab:wireguard-block`, `lab:obfs-restart`, `lab:hub-restart`
 
 ## 4. Waits are bounded and nothing slow holds up a loop that must keep going
 

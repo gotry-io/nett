@@ -258,7 +258,9 @@ score = round-trip time + loss penalty + jitter penalty + path type preference +
 - Path type preference: LAN < public direct (including hole-punched direct) < via relay < multi-hop; obfuscated UDP to the peer's own obfuscated port comes first among the direct paths (design/obfuscation.md section 5);
 - Transport penalty on a relay path, on top of the via-relay preference: obfuscated UDP 5 milliseconds below UDP, TLS 20 above it (design/obfuscation.md section 5).
 
-A term for relay load comes with the traffic limit per relay in M2 (section 18): it rises as the relay approaches the limit the user set for it. The limit is only a capacity mechanism; nett does not care how machines are billed or how upper-layer services use bandwidth. Policy overrides (prefer direct, pin a relay, pin the transport) are unscheduled (see the roadmap).
+A term for relay load comes with the traffic limit per relay in M2 (section 18): it rises as the relay approaches the limit the user set for it. The limit is only a capacity mechanism; nett does not care how machines are billed or how upper-layer services use bandwidth.
+
+What the user chose for a pair comes before the path type (section 8.6).
 
 ### 8.2 Switching rules
 
@@ -301,6 +303,19 @@ A relay can only forward sessions whose handshake it has seen (section 5.1). Thi
 ### 8.5 Hub or nett-node offline
 
 Candidate paths, relay assignments, admission material and keys are all kept locally; measurement, scoring and switching are done entirely locally on the member. While the Hub is offline, new candidate paths or relay assignments cannot be added, and existing ones remain usable. While nett-node is stopped (after a panic it starts again 5 seconds later, ADR 0013), the mesh measures, switches and answers DNS as usual.
+
+### 8.6 Chosen paths
+
+The user can choose the path of one pair of machines with `nett site path` (site.md section 6.1, ADR 0038): a way, direct or through the relay of one machine; a transport, plain UDP, obfuscated UDP or TLS; or both. Every candidate that matches all of it is a chosen path.
+
+- **A choice is a preference, not a fence**: a pair whose chosen paths all fail uses the others, and returns once a chosen one works. Tailscale's `TS_DEBUG_ALWAYS_USE_DERP` and NetBird's `--force-relay` (versions in ADR 0038) forbid the other paths, for every peer of one machine at once; here that would cut a pair off when a relay restarts, and the mesh is the way to the machine that needs the repair (hard rule 8);
+- **One order**: a path ranks by whether it was chosen, then by its type (section 8.1). The rules of section 8.2 use this rank wherever they say type: a chosen path is of a better type than every other, so the pair moves to it after 2 consecutive replies, returns to it with the same fast probing, and waits out its failures in the same way. A relay that was down for both ends is taken back about 50 seconds after it works again: until then the peer still reports losses on its own leg, measured over 10 probes 5 seconds apart. Among the chosen paths, and among the others, scores and holds decide as they do without a choice;
+- **What differs from a better type**: a much faster relay does not take a pair off a chosen path; a failover takes a chosen path before the others among those whose whole round trip is known; a chosen path through a relay is taken as soon as the relay answers, without waiting for the peer's report of its own leg, and when the path beyond the relay does not work the pair leaves it and holds it off like any path broken beyond its relay; and a chosen path that has not answered is probed however good the current path is;
+- **Start**: a pair starts on its first chosen candidate, as it starts on the first one without a choice. When both ends are `dial-only`, both start on the first chosen relay in the order of the relays' numbers; after a disconnection they meet by time slot over all relays in the unchanged order (section 8.4), since an end that has not yet received a new choice must still meet the other;
+- **A changed choice** moves the pair by these rules and keeps its measurements: the current path stays until a chosen one has answered;
+- **Delivery**: the choice is part of the pair's entry in the `mesh` partition, beside the candidates and unsigned like them (section 4.1): every path carries the same ciphertext, and the Hub already decides which candidates a pair has. It reaches both ends; the end that decides the path acts on it (section 8.3). The chosen relay paths come first among the candidates through relays, so the limit of 6 does not cut them (section 6).
+
+`nett status <peer>` marks the chosen candidates, and `nett site status` says where a pair is that is not on its chosen path.
 
 ## 9. Transport
 

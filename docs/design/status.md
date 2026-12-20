@@ -129,7 +129,7 @@ For each peer:
 | `rtt_ms`, `loss`, `jitter_ms` | Round-trip time of in-tunnel probes on the current path, loss rate and jitter over the last 10 probes (mesh.md section 7). Empty when this machine follows by roaming and does not probe; when both sides are `dial-only`, both ends measure |
 | `last_handshake`, `last_received`, `rx_bytes`, `tx_bytes` | Time of the last completed WireGuard handshake; time the last packet from the peer was received; bytes received and sent |
 | `role` | This machine's role in the pair: `decider` (decides the path, sends probes) / `follower` (follows by roaming, mesh.md section 8.3); between `public` and `dial-only`, the `dial-only` side decides |
-| `candidates` | Each candidate path on the decider: type, relay, address, round-trip time, loss rate, and `current` / `ok` / `failing` / `untested` / `blocked` (plain UDP recorded as blocked, obfuscation.md section 5) |
+| `candidates` | Each candidate path on the decider: type, relay, address, round-trip time, loss rate, and `current` / `ok` / `failing` / `untested` / `blocked` (plain UDP recorded as blocked, obfuscation.md section 5); `chosen` on those the user chose (mesh.md section 8.6) |
 
 Status contains no private keys, probe tokens, or any credential content other than signatures and certificate fingerprints (hard rule 10).
 

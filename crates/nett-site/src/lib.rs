@@ -7,6 +7,7 @@ pub mod compose;
 #[cfg(any(test, feature = "signing"))]
 pub mod dir;
 pub mod ops;
+pub mod paths;
 mod policy;
 pub mod pushed;
 #[cfg(any(test, feature = "signing"))]

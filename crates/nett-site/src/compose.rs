@@ -10,9 +10,10 @@ use nett_core::name::NodeName;
 use nett_core::transport::TlsCheck;
 use nett_mesh::config::{
     Candidate, DesiredMesh, DesiredMeshDoc, DeviceDoc, DeviceRelayDoc, ObfsPortDoc, ObfsSecret,
-    PathDoc, ProbeToken, Reachability, RelayDeviceDoc, RelayDoc, RelayMemberDoc,
+    PathDoc, PathTransport, ProbeToken, Reachability, RelayDeviceDoc, RelayDoc, RelayMemberDoc,
 };
-use nett_mesh::path::is_decider;
+use nett_mesh::path::{Chosen, is_decider};
+use nett_mesh::probe::KeyId;
 use nett_trust::revocation::Revocation;
 
 use crate::SiteError;
@@ -24,6 +25,15 @@ pub const MAX_CANDIDATES: usize = 6;
 /// A pair of machines that need a connection, sorted by node ID.
 pub type Pair = (NodeId, NodeId);
 
+/// Two machines as a [`Pair`].
+pub fn pair(a: &NodeId, b: &NodeId) -> Pair {
+    if a < b {
+        (a.clone(), b.clone())
+    } else {
+        (b.clone(), a.clone())
+    }
+}
+
 /// Which machines get connections: every pair involved in an access rule, plus every `dial-only`
 /// member with all `public` members (to determine NAT type and mapped address, and as redundancy on
 /// failure, design/mesh.md section 6.1, architecture.md section 12.3). Devices have links of their
@@ -32,11 +42,7 @@ pub fn connections(state: &State) -> BTreeSet<Pair> {
     let mut pairs = BTreeSet::new();
     let mut add = |a: &NodeId, b: &NodeId| {
         if a != b {
-            pairs.insert(if a < b {
-                (a.clone(), b.clone())
-            } else {
-                (b.clone(), a.clone())
-            });
+            pairs.insert(pair(a, b));
         }
     };
     for rule in state.rules.values() {
@@ -167,13 +173,24 @@ pub enum RelayVia {
     Tls,
 }
 
+impl RelayPath<'_> {
+    fn chosen(&self, chosen: &Chosen) -> bool {
+        let relay = KeyId::of(self.relay.node_id.as_str().as_bytes());
+        chosen.matches(Some(relay), self.via.transport())
+    }
+}
+
 impl RelayVia {
-    pub fn label(self) -> &'static str {
+    fn transport(self) -> PathTransport {
         match self {
-            RelayVia::Udp => "udp",
-            RelayVia::Obfs(_) => "obfs",
-            RelayVia::Tls => "tls",
+            RelayVia::Udp => PathTransport::Udp,
+            RelayVia::Obfs(_) => PathTransport::Obfs,
+            RelayVia::Tls => PathTransport::Tls,
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.transport().label()
     }
 }
 
@@ -182,7 +199,8 @@ impl RelayVia {
 /// obfuscated UDP, UDP and then TLS, then every relay other than the two ends that has joined and
 /// has a public address, in the order of their node IDs, first over obfuscated UDP, then UDP, then
 /// TLS, while the connection has room for candidates; a TLS path stays among them when any relay
-/// serves TLS. The result is the same for both ends.
+/// serves TLS. The paths the user chose for the pair come first (design/mesh.md section 8.6), so the
+/// limit does not cut them. The result is the same for both ends.
 pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayPath<'a>> {
     if a.policy.is_none() || b.policy.is_none() {
         return Vec::new();
@@ -236,7 +254,11 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
     let tls = relays
         .iter()
         .filter_map(|(r, ip, role)| tls_path(r, *ip, role));
-    let all: Vec<RelayPath> = own.chain(obfs).chain(udp).chain(tls).collect();
+    let mut all: Vec<RelayPath> = own.chain(obfs).chain(udp).chain(tls).collect();
+    if let Some(choice) = state.path_choice(&pair(&a.node_id, &b.node_id)) {
+        let chosen = Chosen::of(choice);
+        all.sort_by_key(|p| !p.chosen(&chosen));
+    }
     let is_tls = |p: &RelayPath| matches!(p.via, RelayVia::Tls);
     let mut chosen: Vec<RelayPath> = all.iter().take(room).copied().collect();
     // TLS is what still passes where all UDP is dropped, so the limit does not cut every TLS path
@@ -536,6 +558,7 @@ pub fn desired(state: &State, name: &NodeName) -> Result<Option<DesiredMeshDoc>,
             };
             let peer = state.by_id(&other)?;
             Some(PathDoc {
+                choice: state.path_choice(&pair(&me.node_id, &other)).cloned(),
                 peer: other,
                 peer_reachability: peer.reachability,
                 candidates: candidates(state, me, peer),

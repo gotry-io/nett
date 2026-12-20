@@ -12,7 +12,7 @@ use nett_mesh::config::{AliasTarget, Reachability};
 use nett_mesh::dns::SUFFIX;
 use nett_trust::payload::{Payload, PortRange, Protocol, Role, ServedPort};
 
-use crate::compose::{Pair, connections, relay_paths};
+use crate::compose::{Pair, connections, pair, relay_paths};
 use crate::state::{Learned, Machine, Part, Rule, Selector, State};
 
 /// The changes between two site states, one line per item; empty when nothing changed.
@@ -539,12 +539,7 @@ pub fn ports_text(ports: &[PortRange]) -> String {
 }
 
 fn pair_text(state: &State, a: &NodeId, b: &NodeId) -> String {
-    let name = |id: &NodeId| {
-        state
-            .name_of(id)
-            .map_or_else(|| id.to_string(), ToString::to_string)
-    };
-    let mut names = [name(a), name(b)];
+    let mut names = [state.node_label(a), state.node_label(b)];
     names.sort();
     format!("{} - {}", names[0], names[1])
 }
@@ -553,7 +548,8 @@ fn pair_text(state: &State, a: &NodeId, b: &NodeId) -> String {
 /// is `public`, hole punching when both ends are `dial-only`, and the relays it goes through, for
 /// example `punch, relay edge-vps (udp, tls)`. LAN paths are tried between every pair and are not
 /// listed (design/mesh.md section 6). Hole punching starts through a tunnel over a relay (section
-/// 6.1), so without a relay a pair of `dial-only` machines connects only over a LAN.
+/// 6.1), so without a relay a pair of `dial-only` machines connects only over a LAN. What the user
+/// chose for the pair (section 8.6) comes last, as `; chosen: relay edge-vps`.
 pub fn path_kind(state: &State, a: &NodeId, b: &NodeId) -> String {
     let (Some(ma), Some(mb)) = (state.by_id(a), state.by_id(b)) else {
         return "-".to_owned();
@@ -591,15 +587,21 @@ pub fn path_kind(state: &State, a: &NodeId, b: &NodeId) -> String {
             .filter(|p| &p.relay.node_id == relay)
             .map(|p| p.via.label())
             .collect();
-        let name = state
-            .name_of(relay)
-            .map_or_else(|| relay.to_string(), ToString::to_string);
-        parts.push(format!("relay {name} ({})", ways.join(", ")));
+        parts.push(format!(
+            "relay {} ({})",
+            state.node_label(relay),
+            ways.join(", ")
+        ));
     }
+    let chosen = state
+        .path_choice(&pair(a, b))
+        .map_or_else(String::new, |c| {
+            format!("; chosen: {}", c.text(|id| state.node_label(id)))
+        });
     if parts == ["punch"] {
         return "punch only; connects over a LAN, or once a relay is added: nett site relay <machine>".to_owned();
     }
-    parts.join(", ")
+    format!("{}{chosen}", parts.join(", "))
 }
 
 /// Machines whose desired state changed (by name): used to tell the user which files to copy over.

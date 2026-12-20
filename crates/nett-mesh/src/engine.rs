@@ -1685,6 +1685,7 @@ impl<D: DataPlane> Engine<D> {
                                 CandidateState::Untested => CandidateStateDoc::Untested,
                                 CandidateState::Blocked => CandidateStateDoc::Blocked,
                             },
+                            chosen: c.chosen,
                         })
                         .collect(),
                 }
@@ -3238,6 +3239,7 @@ mod tests {
                 domain: None,
                 token: ProbeToken([9; 32]),
             }],
+            choice: None,
         }];
         e.apply(&validated(doc.clone()), &mut events)
             .expect("accepted");
@@ -3279,6 +3281,7 @@ mod tests {
             peer: node_id(2),
             peer_reachability: Reachability::Public,
             candidates: vec![direct.clone(), tls.clone()],
+            choice: None,
         }];
         e.apply(&validated(doc.clone()), &mut events)
             .expect("accepted");
@@ -3362,6 +3365,7 @@ mod tests {
                         endpoint: "192.0.2.2:41820".parse().expect("addr"),
                     },
                 ],
+                choice: None,
             },
             PathDoc {
                 peer: node_id(3),
@@ -3369,6 +3373,7 @@ mod tests {
                 candidates: vec![Candidate::Direct {
                     endpoint: "192.0.2.3:41820".parse().expect("addr"),
                 }],
+                choice: None,
             },
         ];
         // Node 4 has no path
@@ -3462,6 +3467,7 @@ mod tests {
             peer: node_id(2),
             peer_reachability: Reachability::DialOnly,
             candidates: vec![],
+            choice: None,
         }];
         e.apply(&validated(doc), &mut events).expect("accepted");
         // After the peer connects in, WireGuard records its address
@@ -3500,6 +3506,7 @@ mod tests {
             peer: node_id(2),
             peer_reachability: Reachability::DialOnly,
             candidates: vec![Candidate::Direct { endpoint: peer }],
+            choice: None,
         }];
         e.apply(&validated(doc), &mut events).expect("accepted");
         let key = e.dataplane.peers.as_ref().expect("peers")[0].public_key;
@@ -3563,6 +3570,7 @@ mod tests {
                     token: ProbeToken([2; 32]),
                 },
             ],
+            choice: None,
         }];
         e.apply(&validated(doc), &mut events).expect("accepted");
         let key = e.dataplane.peers.as_ref().expect("peers")[0].public_key;
@@ -3606,6 +3614,7 @@ mod tests {
             peer: node_id(2),
             peer_reachability: Reachability::DialOnly,
             candidates: vec![],
+            choice: None,
         }];
         doc.relay = Some(RelayDoc {
             port: 41822,

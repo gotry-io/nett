@@ -12,6 +12,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   all of them (`all`). Neither the Hub nor a signature lifts it, only `sudo nett unblock` there.
   `nett status` and `nett site status` show it. The limits are in `limits.json` in nett's directory,
   which exists only once there are some, and `sudo nett leave` deletes it (ADR 0037).
+- `nett site path <machine> <machine>` chooses the path two machines use: `--direct`, `--relay
+  <machine>`, `--transport udp|obfs|tls`, or a way and a transport. They use another path while the
+  chosen one does not work and return once it does; `--auto` leaves the path to measurement again,
+  and `nett site paths` lists the choices. The Hub and every machine need this release first
+  (ADR 0038).
 - After `nett-hub restore`, the next `nett site` command lists what was signed since the backup and
   pushes it back to the Hub once you confirm, also when the command only shows the site, as
   `nett site status` does. Up to 0.17 only the next change brought it back, and until then the Hub

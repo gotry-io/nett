@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use nett_core::id::NodeId;
 
-use crate::config::Reachability;
+use crate::config::{PathChoice, PathTransport, PathWay, Reachability};
 use crate::probe::KeyId;
 
 /// Interval of in-tunnel probes when there is traffic.
@@ -186,6 +186,15 @@ impl PathKind {
             self,
             PathKind::Relay | PathKind::RelayObfs | PathKind::RelayTls
         )
+    }
+
+    /// What carries WireGuard on this path.
+    pub fn transport(self) -> PathTransport {
+        match self {
+            PathKind::Lan | PathKind::Direct | PathKind::Relay => PathTransport::Udp,
+            PathKind::DirectObfs | PathKind::RelayObfs => PathTransport::Obfs,
+            PathKind::RelayTls => PathTransport::Tls,
+        }
     }
 
     /// Obfuscated UDP, to the peer's own obfuscated port or through a relay.
@@ -513,6 +522,51 @@ impl Candidate {
     }
 }
 
+/// The paths the user chose for a pair (section 8.6): those that match every part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chosen {
+    way: Option<ChosenWay>,
+    transport: Option<PathTransport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChosenWay {
+    Direct,
+    Relay(KeyId),
+}
+
+impl Chosen {
+    pub fn of(choice: &PathChoice) -> Self {
+        Self {
+            way: choice.way.as_ref().map(|way| match way {
+                PathWay::Direct => ChosenWay::Direct,
+                PathWay::Relay(relay) => ChosenWay::Relay(KeyId::of(relay.as_str().as_bytes())),
+            }),
+            transport: choice.transport,
+        }
+    }
+
+    /// Whether a path through `relay`, or a direct one with `None`, over `transport` is chosen.
+    pub fn matches(&self, relay: Option<KeyId>, transport: PathTransport) -> bool {
+        let way = match self.way {
+            None => true,
+            Some(ChosenWay::Direct) => relay.is_none(),
+            Some(ChosenWay::Relay(chosen)) => relay == Some(chosen),
+        };
+        way && self.transport.is_none_or(|t| t == transport)
+    }
+}
+
+/// Whether the user chose a path: one they chose comes before every other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Preference {
+    Chosen,
+    Other,
+}
+
+/// How a path ranks before any measurement: by what the user chose, then by its type.
+type Rank = (Preference, PathKind);
+
 /// Reason for a switch, written into the path switch event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -523,6 +577,8 @@ pub enum SwitchReason {
     HighLoss,
     /// A path of a better type recovered.
     BetterType,
+    /// A path the user chose for the pair works again, or was just chosen (section 8.6).
+    Chosen,
     /// A better path of the same type.
     BetterScore,
     /// The current path still answers probes but the tunnel is down: the session was lost, as when a
@@ -552,6 +608,8 @@ pub struct CandidateView {
     pub rtt_ms: Option<f64>,
     pub loss: Option<f64>,
     pub state: CandidateState,
+    /// The user chose it for the pair (section 8.6).
+    pub chosen: bool,
     /// A direct path established by hole punching (design/mesh.md section 6.1).
     pub punched: bool,
 }
@@ -675,6 +733,8 @@ enum Phase {
 #[derive(Debug, Clone)]
 pub struct PeerPaths {
     role: Role,
+    /// The paths the user chose for this pair (section 8.6).
+    chosen: Option<Chosen>,
     candidates: Vec<Candidate>,
     current: usize,
     tunnel: PathStats,
@@ -736,13 +796,15 @@ pub struct PeerPaths {
 }
 
 impl PeerPaths {
-    /// `routes` is ordered as given by the Hub; the initial path is the first one.
-    pub fn new(routes: Vec<(Route, PathKind)>, role: Role) -> Option<Self> {
+    /// `routes` is ordered as given by the Hub; the initial path is the first one, or the first the
+    /// user chose.
+    pub fn new(routes: Vec<(Route, PathKind)>, role: Role, chosen: Option<Chosen>) -> Option<Self> {
         if routes.is_empty() {
             return None;
         }
         Some(Self {
             role,
+            chosen,
             candidates: routes
                 .into_iter()
                 .map(|(route, kind)| Candidate::new(route, kind))
@@ -777,10 +839,18 @@ impl PeerPaths {
         })
         .map(|mut paths| {
             // During a two-ended switchover, both ends start from the same relay
-            if role.together()
-                && let Some(first) = paths.relays_in_order().first()
-            {
-                paths.current = *first;
+            let order: Vec<usize> = if role.together() {
+                paths.relays_in_order()
+            } else {
+                Vec::new()
+            };
+            let order = if order.is_empty() {
+                (0..paths.candidates.len()).collect()
+            } else {
+                order
+            };
+            if let Some(first) = paths.first_chosen(order.into_iter()) {
+                paths.current = first;
             }
             paths
         })
@@ -798,6 +868,37 @@ impl PeerPaths {
         self.role
     }
 
+    fn preference(&self, c: &Candidate) -> Preference {
+        let relay = match c.route {
+            Route::Relay { relay, .. } => Some(relay),
+            Route::Direct(_) => None,
+        };
+        match self.chosen {
+            Some(chosen) if chosen.matches(relay, c.kind.transport()) => Preference::Chosen,
+            _ => Preference::Other,
+        }
+    }
+
+    /// The user chose this path for the pair (section 8.6).
+    fn is_chosen(&self, c: &Candidate) -> bool {
+        self.preference(c) == Preference::Chosen
+    }
+
+    /// Where a candidate stands before measurement decides among equals: without a choice, by its type
+    /// alone.
+    fn rank(&self, c: &Candidate) -> Rank {
+        (self.preference(c), c.kind)
+    }
+
+    fn current_rank(&self) -> Rank {
+        self.rank(&self.candidates[self.current])
+    }
+
+    /// The first of `order` the user chose, or simply the first.
+    fn first_chosen(&self, order: impl Iterator<Item = usize>) -> Option<usize> {
+        order.min_by_key(|&i| self.preference(&self.candidates[i]))
+    }
+
     /// An in-tunnel reply has been received since switching to the current path: a probe sent by this end got
     /// a reply from the peer, so both directions work.
     pub fn tunnel_established(&self) -> bool {
@@ -811,9 +912,16 @@ impl PeerPaths {
     /// other end of a two-ended pair stays where both were: the tunnel breaks until they meet again.
     /// When the path in use is gone, the pair starts over as a new one. A two-ended switchover that was
     /// waiting for its confirmation is dropped with the caller's proposal.
-    pub fn reconfigured(&self, routes: Vec<(Route, PathKind)>) -> Option<Self> {
+    ///
+    /// A choice that changed moves the pair by the rules of section 8.2, not at once.
+    pub fn reconfigured(
+        &self,
+        routes: Vec<(Route, PathKind)>,
+        chosen: Option<Chosen>,
+    ) -> Option<Self> {
         let in_use = self.candidates.get(self.current).map(|c| (c.route, c.kind));
         let mut next = self.clone();
+        next.chosen = chosen;
         let old = std::mem::take(&mut next.candidates);
         next.candidates = routes
             .iter()
@@ -849,7 +957,7 @@ impl PeerPaths {
                 .position(|c| c.route == route && c.kind == kind)
         });
         let Some(current) = current else {
-            return Self::new(routes, self.role);
+            return Self::new(routes, self.role, chosen);
         };
         next.current = current;
         next.hold = false;
@@ -958,7 +1066,8 @@ impl PeerPaths {
         if self.role.together() || !self.candidates[self.current].blocked {
             return;
         }
-        if let Some(first) = self.candidates.iter().position(|c| !c.blocked) {
+        let open = (0..self.candidates.len()).filter(|&i| !self.candidates[i].blocked);
+        if let Some(first) = self.first_chosen(open) {
             self.current = first;
         }
     }
@@ -1058,17 +1167,19 @@ impl PeerPaths {
                     rtt_ms: stats.rtt_ms(),
                     loss: stats.measured_loss(),
                     state,
+                    chosen: self.is_chosen(c),
                     punched: self.punched == Some(i),
                 }
             })
             .collect()
     }
 
-    /// Candidates via relay `relay`.
+    /// The candidate via relay `relay` this end takes: the first one, or the first the user chose.
     pub fn relay_index(&self, relay: KeyId) -> Option<usize> {
-        self.candidates
-            .iter()
-            .position(|c| matches!(c.route, Route::Relay { relay: r, .. } if r == relay))
+        let through = (0..self.candidates.len()).filter(
+            |&i| matches!(self.candidates[i].route, Route::Relay { relay: r, .. } if r == relay),
+        );
+        self.first_chosen(through)
     }
 
     /// The relay path to move to when the current path is down and the Hub relays the proposal (section
@@ -1493,7 +1604,7 @@ impl PeerPaths {
     /// high-frequency probing time (ADR 0021).
     fn fast_recovery(&self, index: usize, now: Instant) -> bool {
         let c = &self.candidates[index];
-        c.kind < self.current_kind()
+        self.rank(c) < self.current_rank()
             && c.left_for_loss.is_none()
             && c.left_at
                 .is_some_and(|t| now.saturating_duration_since(t) < FAST_RECOVERY_WINDOW)
@@ -1667,7 +1778,7 @@ impl PeerPaths {
             return false;
         }
         let c = &self.candidates[index];
-        let better = c.kind < self.current_kind();
+        let better = self.rank(c) < self.current_rank();
         let first_reply = c.stats.consecutive_successes == 1;
         // A candidate never tried, as one a new desired state adds, starts its minute of discovery
         let discovering = c.last_reply.is_none()
@@ -1695,10 +1806,11 @@ impl PeerPaths {
         } else if better && c.last_reply.is_none() {
             if self.current_kind().via_relay() {
                 UNANSWERED_ON_RELAY
-            } else if self
-                .tunnel
-                .rtt_ms()
-                .is_some_and(|rtt| rtt <= GOOD_ENOUGH_MS)
+            } else if !self.is_chosen(c)
+                && self
+                    .tunnel
+                    .rtt_ms()
+                    .is_some_and(|rtt| rtt <= GOOD_ENOUGH_MS)
             {
                 return false;
             } else {
@@ -1900,9 +2012,9 @@ impl PeerPaths {
 
     /// Where a failure of the current path moves (section 8.2): of the other candidates (only those via
     /// relays with `relays_only`, only those the loss check measured clean with `clean`) that answered
-    /// since `fresh_since`, a path measured end to end before one
-    /// measured only to its relay (section 7.2), then the best score; a path through a relay broken beyond
-    /// it, or one still waiting after its failures, only when nothing else answered, and for a loss,
+    /// since `fresh_since`, a path measured end to end before one measured only to its relay (section
+    /// 7.2), then a path the user chose, then the best score; a path through a relay broken beyond it,
+    /// or one still waiting after its failures, only when nothing else answered, and for a loss,
     /// which leaves a path that still carries the pair, not one still waiting. A candidate whose last
     /// reply came before the failure began is not a target: it may have failed with the current path,
     /// and its probe since not yet timed out.
@@ -1924,7 +2036,10 @@ impl PeerPaths {
                 .filter(|(_, c)| !relays_only || matches!(c.route, Route::Relay { .. }))
                 .filter(|(_, c)| !others || !c.broken_beyond(now))
                 .filter(|(_, c)| !(others || clean) || c.settled(now))
-                .filter_map(|(i, c)| c.stats.score(c.kind).map(|s| (i, !self.whole(c), s)))
+                .filter_map(|(i, c)| {
+                    let order = (!self.whole(c), self.preference(c));
+                    c.stats.score(c.kind).map(|s| (i, order, s))
+                })
                 .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
                 .map(|(i, _, _)| i)
         };
@@ -1971,12 +2086,14 @@ impl PeerPaths {
             self.start_loss_check(now, LOSS_CHECK_EVERY);
         }
         let current_kind = self.current_kind();
+        let current_rank = self.current_rank();
         let current_score = self.tunnel.score(current_kind);
         // A relay chosen for being faster gives way to direct only when the pair is busy or direct has
         // come close again (section 8.2)
         let returns = |c: &Candidate| {
             !self.on_faster_relay
                 || self.busy
+                || self.preference(c) < current_rank.0
                 || c.stats
                     .score(c.kind)
                     .zip(current_score)
@@ -1984,15 +2101,17 @@ impl PeerPaths {
         };
         // Better type: 2 consecutive replies, the backoff after failure is satisfied, and a path left
         // while losing packets has measured low loss since; the best type of those, the first listed
-        // among equals
+        // among equals. A path the user chose comes before every type, and is taken once its relay
+        // answers: the peer may have no way to report its own leg, and a break beyond the relay is a
+        // failure like any other
         let better_type = self
             .candidates
             .iter()
             .enumerate()
             .filter(|(i, c)| {
                 *i != self.current
-                    && c.kind < current_kind
-                    && self.whole(c)
+                    && self.rank(c) < current_rank
+                    && (self.whole(c) || self.is_chosen(c))
                     && !c.broken_beyond(now)
                     && c.stats.consecutive_successes >= BETTER_TYPE_SUCCESSES
                     && c.healthy_since.is_some()
@@ -2000,9 +2119,14 @@ impl PeerPaths {
                     && c.loss_recovered()
                     && returns(c)
             })
-            .min_by_key(|(_, c)| c.kind);
-        if let Some((i, _)) = better_type {
-            return Some(self.decide(i, SwitchReason::BetterType, now));
+            .min_by_key(|(_, c)| self.rank(c));
+        if let Some((i, c)) = better_type {
+            let reason = if self.preference(c) < current_rank.0 {
+                SwitchReason::Chosen
+            } else {
+                SwitchReason::BetterType
+            };
+            return Some(self.decide(i, reason, now));
         }
         if let Some(action) = self.check_faster_relay(now, active, current_kind) {
             return Some(action);
@@ -2010,7 +2134,7 @@ impl PeerPaths {
         // A better path of the same type: switch only after it holds for 30 seconds. A path left while
         // losing packets is not better until its loss is measured low
         let same_type = |paths: &Self, _: usize, c: &Candidate| {
-            c.kind == current_kind
+            paths.rank(c) == current_rank
                 && paths.whole(c)
                 && !c.broken_beyond(now)
                 && c.settled(now)
@@ -2072,8 +2196,10 @@ impl PeerPaths {
             self.faster_since = None;
             return None;
         }
-        let faster = |_: &Self, _: usize, c: &Candidate| {
+        // Being faster never leaves a path the user chose for one they did not
+        let faster = |paths: &Self, _: usize, c: &Candidate| {
             relay_kind(c.kind)
+                && paths.preference(c) <= paths.current_rank().0
                 && c.far_leg
                 && !c.broken_beyond(now)
                 && c.settled(now)
@@ -2318,6 +2444,10 @@ mod tests {
         }
 
         fn with_role(routes: Vec<(Route, PathKind)>, role: Role) -> Self {
+            Self::with_choice(routes, role, None)
+        }
+
+        fn with_choice(routes: Vec<(Route, PathKind)>, role: Role, chosen: Option<Chosen>) -> Self {
             let n = routes.len();
             // With the tunnel up the peer reports its leg to each relay; a test of the time before
             // that clears it
@@ -2326,7 +2456,7 @@ mod tests {
                 .map(|(r, _)| matches!(r, Route::Relay { .. }).then_some(Duration::ZERO))
                 .collect();
             Self {
-                paths: PeerPaths::new(routes, role).expect("routes"),
+                paths: PeerPaths::new(routes, role, chosen).expect("routes"),
                 now: Instant::now(),
                 up: vec![true; n],
                 rtt: vec![2 * MS; n],
@@ -3148,10 +3278,13 @@ mod tests {
         assert!(sim.switches.is_empty(), "{:?}", sim.switches);
         sim.paths = sim
             .paths
-            .reconfigured(vec![
-                (direct_obfs(), PathKind::DirectObfs),
-                (direct(), PathKind::Direct),
-            ])
+            .reconfigured(
+                vec![
+                    (direct_obfs(), PathKind::DirectObfs),
+                    (direct(), PathKind::Direct),
+                ],
+                None,
+            )
             .expect("paths");
         sim.grow();
         let added = sim.now;
@@ -3335,7 +3468,7 @@ mod tests {
         let routes = vec![(relay(1), PathKind::Relay), (relay(2), PathKind::Relay)];
         let now = Instant::now();
         // WireGuard reports the handshake as complete
-        let mut paths = PeerPaths::new(routes.clone(), Role::DecideTogether).expect("routes");
+        let mut paths = PeerPaths::new(routes.clone(), Role::DecideTogether, None).expect("routes");
         assert!(paths.adopt(1, SwitchReason::Rotation, now).is_some());
         assert!(paths.needs_fine_ticks(now));
         paths.on_handshake();
@@ -3346,7 +3479,7 @@ mod tests {
             "{later:?}"
         );
         // No traffic: no packet triggers a handshake, so it does not count as not completed
-        let mut idle = PeerPaths::new(routes, Role::DecideTogether).expect("routes");
+        let mut idle = PeerPaths::new(routes, Role::DecideTogether, None).expect("routes");
         assert!(idle.adopt(1, SwitchReason::Rotation, now).is_some());
         assert!(idle.handshake_due(now + Duration::from_secs(1)));
         let later = idle.tick(now + Duration::from_secs(1), false);
@@ -3649,6 +3782,7 @@ mod tests {
         let mut paths = PeerPaths::new(
             vec![(direct(), PathKind::Direct), (relay(1), PathKind::Relay)],
             Role::Decide,
+            None,
         )
         .expect("routes");
         let now = Instant::now();
@@ -3801,6 +3935,7 @@ mod tests {
         let mut paths = PeerPaths::new(
             vec![(relay(2), PathKind::Relay), (relay(1), PathKind::Relay)],
             Role::DecideTogether,
+            None,
         )
         .expect("routes");
         // Sorted by relay number, independent of the order of the candidate list
@@ -4230,11 +4365,14 @@ mod tests {
         let lan = (lan("192.168.1.20"), PathKind::Lan);
         let next = sim
             .paths
-            .reconfigured(vec![
-                lan,
-                (relay(2), PathKind::Relay),
-                (relay(1), PathKind::Relay),
-            ])
+            .reconfigured(
+                vec![
+                    lan,
+                    (relay(2), PathKind::Relay),
+                    (relay(1), PathKind::Relay),
+                ],
+                None,
+            )
             .expect("paths");
         assert_eq!(next.current(), other);
         assert!(next.tunnel_established());
@@ -4248,7 +4386,7 @@ mod tests {
         // The relay in use is gone: the pair starts over on the first relay, as a new pair does
         let gone = sim
             .paths
-            .reconfigured(vec![lan, (first, PathKind::Relay)])
+            .reconfigured(vec![lan, (first, PathKind::Relay)], None)
             .expect("paths");
         assert_eq!(gone.current(), first);
         assert!(!gone.tunnel_established());
@@ -4282,5 +4420,163 @@ mod tests {
         sim.run(Duration::from_secs(60));
         assert_eq!(sim.paths.current, 0, "{:?}", sim.switches);
         assert!(sim.paths.tunnel_established());
+    }
+
+    fn through(id: u8) -> ChosenWay {
+        let Route::Relay { relay, .. } = relay(id) else {
+            panic!("a relay");
+        };
+        ChosenWay::Relay(relay)
+    }
+
+    fn choose(way: Option<ChosenWay>, transport: Option<PathTransport>) -> Option<Chosen> {
+        Some(Chosen { way, transport })
+    }
+
+    /// A choice is a preference: the pair starts on the relay the user chose although direct works,
+    /// leaves it when it fails, for the best of the rest, and is back once it works again
+    /// (design/mesh.md section 8.6).
+    #[test]
+    fn a_chosen_relay_is_used_while_it_works_and_taken_back() {
+        let mut sim = Sim::with_choice(
+            vec![
+                (direct(), PathKind::Direct),
+                (relay(1), PathKind::Relay),
+                (relay(2), PathKind::Relay),
+            ],
+            Role::Decide,
+            choose(Some(through(2)), None),
+        );
+        assert_eq!(sim.paths.current(), relay(2));
+        sim.run(Duration::from_secs(120));
+        assert!(sim.switches.is_empty(), "{:?}", sim.switches);
+
+        sim.up[2] = false;
+        sim.run(Duration::from_secs(5));
+        let (_, to, _, reason) = *sim.switches.last().expect("left the failed relay");
+        assert_eq!((to, reason), (direct(), SwitchReason::Unreachable));
+
+        sim.up[2] = true;
+        let back = sim.now;
+        sim.run(Duration::from_secs(120));
+        let (at, to, _, reason) = *sim.switches.last().expect("back");
+        assert_eq!((to, reason), (relay(2), SwitchReason::Chosen));
+        let took = at.saturating_duration_since(back);
+        assert!(took <= Duration::from_secs(60), "took {took:?}");
+        assert_eq!(sim.switches.len(), 2, "{:?}", sim.switches);
+    }
+
+    /// A choice made while the pair is on a direct path so fast that nothing better is looked for
+    /// still moves it, and taking the choice back returns it.
+    #[test]
+    fn a_choice_made_later_moves_the_pair_and_taking_it_back_returns_it() {
+        let routes = vec![(direct(), PathKind::Direct), (relay(1), PathKind::RelayTls)];
+        let mut sim = Sim::new(routes.clone());
+        sim.run(Duration::from_secs(120));
+        assert!(sim.switches.is_empty(), "{:?}", sim.switches);
+
+        let tls = choose(None, Some(PathTransport::Tls));
+        sim.paths = sim.paths.reconfigured(routes.clone(), tls).expect("paths");
+        assert_eq!(sim.paths.current(), direct(), "moves once the path answers");
+        let chosen = sim.now;
+        sim.run(Duration::from_secs(60));
+        let (at, to, _, reason) = *sim.switches.last().expect("moved");
+        assert_eq!((to, reason), (relay(1), SwitchReason::Chosen));
+        let took = at.saturating_duration_since(chosen);
+        assert!(took <= Duration::from_secs(30), "took {took:?}");
+
+        sim.paths = sim.paths.reconfigured(routes, None).expect("paths");
+        sim.run(Duration::from_secs(60));
+        let (_, to, _, reason) = *sim.switches.last().expect("returned");
+        assert_eq!((to, reason), (direct(), SwitchReason::BetterType));
+        assert_eq!(sim.switches.len(), 2, "{:?}", sim.switches);
+    }
+
+    /// Among the chosen paths the usual order holds, and a path that was not chosen never wins by
+    /// being faster.
+    #[test]
+    fn a_much_faster_path_does_not_replace_a_chosen_one() {
+        let mut sim = Sim::with_choice(
+            vec![
+                (direct(), PathKind::Direct),
+                (relay(1), PathKind::Relay),
+                (relay(2), PathKind::Relay),
+            ],
+            Role::Decide,
+            choose(Some(ChosenWay::Direct), None),
+        );
+        sim.rtt = vec![250 * MS, 10 * MS, 12 * MS];
+        sim.run(Duration::from_secs(180));
+        assert!(sim.switches.is_empty(), "{:?}", sim.switches);
+
+        // Over UDP, whichever way: direct before a relay, and the relay when direct fails, which is
+        // a chosen path as well and so before obfuscated UDP
+        let mut sim = Sim::with_choice(
+            vec![
+                (direct_obfs(), PathKind::DirectObfs),
+                (direct(), PathKind::Direct),
+                (relay(1), PathKind::Relay),
+            ],
+            Role::Decide,
+            choose(None, Some(PathTransport::Udp)),
+        );
+        assert_eq!(sim.paths.current(), direct());
+        sim.run(Duration::from_secs(30));
+        sim.up[1] = false;
+        sim.run(Duration::from_secs(10));
+        assert_eq!(sim.paths.current(), relay(1), "{:?}", sim.switches);
+    }
+
+    /// The peer reports no leg to the chosen relay (its release does not, or the tunnel is not up):
+    /// the path is taken once the relay answers; when the path beyond it does not work, the pair
+    /// leaves it and does not go back and forth.
+    #[test]
+    fn a_chosen_relay_broken_beyond_is_left_and_not_tried_at_once() {
+        let routes = vec![(direct(), PathKind::Direct), (relay(1), PathKind::Relay)];
+        let mut sim = Sim::with_choice(routes, Role::Decide, choose(Some(through(1)), None));
+        sim.far_leg = vec![None, None];
+        sim.tunnel_broken[1] = true;
+        sim.fix_on_rehandshake = false;
+        sim.run(Duration::from_secs(120));
+        // Handshakes again on the relay first (section 8.4), then leaves it, and stays away
+        let left = sim.switches.iter().position(|s| s.1 == direct());
+        assert_eq!(left, Some(sim.switches.len() - 1), "{:?}", sim.switches);
+        assert!(
+            sim.switches[..sim.switches.len() - 1]
+                .iter()
+                .all(|s| s.1 == relay(1)),
+            "{:?}",
+            sim.switches
+        );
+    }
+
+    /// Two ends that only dial out both start on the relay the user chose, in whatever order their
+    /// candidates come, and an end that has to follow takes the chosen way through that relay.
+    #[test]
+    fn both_ends_start_on_the_chosen_relay() {
+        for (role, reversed) in [(Role::DecideTogether, false), (Role::FollowTogether, true)] {
+            let mut routes = vec![
+                (relay(1), PathKind::Relay),
+                (relay(2), PathKind::Relay),
+                (relay(2), PathKind::RelayTls),
+            ];
+            if reversed {
+                routes.reverse();
+            }
+            for (id, transport) in [(1, None), (2, None), (2, Some(PathTransport::Tls))] {
+                let paths =
+                    PeerPaths::new(routes.clone(), role, choose(Some(through(id)), transport))
+                        .expect("routes");
+                assert_eq!(paths.current(), relay(id), "{role:?}");
+                if transport.is_some() {
+                    assert_eq!(paths.current_kind(), PathKind::RelayTls);
+                    let Route::Relay { relay, .. } = relay(id) else {
+                        panic!("a relay");
+                    };
+                    let i = paths.relay_index(relay).expect("through the relay");
+                    assert_eq!(paths.candidates[i].kind, PathKind::RelayTls);
+                }
+            }
+        }
     }
 }

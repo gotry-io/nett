@@ -17,7 +17,9 @@ use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_core::transport::{CertFingerprint, DomainName};
-use nett_mesh::config::{AliasTarget, DesiredMeshDoc, Reachability};
+use nett_mesh::config::{
+    AliasTarget, DesiredMeshDoc, PathChoice, PathTransport, PathWay, Reachability,
+};
 use nett_site::changes::{alias_text, describe, path_kind, ports_text};
 use nett_site::compose::{connections, desired};
 use nett_site::dir::{
@@ -49,6 +51,8 @@ const NAMES_SINCE: &str = "0.13.0";
 const PROXIED_RELAY_SINCE: &str = "0.13.0";
 /// The first release whose machines are peers of devices (design/devices.md section 9).
 const DEVICES_SINCE: &str = "0.16.0";
+/// The first release that knows chosen paths (design/mesh.md section 8.6).
+const PATHS_SINCE: &str = "0.17.1";
 const DEFAULT_ORIGIN: &str = "https://nett.invalid";
 
 pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
@@ -104,6 +108,13 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
   upgrade [<name>...] [--hub]          approve the release the Hub holds: for the Hub and every
                                        machine, for the machines named, or with --hub for the Hub;
                                        nothing upgrades before it is approved
+  path <machine> <machine> [--direct | --relay <machine>] [--transport udp|obfs|tls]
+                                       the path these two use while it works, instead of the one
+                                       measurement picks: directly or through a machine's relay,
+                                       over plain UDP, obfuscated UDP or TLS, or both. When it
+                                       fails they use another and return once it works again
+  path <machine> <machine> --auto      leave the path to measurement again
+  paths [--json]                       list the chosen paths
   alias <name> <machine> | <address> | --none
                                        the name <name>.nett.internal for a machine, or for an
                                        address inside the routes a machine advertises
@@ -155,6 +166,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let (mut domain, mut listen) = (None::<String>, None::<String>);
     let (mut obfs, mut no_obfs, mut obfs_port) = (false, false, None::<String>);
     let (mut relay, mut dns, mut out) = (None::<String>, None::<String>, None::<PathBuf>);
+    let (mut direct, mut auto, mut transport) = (false, false, None::<String>);
     let mut hub_only = false;
     let mut recovery = None::<PathBuf>;
     while let Some(arg) = parser.next()? {
@@ -184,6 +196,9 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             lexopt::Arg::Long("relay") => relay = Some(parser.value()?.string()?),
             lexopt::Arg::Long("dns") => dns = Some(parser.value()?.string()?),
             lexopt::Arg::Long("out") => out = Some(PathBuf::from(parser.value()?)),
+            lexopt::Arg::Long("direct") => direct = true,
+            lexopt::Arg::Long("auto") => auto = true,
+            lexopt::Arg::Long("transport") => transport = Some(parser.value()?.string()?),
             lexopt::Arg::Long("hub") => hub_only = true,
             lexopt::Arg::Long("recovery") => recovery = Some(PathBuf::from(parser.value()?)),
             other => return Err(other.unexpected().into()),
@@ -224,6 +239,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         ["rules"] => return rules(&dir, json),
         ["devices"] => return devices(&dir, json),
         ["aliases"] => return aliases(&dir, json),
+        ["paths"] => return paths(&dir, json),
         ["device", "add", name] => {
             let relay = relay.as_deref().map(machine).transpose()?;
             let dns = dns.as_deref().map(machine).transpose()?;
@@ -250,6 +266,36 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 require_release(&dir, NAMES_SINCE, "an alias is added")?;
             }
             Box::new(move |s| Ok(s.set_alias(name.clone(), to.clone())?))
+        }
+        ["path", a, b] => {
+            let (a, b) = (machine(a)?, machine(b)?);
+            let relay = relay.as_deref().map(machine).transpose()?;
+            let transport = transport
+                .as_deref()
+                .map(path_transport)
+                .transpose()
+                .context("--transport")?;
+            let given = direct || relay.is_some() || transport.is_some();
+            ensure!(
+                auto != given,
+                "choose a path with --direct or --relay <machine>, with --transport, or with both; \
+                 --auto alone leaves it to measurement"
+            );
+            ensure!(
+                !direct || relay.is_none(),
+                "--direct and --relay do not go together"
+            );
+            if given {
+                require_release(&dir, PATHS_SINCE, "a path is chosen")?;
+            }
+            Box::new(move |s| {
+                let way = match &relay {
+                    Some(r) => Some(PathWay::Relay(s.machine(r)?.node_id.clone())),
+                    None => direct.then_some(PathWay::Direct),
+                };
+                let choice = given.then_some(PathChoice { way, transport });
+                Ok(s.choose_path(&a, &b, choice)?)
+            })
         }
         ["device", "remove", name] => {
             let name = machine(name)?;
@@ -761,6 +807,58 @@ fn reached_by_device(state: &State, device: &nett_core::id::DeviceId) -> Vec<Str
         }
     }
     out
+}
+
+fn path_transport(text: &str) -> anyhow::Result<PathTransport> {
+    [PathTransport::Udp, PathTransport::Obfs, PathTransport::Tls]
+        .into_iter()
+        .find(|t| t.label() == text)
+        .with_context(|| format!("`{text}` is not udp, obfs or tls"))
+}
+
+/// `nett site paths`: the paths the user chose (design/mesh.md section 8.6).
+fn paths(dir: &Path, json: bool) -> anyhow::Result<()> {
+    let state = SiteDir::open(dir)?.load()?;
+    let pairs = state.path_choices.iter().map(|c| {
+        let mut names = [
+            state.node_label(&c.between.0),
+            state.node_label(&c.between.1),
+        ];
+        names.sort();
+        (names, &c.choice)
+    });
+    if json {
+        let list: Vec<serde_json::Value> = pairs
+            .map(|(machines, choice)| {
+                let relay = match &choice.way {
+                    Some(PathWay::Relay(id)) => Some(state.node_label(id)),
+                    _ => None,
+                };
+                serde_json::json!({
+                    "machines": machines,
+                    "direct": choice.way == Some(PathWay::Direct),
+                    "relay": relay,
+                    "transport": choice.transport,
+                })
+            })
+            .collect();
+        outln!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    if state.path_choices.is_empty() {
+        outln!(
+            "No chosen paths: measurement picks each one. `nett site path <machine> <machine> \
+             --relay <machine>` chooses one."
+        );
+        return Ok(());
+    }
+    let mut rows: Vec<[String; 2]> = pairs
+        .map(|(names, choice)| [names.join(" - "), choice.text(|id| state.node_label(id))])
+        .collect();
+    rows.sort();
+    rows.insert(0, ["CONNECTION", "CHOSEN PATH"].map(String::from));
+    out!("{}", table(&rows));
+    Ok(())
 }
 
 fn aliases(dir: &Path, json: bool) -> anyhow::Result<()> {

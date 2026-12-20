@@ -111,7 +111,7 @@ Uses RFC 9457 (`application/problem+json`). M1 returns `title` and `detail`; the
 | Risk | Examples | Method |
 |---|---|---|
 | **Low** | Changing names and labels | Modify the resource directly |
-| **Medium** | Changing a link's policy override (`link.set_policy`) | Through a change set: plan → apply |
+| **Medium** | Choosing a link's path (`link.set_path`) | Through a change set: plan → apply |
 | **High** | Enabling a module, setting a node role (such as `edge`), adding a device or device credential, widening access rules, advertising routes, revoking a node | Through a change set, requiring the user's signature |
 
 - Medium- and high-risk writes do not modify the resource directly but create a `change`. When the write endpoint of the corresponding resource is called directly, the Hub returns `202` and the newly created `change`;
@@ -145,7 +145,7 @@ For example `POST /api/v1/nodes/node_…/actions/remove`. Actions are also subje
 | | `node-policies` | With the web console | User (signed) | Node |
 | Activity | `events` | With the web console | — | Hub |
 | System | `hub`, `releases`, `backups` | With the web console | User | Hub |
-| Mesh | `links` | With the web console | User (policy override) | Node, Hub |
+| Mesh | `links` | With the web console | User (chosen path) | Node, Hub |
 | | `devices` | With the web console | User (signed) | Hub, node |
 | | `device-credentials` | With the web console | User (signed) | Hub |
 | | `access-rules` | With the web console | User (signed) | Hub |
@@ -290,7 +290,7 @@ Read-only and append-only; serves as both the audit log and the activity timelin
 | `status.rtt_ms`, `status.loss`, `status.jitter_ms` | Current quality |
 | `status.candidates` | Candidate paths and their scores |
 | `status.switched_at`, `status.switch_reason` | Time and reason of the most recent switch |
-| `spec.policy` | Optional policy override (unscheduled, see the roadmap): prefer direct, force via a given relay, fix the transport |
+| `spec.path` | The path the user chose (mesh.md section 8.6): `way` (`direct` or a relay), `transport`, or both; absent when measurement alone decides |
 
 **`devices`**
 

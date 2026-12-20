@@ -16,7 +16,7 @@ use crate::config::{Candidate, DeviceRelayDoc, PeerPathConfig, ProbeToken, Reach
 use crate::event::Event;
 use crate::key::PrivateKey;
 use crate::path::{
-    Action, BUSY_RATE, CandidateView, LATE_HORIZON, OUTSTANDING_TTL, PathKind, PathStats,
+    Action, BUSY_RATE, CandidateView, Chosen, LATE_HORIZON, OUTSTANDING_TTL, PathKind, PathStats,
     PeerPaths, RELAY_MONITOR_INTERVAL, Role, Route, SwitchReason, role,
 };
 use crate::probe::{
@@ -170,6 +170,8 @@ struct Peer {
     routes: Vec<(Route, PathKind)>,
     meta: Vec<CandidateMeta>,
     configured: usize,
+    /// The paths the user chose for this pair (section 8.6).
+    chosen: Option<Chosen>,
     /// Only the decider, and both ends when both sides are `dial-only`, have path selection state.
     paths: Option<PeerPaths>,
     /// State of the two-ended switchover when both sides are `dial-only`.
@@ -592,6 +594,7 @@ impl Prober {
             let (mut routes, mut meta) = routes(candidates, loopbacks);
             let configured = routes.len();
             let role = config.and_then(|c| role(own_id, own_reach, id, c.reachability));
+            let chosen = config.and_then(|c| c.choice.as_ref()).map(Chosen::of);
             let punch_wanted =
                 role.is_some_and(Role::together) && candidates.contains(&Candidate::Punch);
             // The same member keeps what was learned about it; its path selection state is kept when
@@ -603,7 +606,7 @@ impl Prober {
                 .filter(|p| p.public_key == member.mesh_public_key);
             let unchanged = previous
                 .as_ref()
-                .is_some_and(|p| p.routes[..p.configured] == routes[..]);
+                .is_some_and(|p| p.routes[..p.configured] == routes[..] && p.chosen == chosen);
             let before = previous
                 .as_ref()
                 .and_then(|p| p.paths.as_ref().map(|paths| (p, paths)))
@@ -611,8 +614,8 @@ impl Prober {
             let fresh = before.is_none();
             let paths = match (before, role) {
                 (Some((_, paths)), _) if unchanged => Some(paths.clone()),
-                (Some((_, paths)), _) => paths.reconfigured(routes.clone()),
-                (None, Some(role)) => PeerPaths::new(routes.clone(), role),
+                (Some((_, paths)), _) => paths.reconfigured(routes.clone(), chosen),
+                (None, Some(role)) => PeerPaths::new(routes.clone(), role, chosen),
                 (None, None) => None,
             };
             // The punched and learned direct paths the state kept come after the configured ones
@@ -676,6 +679,7 @@ impl Prober {
                     routes,
                     meta,
                     configured,
+                    chosen,
                     paths,
                     together,
                     punch,
@@ -2094,6 +2098,7 @@ mod tests {
                                 token: ProbeToken(token),
                             },
                         ],
+                        choice: None,
                     },
                 )]
                 .into()
@@ -2580,6 +2585,7 @@ mod tests {
                         PeerPathConfig {
                             reachability: Reachability::DialOnly,
                             candidates,
+                            choice: None,
                         },
                     )]
                     .into()
@@ -2655,6 +2661,7 @@ mod tests {
                 PeerPathConfig {
                     reachability: Reachability::DialOnly,
                     candidates,
+                    choice: None,
                 },
             )]
             .into();
@@ -2926,6 +2933,7 @@ mod tests {
                     PeerPathConfig {
                         reachability: Reachability::DialOnly,
                         candidates: candidates.clone(),
+                        choice: None,
                     },
                 )]
                 .into(),
@@ -3031,6 +3039,7 @@ mod tests {
                 PeerPathConfig {
                     reachability: Reachability::DialOnly,
                     candidates,
+                    choice: None,
                 },
             )]
             .into(),

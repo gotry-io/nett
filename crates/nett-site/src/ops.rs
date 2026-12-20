@@ -68,6 +68,7 @@ impl State {
     ) -> Result<T, SiteError> {
         let mut next = self.clone();
         let out = f(&mut next)?;
+        next.drop_impossible_choices();
         *self = next;
         Ok(out)
     }

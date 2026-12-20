@@ -207,8 +207,70 @@ pub struct PathDoc {
     /// Reachability of the peer: determines which side decides the path for this pair (design/mesh.md
     /// section 8.3).
     pub peer_reachability: Reachability,
-    /// Ordered as given by the Hub; the initial path is the first one.
+    /// Ordered as given by the Hub; the initial path is the first one, or the first chosen one.
     pub candidates: Vec<Candidate>,
+    /// Which of them the user chose for this pair (design/mesh.md section 8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<PathChoice>,
+}
+
+/// The paths the user chose for a pair of machines with `nett site path` (design/mesh.md section 8.6,
+/// ADR 0038): the ones that match everything it names. Not signed, like the candidates: every path
+/// carries the same ciphertext.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub way: Option<PathWay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<PathTransport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathWay {
+    /// Between the two machines, over the LAN or the Internet.
+    Direct,
+    /// Through this machine's relay.
+    Relay(NodeId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathTransport {
+    /// Plain WireGuard over UDP.
+    Udp,
+    /// Obfuscated UDP (design/obfuscation.md).
+    Obfs,
+    /// TLS, through a relay (design/mesh.md section 5.3).
+    Tls,
+}
+
+impl PathChoice {
+    /// `relay edge-vps over tls`, `direct`, `obfs`: what the choice names, with `name` for the
+    /// relay's machine.
+    pub fn text(&self, name: impl Fn(&NodeId) -> String) -> String {
+        let way = self.way.as_ref().map(|way| match way {
+            PathWay::Direct => "direct".to_owned(),
+            PathWay::Relay(id) => format!("relay {}", name(id)),
+        });
+        match (way, self.transport) {
+            (Some(way), Some(t)) => format!("{way} over {}", t.label()),
+            (Some(way), None) => way,
+            (None, Some(t)) => t.label().to_owned(),
+            (None, None) => "any".to_owned(),
+        }
+    }
+}
+
+impl PathTransport {
+    pub fn label(self) -> &'static str {
+        match self {
+            PathTransport::Udp => "udp",
+            PathTransport::Obfs => "obfs",
+            PathTransport::Tls => "tls",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +418,7 @@ pub struct ObfsPortDoc {
 pub struct PeerPathConfig {
     pub reachability: Reachability,
     pub candidates: Vec<Candidate>,
+    pub choice: Option<PathChoice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -673,6 +736,7 @@ impl DesiredMesh {
             let config = PeerPathConfig {
                 reachability: path.peer_reachability,
                 candidates: path.candidates,
+                choice: path.choice,
             };
             if paths.insert(path.peer.clone(), config).is_some() {
                 return Err(ConfigError::DuplicatePath(path.peer));
@@ -1120,6 +1184,7 @@ mod tests {
             peer: node_id(2),
             peer_reachability: Reachability::Public,
             candidates: vec![obfs(7), obfs(8), obfs(9), tls(7), tls(8)],
+            choice: None,
         }];
         let desired = DesiredMesh::from_doc(doc).expect("valid");
         let ports = |endpoints: &BTreeMap<NodeId, SocketAddr>| -> Vec<u16> {
@@ -1158,11 +1223,13 @@ mod tests {
                 peer: node_id(2),
                 peer_reachability: Reachability::Public,
                 candidates: vec![tls(9, 1), tls(8, 2)],
+                choice: None,
             },
             PathDoc {
                 peer: node_id(3),
                 peer_reachability: Reachability::Public,
                 candidates: vec![tls(9, 1)],
+                choice: None,
             },
         ];
         let desired = DesiredMesh::from_doc(doc.clone()).expect("valid");
@@ -1205,6 +1272,7 @@ mod tests {
                 peer: node_id(2),
                 peer_reachability: Reachability::Public,
                 candidates: vec![c],
+                choice: None,
             }];
             DesiredMesh::from_doc(doc)
         };
@@ -1227,6 +1295,7 @@ mod tests {
                 tls(Some(CertFingerprint([1; 32])), None),
                 tls(None, Some("relay.example.com")),
             ],
+            choice: None,
         }];
         assert!(matches!(
             DesiredMesh::from_doc(doc),
@@ -1314,11 +1383,13 @@ mod tests {
                 peer: node_id(3),
                 peer_reachability: Reachability::Public,
                 candidates: vec![direct(3), relay.clone()],
+                choice: None,
             },
             PathDoc {
                 peer: node_id(2),
                 peer_reachability: Reachability::Public,
                 candidates: vec![direct(2)],
+                choice: None,
             },
         ];
         let desired = DesiredMesh::from_doc(doc.clone()).expect("valid");

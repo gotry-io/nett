@@ -804,8 +804,39 @@ pub fn status(
         let mut rows = vec![["PEER A", "PEER B", "STATE", "PATH", "RTT"].map(String::from)];
         rows.extend(pairs);
         outln!("\n{}", table(&rows).trim_end());
+        for line in choice_lines(state, &docs) {
+            outln!("{line}");
+        }
     }
     Ok(())
+}
+
+/// What the user chose for pairs of machines (design/mesh.md section 8.6), and where a pair is that
+/// is not on its chosen path now.
+fn choice_lines(state: &State, docs: &BTreeMap<String, StatusDoc>) -> Vec<String> {
+    site_pairs(state)
+        .iter()
+        .filter_map(|pair| {
+            let choice =
+                state.path_choice(&nett_site::compose::pair(&pair.ids[0], &pair.ids[1]))?;
+            let [a, b] = &pair.names;
+            let mut line = format!(
+                "{a} - {b}: {} chosen with `nett site path`",
+                choice.text(|id| state.node_label(id))
+            );
+            let elsewhere = measured(docs, pair).and_then(|(_, p)| {
+                let current = p
+                    .candidates
+                    .iter()
+                    .find(|c| c.state == CandidateStateDoc::Current)?;
+                (!current.chosen).then_some(p.path.as_ref()?)
+            });
+            if let Some(path) = elsewhere {
+                line.push_str(&format!("; on {} now", crate::status::path_label(path)));
+            }
+            Some(line)
+        })
+        .collect()
 }
 
 /// The machines that refuse connections themselves (design/mesh.md section 12.2): a rule that allows
@@ -1208,6 +1239,97 @@ mod tests {
             upgrade_reason: None,
             backup_at: None,
         }
+    }
+
+    /// The site view names the pairs with a chosen path and where one is that is not on it, and the
+    /// machines that refuse connections themselves (design/mesh.md sections 8.6 and 12.2).
+    #[test]
+    fn the_site_view_names_chosen_paths_and_limits() {
+        use nett_mesh::config::{PathChoice, PathWay};
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("site");
+        nett_site::dir::SiteDir::init(&path, "https://nett.invalid").expect("init");
+        let mut state = nett_site::dir::SiteDir::open(&path)
+            .expect("open")
+            .load()
+            .expect("load");
+        let name = |n: &str| n.parse::<NodeName>().expect("name");
+        for n in ["mac", "vps"] {
+            let options = nett_site::ops::MachineOptions {
+                public: n == "vps",
+                ..Default::default()
+            };
+            let id = nett_site::dir::new_node_id().expect("id");
+            state.add(name(n), options, id).expect("add");
+        }
+        let id = |n: &str| state.machine(&name(n)).expect("machine").node_id.clone();
+        let (mac, vps) = (id("mac"), id("vps"));
+        let status = |current_chosen: bool| {
+            let candidate = |kind: &str, state: &str, chosen: bool| {
+                serde_json::json!({"kind": kind, "relay": null, "endpoint": "203.0.113.10:41820",
+                    "punched": false, "rtt_ms": 1.0, "loss": 0.0, "state": state, "chosen": chosen})
+            };
+            let kind = if current_chosen { "direct" } else { "relay" };
+            let (other, other_chosen) = if current_chosen {
+                ("relay", false)
+            } else {
+                ("direct", true)
+            };
+            let doc: StatusDoc = serde_json::from_value(serde_json::json!({
+                "v": 1, "version": "0.17.1",
+                "node": {"id": mac, "name": "mac", "admitted": true, "mesh": [], "edge": [],
+                    "routes": [], "reachability": "dial-only", "dataplane": "kernel",
+                    "listen_port": 1, "nat": null, "clock_trusted": true,
+                    "started_at": "2026-12-01T00:00:00Z", "limits": {"ports": ["22/tcp"]}},
+                "config": {"applied_at": null, "access_rules_version": null},
+                "peers": [{"id": vps, "name": "vps", "mesh": [], "edge": [], "routes": [],
+                    "state": "connected", "role": "decider",
+                    "path": {"kind": kind, "relay": null, "endpoint": null, "punched": false,
+                        "since": null, "reason": null},
+                    "rtt_ms": 1.0, "loss": 0.0, "jitter_ms": 0.1, "last_handshake": null,
+                    "last_received": null, "rx_bytes": 0, "tx_bytes": 0,
+                    "candidates": [candidate(kind, "current", current_chosen),
+                        candidate(other, "failing", other_chosen)]}],
+                "problems": [], "events": []
+            }))
+            .expect("status");
+            BTreeMap::from([(mac.to_string(), doc)])
+        };
+        assert!(choice_lines(&state, &status(true)).is_empty());
+        let direct = PathChoice {
+            way: Some(PathWay::Direct),
+            transport: None,
+        };
+        state
+            .choose_path(&name("vps"), &name("mac"), Some(direct))
+            .expect("chosen");
+        assert_eq!(
+            choice_lines(&state, &status(true)),
+            ["mac - vps: direct chosen with `nett site path`"]
+        );
+        assert_eq!(
+            choice_lines(&state, &status(false)),
+            ["mac - vps: direct chosen with `nett site path`; on relay now"]
+        );
+        assert_eq!(
+            choice_lines(&state, &BTreeMap::new()),
+            ["mac - vps: direct chosen with `nett site path`"]
+        );
+        let reply = StatusResponse {
+            machines: vec![MachineStatus {
+                name: "mac".into(),
+                node_id: mac.to_string(),
+                ..machine(true, None, None)
+            }],
+            ..serde_json::from_value(serde_json::json!({
+                "url": "", "hub_version": "", "generation": 1, "machines": []
+            }))
+            .expect("reply")
+        };
+        assert_eq!(
+            limit_lines(&reply, &status(true)),
+            ["mac refuses 22/tcp from the mesh, set there with `nett block`"]
+        );
     }
 
     /// The backup line counts every machine that holds a copy and names how current the oldest

@@ -37,6 +37,8 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site serve <machine>` | Set the ports this machine serves to its services on `127.0.0.1` (section 5.3) |
 | `nett site alias <name> <machine or address>` | Add or change an alias under `nett.internal`, or remove it with `--none` (section 4.2) |
 | `nett site aliases` | List aliases |
+| `nett site path <machine> <machine>` | Choose the path between two machines, with `--direct` or `--relay <machine>`, `--transport udp\|obfs\|tls`, or both; `--auto` leaves it to measurement again (section 6.1) |
+| `nett site paths` | List the chosen paths |
 | `nett site device add <name>` | Add a device, which connects through the relay of the machine `--relay` names, and export its configuration, with `--dns <machine>` naming its DNS server; `nett site device remove <name>` revokes it (devices.md section 3) |
 | `nett site device peers <name>` | Print the peers of a device's configuration as they are now |
 | `nett site devices` | List devices |
@@ -53,8 +55,8 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site signers` | List the signing computers |
 
 - Run only on a computer that signs the site, as an ordinary user, without `sudo`; the site directory defaults to `$XDG_CONFIG_HOME/nett` (`~/.config/nett` when unset), and `--dir` can place it elsewhere;
-- Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `alias`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`, `signer add`, `signer remove`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
-- Viewing commands (`rules`, `status`, `aliases`, `devices`, `signers`) output the full content with `--json`.
+- Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `alias`, `path`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`, `signer add`, `signer remove`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
+- Viewing commands (`rules`, `status`, `aliases`, `paths`, `devices`, `signers`) output the full content with `--json`.
 
 ### 3.1 Signing computers
 
@@ -228,6 +230,19 @@ When the desired state is composed (with a Hub, the Hub composes it with the sam
     + mac - nas  punch only; connects over a LAN, or once a relay is added: nett site relay <machine>
   Sign? [y/N] y
   ```
+
+### 6.1 Chosen paths
+
+```
+$ nett site path mac nas --relay edge-vps
+Connections:
+  ~ mac - nas  punch, relay edge-vps (obfs, udp, tls), relay vps-02 (udp); chosen: relay edge-vps
+```
+
+- `nett site path` chooses the path two machines use while it works (mesh.md section 8.6, ADR 0038); without a choice, measurement picks it. One choice for each pair: running the command again replaces it, and `--auto` removes it;
+- A choice is refused when nothing between the two offers it, with what is missing: the machines have no connection, the named machine runs no relay or its relay does not offer the transport, the peer has no obfuscated port, or TLS without a relay. The relay on one of the two machines counts only when the other end decides the path, as in rule 3 above;
+- A change that takes away what a choice names (the relay stops or is removed, a port goes, the last rule between the two machines is removed) removes the choice with it, so it does not come back into effect unseen when a relay of that name is added later. The change lists the connection as it is afterwards;
+- A choice is not signed, like the candidate paths: it is listed, confirmed and delivered like the rest of the site (section 7). With a Hub, the Hub and every machine run 0.17.1 or later before the first choice.
 
 ## 7. Changing, signing and delivery
 

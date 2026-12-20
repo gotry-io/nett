@@ -2618,6 +2618,173 @@ fn served_ports_are_signed_listed_with_who_reaches_them_and_bounded() {
     );
 }
 
+fn choice(
+    way: Option<nett_mesh::config::PathWay>,
+    transport: Option<nett_mesh::config::PathTransport>,
+) -> Option<nett_mesh::config::PathChoice> {
+    Some(nett_mesh::config::PathChoice { way, transport })
+}
+
+/// A chosen path reaches both ends as the same choice, its candidates come first, and nothing is
+/// signed for it; taking it back leaves no trace (design/mesh.md section 8.6).
+#[test]
+fn a_chosen_path_reaches_both_ends_and_signs_nothing() {
+    use nett_mesh::config::{PathTransport, PathWay};
+    let (_dir_tmp, dir) = temp_dir("chosen-path");
+    let (site, old) = relay_site(&dir);
+    let id = |n: &str| old.machine(&name(n)).expect("machine").node_id.clone();
+    let mut state = old.clone();
+    let through_r2 = choice(Some(PathWay::Relay(id("r2"))), None);
+    state
+        .choose_path(&name("nas"), &name("mac"), through_r2.clone())
+        .expect("chosen");
+    for (n, peer) in [("mac", "nas"), ("nas", "mac")] {
+        let doc = desired(&state, &name(n)).expect("ok").expect("signed");
+        let entry = doc
+            .paths
+            .iter()
+            .find(|p| p.peer == id(peer))
+            .expect("a path to the peer");
+        assert_eq!(entry.choice, through_r2, "{n}");
+        assert_eq!(
+            through(&state, &entry.candidates),
+            [
+                "udp r2 198.51.100.2:41822",
+                "tls r2 198.51.100.2:443",
+                "udp r1 198.51.100.1:41822"
+            ],
+            "{n}"
+        );
+        assert!(
+            doc.paths
+                .iter()
+                .filter(|p| p.peer != id(peer))
+                .all(|p| p.choice.is_none())
+        );
+        admitted(&state, n);
+    }
+    let lines = describe(&old, &state);
+    assert_eq!(
+        lines,
+        [
+            "Connections:",
+            "  ~ mac - nas  punch, relay r2 (udp, tls), relay r1 (udp); chosen: relay r2"
+        ]
+    );
+    let unsigned = state.clone();
+    signed(&site, &mut state);
+    assert_eq!(state, unsigned, "nothing to sign");
+
+    // The written site holds it, and a site without one is written as before
+    let text = serde_json::to_string(&state).expect("json");
+    assert_eq!(serde_json::from_str::<State>(&text).expect("read"), state);
+    let tls = choice(None, Some(PathTransport::Tls));
+    state
+        .choose_path(&name("mac"), &name("nas"), tls.clone())
+        .expect("replaced");
+    assert_eq!(state.path_choices.len(), 1, "one choice for each pair");
+    assert_eq!(Some(&state.path_choices[0].choice), tls.as_ref());
+    state
+        .choose_path(&name("mac"), &name("nas"), None)
+        .expect("back to measurement");
+    assert_eq!(state, old);
+    assert!(
+        !serde_json::to_string(&state)
+            .expect("json")
+            .contains("path_choices")
+    );
+}
+
+/// A choice nothing offers is refused with what is missing, and one whose relay, port or connection
+/// goes away later goes with it.
+#[test]
+fn a_choice_needs_a_path_that_offers_it() {
+    use nett_mesh::config::{PathTransport, PathWay};
+    let (_dir_tmp, dir) = temp_dir("impossible-path");
+    let (_site, mut state) = relay_site(&dir);
+    let relay =
+        |s: &State, n: &str| PathWay::Relay(s.machine(&name(n)).expect("m").node_id.clone());
+    let (r1, r2) = (relay(&state, "r1"), relay(&state, "r2"));
+    let edge = relay(&state, "edge-vps");
+    let mut refused = |a: &str, b: &str, c, what: &str| {
+        let err = state
+            .choose_path(&name(a), &name(b), c)
+            .expect_err(what)
+            .to_string();
+        assert!(err.contains(what), "{err}");
+    };
+    use PathTransport::{Obfs, Tls, Udp};
+    refused("mac", "mac", choice(None, Some(Tls)), "two machines");
+    refused("r1", "r2", choice(None, Some(Udp)), "no connection");
+    refused("mac", "nas", choice(None, None), "choose a way");
+    refused("mac", "nas", choice(Some(edge), None), "runs no relay");
+    refused(
+        "mac",
+        "nas",
+        choice(Some(r1.clone()), Some(Tls)),
+        "does not offer tls",
+    );
+    refused("mac", "nas", choice(None, Some(Obfs)), "offers obfs");
+    refused(
+        "mac",
+        "r2",
+        choice(Some(PathWay::Direct), Some(Obfs)),
+        "`r2` has no obfuscated port",
+    );
+    refused(
+        "mac",
+        "nas",
+        choice(Some(PathWay::Direct), Some(Tls)),
+        "goes through a relay",
+    );
+    assert!(state.path_choices.is_empty());
+
+    // The relay on the machine mac dials carries the pair
+    state
+        .choose_path(
+            &name("mac"),
+            &name("r2"),
+            choice(Some(r2.clone()), Some(Tls)),
+        )
+        .expect("through r2's own relay");
+    state
+        .choose_path(&name("mac"), &name("nas"), choice(Some(r1), None))
+        .expect("through r1");
+    let pairs = |s: &State| -> Vec<String> {
+        let mut out: Vec<String> = s
+            .path_choices
+            .iter()
+            .map(|c| c.choice.text(|id| s.node_label(id)))
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(pairs(&state), ["relay r1", "relay r2 over tls"]);
+
+    // r2 stops serving TLS: what named it goes, and the listing says so
+    let before = state.clone();
+    let role = state.machine(&name("r2")).expect("r2").relay.clone();
+    let role = crate::state::RelayRole {
+        tls_port: None,
+        fingerprint: None,
+        ..role.expect("runs a relay")
+    };
+    let key = crate::state::RelayKey([7; 32]);
+    state
+        .set_relay(&name("r2"), Some(role), key, PADDING)
+        .expect("no TLS");
+    assert_eq!(pairs(&state), ["relay r1"]);
+    let lines = describe(&before, &state);
+    assert!(
+        lines.contains(&"  ~ mac - r2  direct, relay r2 (udp), relay r1 (udp)".to_owned()),
+        "{lines:?}"
+    );
+    // The only rule between mac and nas goes: they have no connection, and no choice
+    let rule = *state.rules.keys().next().expect("a rule");
+    state.remove_rule(rule).expect("removed");
+    assert!(state.path_choices.is_empty());
+}
+
 mod signing_computers {
     use nett_trust::signed::Signer;
     use nett_trust::signing::{RecoveryKeyPair, SignerKey, SignerKeyPair};

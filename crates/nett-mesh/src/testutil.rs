@@ -252,6 +252,7 @@ impl Mesh {
                     candidates: vec![Candidate::Direct {
                         endpoint: format!("192.0.2.{n}:41820").parse().expect("endpoint"),
                     }],
+                    choice: None,
                 })
                 .collect(),
             access_rules: None,
