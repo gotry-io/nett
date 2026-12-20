@@ -160,6 +160,12 @@ pub(crate) fn overview(doc: &StatusDoc, now: Timestamp) -> String {
         let ports: Vec<String> = node.serve.iter().map(|p| format!("{p}/tcp")).collect();
         head.push(("serve", format!("{} to 127.0.0.1", ports.join(", "))));
     }
+    if !node.limits.is_empty() {
+        head.push((
+            "refuses",
+            format!("{} from the mesh, set with `nett block`", node.limits),
+        ));
+    }
     head.push(("network", network_text(node)));
     if let Some(nat) = &node.nat {
         let mut parts = vec![
@@ -529,6 +535,10 @@ pub(crate) fn problem_text(p: &Problem) -> String {
         ProblemKind::DeviceRejected => format!("device credential rejected: {reason}"),
         ProblemKind::DataPlaneFailed => format!("data plane error: {reason}"),
         ProblemKind::TrustStore => format!("trust store: {reason}"),
+        ProblemKind::Limits => format!(
+            "the limits set with `nett block` cannot be read, and without them every new connection \
+             from the mesh is refused at the next start: {reason}"
+        ),
         ProblemKind::Other => reason.clone(),
     }
 }

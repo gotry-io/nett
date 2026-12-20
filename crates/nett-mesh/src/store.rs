@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nett_core::file::{WriteMode, read_bounded, write_atomic};
@@ -329,6 +329,22 @@ impl TrustStore {
         }
         Ok(())
     }
+}
+
+/// What the trust store in `dir` holds, read without changing it: the record of what was accepted and
+/// the desired state accepted last. `None` when this machine has accepted nothing yet.
+pub fn read(dir: &Path) -> Result<Option<(Saved, DesiredMeshDoc)>, String> {
+    let file = |name: &str| {
+        read_bounded(&dir.join(name), MAX_DESIRED_BYTES).map_err(|e| format!("reading {name}: {e}"))
+    };
+    let Some(trust) = file(TRUST_FILE)? else {
+        return Ok(None);
+    };
+    let saved = parse(&trust).map_err(|e| format!("parsing {TRUST_FILE}: {e}"))?;
+    let accepted = file(ACCEPTED_FILE)?.ok_or_else(|| format!("{ACCEPTED_FILE} is missing"))?;
+    let doc =
+        serde_json::from_slice(&accepted).map_err(|e| format!("parsing {ACCEPTED_FILE}: {e}"))?;
+    Ok(Some((saved, doc)))
 }
 
 fn parse(bytes: &[u8]) -> Result<Saved, String> {

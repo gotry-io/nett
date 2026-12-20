@@ -397,6 +397,8 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 | `nett keys` | Only generates this machine's keys and prints the line needed by `nett site add --keys`: for machines whose service configuration is written by hand |
 | `nett leave` | Leaves this network (root): notifies the Hub, tears down the mesh interface, deletes this machine's keys, trust anchors and desired state, and uninstalls the services; the machine can then join any network (design/auth.md section 8.3) |
 | `nett doctor` | Automatic diagnosis, with plain-language explanations and suggested fixes |
+| `nett trust` | Lists the signed members, rules, routes, devices and revocations this machine has accepted, from its own trust store (root, design/auth.md section 2) |
+| `nett block`, `nett unblock` | Refuse connections from the mesh on this machine whatever the signed rules allow, and lift it (root, design/mesh.md section 12.2) |
 | `nett ping <peer>` | Probes a peer through the tunnel and shows the path each reply took (design/names-and-diagnostics.md section 5) |
 | `nett whois <address>` | Looks up which node, device or Edge a mesh address belongs to, according to the admission material this machine has verified |
 | `nett join <token>` | Enrolls without installing services, for containers and other service managers (design/hub.md section 7) |

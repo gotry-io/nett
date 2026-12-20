@@ -1,6 +1,7 @@
 //! Mesh process: platform-independent core (admission, measurement, path selection, switchover) plus
 //! per-platform data plane backends (ADR 0013, 0018, design/mesh.md).
 
+pub mod accepted;
 pub mod access;
 pub mod clock;
 pub mod config;
@@ -17,6 +18,7 @@ pub mod key;
 pub mod lab;
 #[allow(unsafe_code)]
 pub mod lan;
+pub mod limits;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod loopback;

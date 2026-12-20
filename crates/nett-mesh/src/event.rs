@@ -14,6 +14,17 @@ pub enum Event {
     /// The whole desired state file was rejected at startup; the last whole desired state accepted in the
     /// trust store is used instead (design/mesh.md section 4.2).
     AcceptedStateRestored,
+    /// The file with this machine's limits was read (design/mesh.md section 12.2).
+    LimitsRead,
+    /// The file with this machine's limits could not be read: the ones in effect stay, and at start
+    /// every new connection from the mesh is refused.
+    LimitsUnreadable {
+        reason: String,
+    },
+    /// Other limits are in effect; empty when none are.
+    LimitsChanged {
+        limits: String,
+    },
     /// Reading or writing the trust store failed: runs as usual and verifies against the in-memory state;
     /// a restart during this time may accept an artifact of an older version.
     TrustStoreFailed {
@@ -211,6 +222,16 @@ pub fn log_event(event: &Event) {
         Event::ConfigRejected { reason } => tracing::warn!(%reason, "desired state rejected"),
         Event::AcceptedStateRestored => {
             tracing::warn!("using the last accepted desired state from the trust store")
+        }
+        Event::LimitsRead => tracing::debug!("limits read"),
+        Event::LimitsUnreadable { reason } => {
+            tracing::error!(%reason, "this machine's limits cannot be read")
+        }
+        Event::LimitsChanged { limits } if limits.is_empty() => {
+            tracing::info!("no limits set on this machine")
+        }
+        Event::LimitsChanged { limits } => {
+            tracing::info!(%limits, "new connections from the mesh are refused on this machine")
         }
         Event::TrustStoreFailed { reason } => tracing::error!(%reason, "trust store unavailable"),
         Event::TrustStoreSaved => tracing::debug!("trust store saved"),

@@ -355,6 +355,7 @@ fn a_mac_forwards_to_the_routes_it_advertises() {
     .expect("the gateway");
     gateway.apply(Delivery {
         desired: Ok(validated(doc)),
+        limits: Ok(crate::limits::Limits::default()),
         reply: None,
     });
 

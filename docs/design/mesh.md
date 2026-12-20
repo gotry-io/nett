@@ -381,6 +381,19 @@ A service that listens only on `127.0.0.1` is reached from the mesh through a po
 - **Bounds**: 16 served ports per machine; 1024 forwarded connections, beyond which a new one waits in the listen queue until one closes (architecture.md section 13.2); 8 KiB of buffer per direction; TCP keepalive on both sides (60 seconds idle, then 10-second probes, 3 lost) closes a connection whose peer has gone, while an idle connection whose peers remain stays open;
 - **Failure**: a port that cannot be bound, for example because another program holds it on all addresses, is listed as a problem in `nett status` and retried like the DNS responder (section 15); the other ports and the mesh are unaffected.
 
+### 12.2 Limits set on the machine
+
+Root on a machine can refuse connections from the mesh that no signature brings back (ADR 0037): `sudo nett block 22/tcp` on the machine that holds the backups keeps its SSH closed to the mesh even for someone who holds a signing key.
+
+- **What a limit names**: a port or a range of ports (`22/tcp`, `60000-61000/udp`, at most 64 of them), `routes` for the networks behind this machine, or `all`. A port limit holds for whatever the packet is addressed to: the machine's services, its containers' published ports (by the port that is dialed, before destination translation), its served ports, and the hosts behind it;
+- **Where it is kept**: `limits.json` in nett's directory, written by `nett block` and `nett unblock` and read by the mesh together with the desired state (status.md section 4.1). The Hub, nett-node and the signed artifacts have no say in it;
+- **How it is enforced**: in the filter that enforces the signed rules, ahead of them, for connections that arrive. The mesh's in-tunnel probes come before the limits, so measurement and switching go on. Connections this machine opens are not affected, to devices included. Established connections stay, as with every change of rules;
+- **Routes**: with `routes`, a signed rule reaches only this machine's own mesh and Edge addresses; what it allows beyond them is refused;
+- **Failure**: a file that cannot be read refuses every new connection from the mesh when the mesh starts, since what it held is not known; while the mesh runs, the limits in effect stay. Both are listed as a problem in `nett status`;
+- **Showing it**: `nett status` and `nett trust` on the machine and `nett site status` on a signing computer show the limits, so a rule that has no effect there is explained.
+
+A limit covers the mesh only: what reaches the machine over its LAN or its public address is for its own firewall.
+
 ## 13. Phones and other devices
 
 A phone, or a computer that does not run nett, joins with a standard WireGuard client (ADR 0008). [devices.md](devices.md) has the design; in short:
@@ -428,7 +441,7 @@ The userspace WireGuard implementation is gotatun (userspace.md section 3).
 
 - Each machine's status, which nett-node reports through `LinkReport` and `nett site status` and `nett site top` show: the current path, transport and quality of each link (hub.md section 3.4, top.md);
 - Events: path switch, hole punching, admission material verification failure;
-- `nett status` shows the current path and quality of each link on this machine (design/status.md); `nett doctor` checks port reachability (giving the ports to open per the list in section 5.4), WireGuard state, DNS and filter rules.
+- `nett status` shows the current path and quality of each link on this machine (design/status.md); `nett trust` lists the signed artifacts it accepted (auth.md section 2); `nett doctor` checks port reachability (giving the ports to open per the list in section 5.4), WireGuard state, DNS and filter rules.
 
 ## 17. Resource budget
 

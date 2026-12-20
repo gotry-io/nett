@@ -125,6 +125,7 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 ADR 0036; [design/site.md](design/site.md) section 3.1, [design/hub.md](design/hub.md) section 4, [design/auth.md](design/auth.md) section 11.2.
 
 - [x] H5, second half: the site state moves to the Hub, signed by the computer that pushes it, with a copy on each signing computer; several signing computers each use their own key (`nett site signer`); the recovery key alone updates the trust anchor list, and removing a signer signs its artifacts again first (CI, the `signers` scenario; on the site, a second computer linked through the Hub signed an access rule the machines enforced, and once it was removed the Hub refused its token while the machines kept the rule, signed again with the recovery key)
+- [x] Against a stolen signing key, on the machine itself: `nett trust` lists what it has accepted, and `nett block` sets limits no signature lifts (ADR 0037; CI, scenario 39)
 
 ### Acceptance
 
@@ -172,7 +173,6 @@ Checked items are met; the others say what verifies them.
 
 - **Home Assistant OS app** (ADR 0017): nett's image on the host network, upgraded like the container, and its app repository. Until then a Home Assistant at home is reached through a smart gateway that advertises its address (stage 8).
 - **Web console and passkeys** (ADR 0024): a graphical interface on the same API and the same site state on the Hub. View first: nodes, members and devices, access rules, and for each pair of nodes the current path, transport, latency and loss; then passkey login and signing, and change sets (design/changes.md)
-- **Checks and limits on the machine itself**: a command that lists the signed artifacts and revocations a machine has accepted, without going through the Hub (design/auth.md section 2), and a limit the machine's administrator sets that a signed policy cannot exceed
 - **Policy overrides for a link**: prefer the direct path, pin a relay or pin the transport, beyond what measurement chooses (design/mesh.md section 8.1)
 
 ## To be discussed

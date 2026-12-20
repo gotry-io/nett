@@ -7,6 +7,7 @@
 use std::future::Future;
 
 use crate::config::{ConfigError, DesiredMesh};
+use crate::limits::Limits;
 use crate::status::ReloadReply;
 
 /// A delivered desired state. `reply` is the party waiting for the apply result when a re-read was
@@ -14,6 +15,8 @@ use crate::status::ReloadReply;
 /// startup and `SIGHUP` have none.
 pub struct Delivery {
     pub desired: Result<DesiredMesh, ConfigError>,
+    /// The limits set on this machine, read together with it (design/mesh.md section 12.2).
+    pub limits: Result<Limits, String>,
     pub reply: Option<ReloadReply>,
 }
 

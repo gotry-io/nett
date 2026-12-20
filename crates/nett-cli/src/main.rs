@@ -30,6 +30,8 @@ mod install;
 mod join;
 mod layout;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod limit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod logging;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod node;
@@ -45,6 +47,8 @@ mod site;
 mod status;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod top;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod trust;
 
 /// One command: name, group in the help, one-line description and usage. The usage text lives in
 /// the module that implements it.
@@ -103,6 +107,27 @@ const COMMANDS: &[Command] = &[
         group: Group::Machine,
         summary: "Check this machine and say what to fix",
         usage: diagnose::DOCTOR_USAGE,
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Command {
+        name: "trust",
+        group: Group::Machine,
+        summary: "List the signed members, rules and revocations this machine has accepted",
+        usage: trust::USAGE,
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Command {
+        name: "block",
+        group: Group::Machine,
+        summary: "Refuse connections from the mesh here, whatever the signed rules allow",
+        usage: limit::BLOCK_USAGE,
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Command {
+        name: "unblock",
+        group: Group::Machine,
+        summary: "Lift what `nett block` refuses",
+        usage: limit::UNBLOCK_USAGE,
     },
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Command {
@@ -272,6 +297,12 @@ fn run() -> anyhow::Result<()> {
         "whois" => diagnose::whois(parser),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         "doctor" => diagnose::doctor(parser),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        "trust" => trust::run(parser),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        "block" => limit::block(parser),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        "unblock" => limit::unblock(parser),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         "reload" => status::reload(parser),
         #[cfg(any(target_os = "linux", target_os = "macos"))]

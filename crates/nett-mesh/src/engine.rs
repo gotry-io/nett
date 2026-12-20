@@ -29,6 +29,7 @@ use crate::devices::{Device, Devices};
 use crate::event::{Event, EventSink};
 use crate::helper::{AssignedMember, RelayAssignment};
 use crate::key::PrivateKey;
+use crate::limits::Limits;
 use crate::loopback::LoopbackPorts;
 use crate::members::{MemberSet, OwnPolicy};
 use crate::path::{CandidateState, PathKind, Role, Route, SwitchReason};
@@ -137,6 +138,9 @@ pub struct Engine<D> {
     tls_endpoints: BTreeSet<SocketAddr>,
     tls_guarded: Option<Vec<u16>>,
     access: AccessRules,
+    /// The limits set on this machine (design/mesh.md section 12.2), and whether they were ever read.
+    limits: Limits,
+    limits_read: bool,
     routes: Routes,
     devices: Devices,
     /// When the forwarding rules were last installed.
@@ -220,6 +224,8 @@ impl<D: DataPlane> Engine<D> {
             tls_endpoints: BTreeSet::new(),
             tls_guarded: None,
             access: AccessRules::default(),
+            limits: Limits::default(),
+            limits_read: false,
             routes: Routes::default(),
             devices: Devices::default(),
             ingress_at: None,
@@ -437,6 +443,37 @@ impl<D: DataPlane> Engine<D> {
         self.members
             .get(&self.node_id)
             .map_or(&[], |m| m.serve.as_slice())
+    }
+
+    /// Takes the limits set on this machine as read from their file, and installs the filter again when
+    /// they changed. When they cannot be read, the ones in effect stay, and at start, with none in
+    /// effect yet, every new connection from the mesh is refused (ADR 0037).
+    pub fn set_limits(&mut self, limits: Result<Limits, String>, events: &mut impl EventSink) {
+        let limits = match limits {
+            Ok(limits) => {
+                events.emit(Event::LimitsRead);
+                self.limits_read = true;
+                limits
+            }
+            Err(reason) => {
+                events.emit(Event::LimitsUnreadable { reason });
+                if self.limits_read {
+                    return;
+                }
+                Limits::everything()
+            }
+        };
+        if limits == self.limits {
+            return;
+        }
+        events.emit(Event::LimitsChanged {
+            limits: limits.to_string(),
+        });
+        self.limits = limits;
+        // Without a filter there is no peer either, and the next desired state installs both
+        if self.filter.is_some() && !self.install_filter(events) {
+            self.sync_peers(Vec::new(), events);
+        }
     }
 
     /// Applies a desired state. When the whole is rejected (not meant for this machine, or the trust anchors
@@ -916,6 +953,12 @@ impl<D: DataPlane> Engine<D> {
                 }
             }
         }
+        self.install_filter(events)
+    }
+
+    /// Installs the filter the signed rules and this machine's limits make (design/mesh.md section 12),
+    /// or one that refuses everything when that fails. `false` when neither can be installed.
+    fn install_filter(&mut self, events: &mut impl EventSink) -> bool {
         let devices: Vec<IpPrefix> = self
             .devices
             .all()
@@ -924,7 +967,12 @@ impl<D: DataPlane> Engine<D> {
             .collect();
         let filter = self
             .access
-            .filter(&self.node_id, self.members.members(), devices.clone())
+            .filter(
+                &self.node_id,
+                self.members.members(),
+                devices.clone(),
+                &self.limits,
+            )
             .unwrap_or_else(|e| {
                 events.emit(Event::AccessRulesRejected {
                     reason: e.to_string(),
@@ -1489,6 +1537,7 @@ impl<D: DataPlane> Engine<D> {
             edge: me.map(edge_addrs).unwrap_or_default(),
             routes: self.routes.of(&self.node_id).to_vec(),
             serve: self.served().iter().map(|p| p.port).collect(),
+            limits: self.limits.clone(),
             reachability: self.reachability,
             dataplane: self.dataplane.kind(),
             listen_port: self.interface.as_ref().map(|i| i.listen_port),
@@ -2352,6 +2401,49 @@ mod tests {
                 "sync_peers"
             ]
         );
+    }
+
+    /// The limits set on the machine take effect with no new desired state. A file that cannot be read
+    /// refuses everything at start and changes nothing afterwards (ADR 0037)
+    #[test]
+    fn limits_are_installed_on_their_own_and_fail_closed() {
+        let mesh = Mesh::new(&[1, 2]);
+        let doc = || validated(mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]));
+        let refusals = |e: &Engine<FakeDataPlane>| -> Vec<Vec<crate::access::Match>> {
+            let filter = e.dataplane.filter.as_ref().expect("a filter");
+            let refused = filter.rules.iter().filter(|r| !r.accept);
+            refused.map(|r| r.matches.clone()).collect()
+        };
+        let ssh = Limits {
+            ports: vec!["22/tcp".parse().expect("port")],
+            ..Limits::default()
+        };
+        let mut e = engine(1);
+        let mut events = VecSink::default();
+        e.set_limits(Ok(ssh.clone()), &mut events);
+        assert!(
+            e.dataplane.calls.is_empty(),
+            "no filter before the interface"
+        );
+        e.apply(&doc(), &mut events).expect("accepted");
+        assert_eq!(refusals(&e).len(), 1);
+
+        // Lifted and set again while running; peers stay as they are
+        e.dataplane.calls.clear();
+        e.set_limits(Ok(Limits::default()), &mut events);
+        assert!(refusals(&e).is_empty());
+        e.set_limits(Ok(ssh), &mut events);
+        e.set_limits(Err("not readable".into()), &mut events);
+        assert_eq!(refusals(&e).len(), 1);
+        assert_eq!(e.dataplane.calls, ["apply_filter", "apply_filter"]);
+
+        let mut started = engine(1);
+        started.set_limits(Err("not readable".into()), &mut events);
+        started.apply(&doc(), &mut events).expect("accepted");
+        assert_eq!(refusals(&started), [vec![crate::access::Match::Arriving]]);
+        // Once the file can be read, it alone says what is refused
+        started.set_limits(Ok(Limits::default()), &mut events);
+        assert!(refusals(&started).is_empty());
     }
 
     #[test]

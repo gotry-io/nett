@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Reachability;
 use crate::dataplane::DataPlaneKind;
 use crate::event::{Event, EventSink};
+use crate::limits::Limits;
 
 /// Major version of the interface (design/status.md section 4).
 pub const VERSION: u32 = 1;
@@ -174,6 +175,9 @@ pub struct NodeStatus {
     /// Ports this machine serves to its services on `127.0.0.1` (design/mesh.md section 12.1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serve: Vec<u16>,
+    /// What this machine refuses whatever the signed rules allow (design/mesh.md section 12.2).
+    #[serde(default, skip_serializing_if = "Limits::is_empty")]
+    pub limits: Limits,
     pub reachability: Reachability,
     pub dataplane: DataPlaneKind,
     /// The port WireGuard actually listens on; empty while the interface is not ready yet.
@@ -348,6 +352,8 @@ pub enum ProblemKind {
     DataPlaneFailed,
     /// Reading or writing the trust store failed (design/mesh.md section 4.2).
     TrustStore,
+    /// The file with this machine's limits cannot be read (design/mesh.md section 12.2).
+    Limits,
     /// The DNS responder could not start (design/names-and-diagnostics.md section 2).
     Names,
     /// A port this machine serves is not forwarded (design/mesh.md section 12.1).
@@ -466,6 +472,8 @@ struct Problems {
     data_plane: Option<(Instant, Timestamp, String)>,
     /// Stays listed until the next write succeeds.
     trust_store: Option<(Timestamp, String)>,
+    /// Stays listed until the file can be read.
+    limits: Option<(Timestamp, String)>,
     /// The DNS responder could not start.
     names: Option<(Timestamp, String)>,
     /// Served ports that could not be bound (at most `MAX_SERVED_PORTS`); they stay listed across
@@ -495,12 +503,14 @@ impl<E: EventSink> Recorder<E> {
     pub fn begin_apply(&mut self) {
         let data_plane = self.problems.data_plane.take();
         let trust_store = self.problems.trust_store.take();
+        let limits = self.problems.limits.take();
         let serve = std::mem::take(&mut self.problems.serve);
         let forwarding = self.problems.forwarding.take();
         let open_files = self.problems.open_files.take();
         self.problems = Problems {
             data_plane,
             trust_store,
+            limits,
             serve,
             forwarding,
             open_files,
@@ -585,6 +595,9 @@ impl<E: EventSink> Recorder<E> {
         if let Some(t) = &p.trust_store {
             push(ProblemKind::TrustStore, None, t);
         }
+        if let Some(l) = &p.limits {
+            push(ProblemKind::Limits, None, l);
+        }
         if let Some(n) = &p.names {
             push(ProblemKind::Names, None, n);
         }
@@ -641,6 +654,10 @@ impl<E: EventSink> Recorder<E> {
                 self.problems.trust_store = Some((now, reason.clone()));
             }
             Event::TrustStoreSaved => self.problems.trust_store = None,
+            Event::LimitsUnreadable { reason } => {
+                self.problems.limits = Some((now, reason.clone()));
+            }
+            Event::LimitsRead => self.problems.limits = None,
             Event::NamesUnavailable { reason } => self.problems.names = Some((now, reason.clone())),
             Event::NamesReady => self.problems.names = None,
             Event::ServeUnavailable { port, reason }
@@ -684,6 +701,7 @@ impl<E: EventSink> Recorder<E> {
             Event::PeersApplied { .. }
                 | Event::TransportConfigChanged { .. }
                 | Event::TrustStoreSaved
+                | Event::LimitsRead
         ) {
             return;
         }
@@ -1262,6 +1280,7 @@ mod tests {
                 edge: vec![],
                 routes: vec![],
                 serve: vec![],
+                limits: Limits::default(),
                 reachability: Reachability::Public,
                 dataplane: DataPlaneKind::Kernel,
                 listen_port: Some(41820),

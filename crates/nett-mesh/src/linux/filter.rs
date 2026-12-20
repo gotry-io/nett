@@ -148,7 +148,7 @@ fn access_rule(chain: &str, interface: u32, r: &FilterRule) -> Message {
         ifname(m, interface, NFT_CMP_EQ);
         if let Some(v4) = r.matches.iter().find_map(|x| match x {
             Match::Source(p) | Match::Destination(p) => Some(p.is_ipv4()),
-            Match::Port(_) => None,
+            Match::Port(_) | Match::Arriving => None,
         }) {
             family(m, v4);
         }
@@ -157,6 +157,8 @@ fn access_rule(chain: &str, interface: u32, r: &FilterRule) -> Message {
                 Match::Source(p) => address(m, *p, true),
                 Match::Destination(p) => address(m, *p, false),
                 Match::Port(range) => port(m, *range),
+                // Chain `in` sees only what arrives, and such a rule is not in chain `devices`
+                Match::Arriving => {}
             }
         }
         verdict(m, if r.accept { NF_ACCEPT } else { NF_DROP });

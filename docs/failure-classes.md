@@ -78,6 +78,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett site status` lists the problems of a machine that applied the latest push from the status it reports when that changes, not from the reason it gave when applying, which describes that moment only (hub.md section 3.4);
 - launchd keeps the configuration it loaded: `sudo nett install` compares the fingerprint the loaded service carries with the current configuration, not the file, which the service itself rewrites after an upgrade (release.md section 7);
 - On Linux the data plane follows the desired state: the daemon starts on the userspace data plane when the desired state it starts from gives the machine an obfuscated port and on kernel WireGuard otherwise, and an accepted desired state that needs the other one is saved and the daemon exits to start on it; the userspace data plane takes over the interface and probe copy rules kernel WireGuard left (userspace.md section 4.2);
+- The limits the user set on a machine are read with every reading of the desired state, whether that state is accepted or not, and before any peer at a start; a file that cannot be read keeps the limits in effect, or refuses everything when there are none yet (mesh.md section 12.2);
 - The DNS responder judges each query by the names and the devices in effect once the query has arrived, also among the queries it reads in one batch: a device's query sent after the machine learned the device is forwarded;
 - A member is a WireGuard peer only while the desired state connects the pair, and goes with its learned endpoint, session and keepalive when the connection does (mesh.md section 4).
 
@@ -111,7 +112,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_desired_state_for_the_other_data_plane_is_saved_and_asks_for_a_restart`
 - `nett-mesh:a_machine_forwards_for_its_devices_only` (a query sent right after the machine learned its device)
 - `nett-mesh:a_peer_goes_with_its_connection`
-- `lab:port-change`, `lab:relay-restart`, `lab:machine-obfs`
+- `nett-mesh:limits_are_installed_on_their_own_and_fail_closed`
+- `lab:port-change`, `lab:relay-restart`, `lab:machine-obfs`, `lab:limits` (each data plane)
 
 **Not yet guarded**: the restart of the relay by `sudo nett install` with a new program. It needs a second, different build of nett installed as root in one CI job, which the install flow does not build; until it does, it is watched when each release is installed on real machines.
 

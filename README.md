@@ -50,6 +50,7 @@ The nett service runs as root from a copy in a root-only directory, so run `sudo
 - `nett status` lists this node and every peer: whether it is connected, the path, round-trip time and loss, and any rejected configuration; `nett status <peer>` shows one peer's candidate paths and recent switches ([design/status.md](docs/design/status.md)).
 - Every machine is reachable as `<name>.nett.internal`: on macOS and on Linux with systemd-resolved the system resolver sends these names to the mesh ([design/names-and-diagnostics.md](docs/design/names-and-diagnostics.md)).
 - `nett ping <peer>` has every path to a peer probed at once, probes it through the tunnel and shows the path each reply took; `nett whois <address>` says which member an address belongs to; `sudo nett doctor` checks this machine and says what to fix.
+- `sudo nett trust` lists the signed members, rules and revocations a machine has accepted, without asking the Hub; `sudo nett block 22/tcp` refuses a port to the mesh on the machine itself, whatever the signed rules allow.
 
 ## Documentation
 

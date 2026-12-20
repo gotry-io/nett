@@ -777,6 +777,9 @@ pub fn status(
         ]);
     }
     outln!("\n{}", table(&rows).trim_end());
+    for line in limit_lines(&reply, &docs) {
+        outln!("{line}");
+    }
 
     let mut pairs = Vec::new();
     for pair in site_pairs(state) {
@@ -803,6 +806,24 @@ pub fn status(
         outln!("\n{}", table(&rows).trim_end());
     }
     Ok(())
+}
+
+/// The machines that refuse connections themselves (design/mesh.md section 12.2): a rule that allows
+/// one of these has no effect there.
+fn limit_lines(reply: &StatusResponse, docs: &BTreeMap<String, StatusDoc>) -> Vec<String> {
+    reply
+        .machines
+        .iter()
+        .filter_map(|m| {
+            let limits = &docs.get(&m.node_id)?.node.limits;
+            (!limits.is_empty()).then(|| {
+                format!(
+                    "{} refuses {limits} from the mesh, set there with `nett block`",
+                    m.name
+                )
+            })
+        })
+        .collect()
 }
 
 /// Each machine's status the Hub holds, by node ID.

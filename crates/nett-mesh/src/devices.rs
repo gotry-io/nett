@@ -15,6 +15,7 @@ use nett_trust::admission::Member;
 use nett_trust::keys::X25519PublicKey;
 use nett_trust::payload::MeshAddresses;
 use nett_trust::revocation::Revocations;
+use nett_trust::signed::Signer;
 
 use crate::config::DesiredMesh;
 use crate::event::{Event, EventSink};
@@ -32,6 +33,8 @@ pub struct Device {
     pub relay: NodeId,
     /// This machine is a WireGuard peer of it.
     pub linked: bool,
+    /// The key that signed the credential.
+    pub signer: Signer,
 }
 
 impl Device {
@@ -99,6 +102,7 @@ impl Devices {
                 addresses: credential.addresses,
                 relay: doc.relay.clone(),
                 linked: doc.linked,
+                signer: verified.signer.clone(),
             };
             let in_prefixes = device.addrs().iter().all(|a| match a {
                 IpAddr::V4(_) => desired.prefixes.ipv4.contains(*a),

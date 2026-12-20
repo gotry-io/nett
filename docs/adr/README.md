@@ -42,6 +42,7 @@ One record per decision with a long-term architectural impact: context, decision
 | [0034](0034-workspace-boundaries.md) | Checking dependencies between packages and modules | Accepted |
 | [0035](0035-local-state-publication.md) | Writing nett's files | Accepted |
 | [0036](0036-several-signing-computers.md) | Several signing computers | Accepted |
+| [0037](0037-limits-set-on-the-machine.md) | Limits set on the machine | Accepted |
 
 Template:
 

@@ -27,7 +27,6 @@ use nett_core::transport::{udp_destination, udp_source};
 use nett_trust::payload::ServedPort;
 
 use crate::clock::Clock;
-use crate::config::{ConfigError, DesiredMesh};
 use crate::coord::{Coordinator, Inbound};
 use crate::dataplane::{DataPlane, UdpPort, WgPortProbes, WgPortSend};
 use crate::engine::Engine;
@@ -59,8 +58,9 @@ const MAX_DATAGRAM: usize = 2048;
 const FORWARD_BINDS: usize = 8;
 
 enum Msg {
-    /// A desired state, plus the party waiting for the apply result (design/status.md section 4.1).
-    Desired(Box<Result<DesiredMesh, ConfigError>>, Option<ReloadReply>),
+    /// A desired state and this machine's limits, plus the party waiting for the apply result
+    /// (design/status.md section 4.1).
+    Desired(Box<Delivery>),
     Packet {
         kind: Incoming,
         from: SocketAddr,
@@ -103,9 +103,7 @@ pub struct Runtime {
 impl Applier for Runtime {
     fn apply(&mut self, delivery: Delivery) {
         // If sending fails when the background thread exits (only on a bug), shutdown reports it
-        let _ = self
-            .tx
-            .send(Msg::Desired(Box::new(delivery.desired), delivery.reply));
+        let _ = self.tx.send(Msg::Desired(Box::new(delivery)));
     }
 }
 
@@ -168,8 +166,16 @@ impl Runtime {
                     // as it arrives instead of waiting for the next timed advance
                     let mut tick_now = false;
                     match rx.recv_timeout(interval.saturating_sub(last_tick.elapsed())) {
-                        Ok(Msg::Desired(desired, reply)) => {
-                            let applied = match *desired {
+                        Ok(Msg::Desired(delivery)) => {
+                            let Delivery {
+                                desired,
+                                limits,
+                                reply,
+                            } = *delivery;
+                            // Before the desired state, whose filter they are part of, and also when
+                            // it is rejected
+                            worker.engine.set_limits(limits, &mut worker.events);
+                            let applied = match desired {
                                 Ok(desired) => {
                                     worker.events.begin_apply();
                                     worker.engine.apply(&desired, &mut worker.events)

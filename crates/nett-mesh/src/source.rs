@@ -1,15 +1,17 @@
 //! Reads the desired state from a local file (design/local-signing.md section 5): read once at startup,
 //! and re-read on every `SIGHUP`, or on every `reload` request received through the local interface
 //! (design/status.md section 4.1). Once joined to the Hub, nett-node writes the desired state into this
-//! file and then uses `reload` to make the mesh apply it (design/hub.md section 5).
+//! file and then uses `reload` to make the mesh apply it (design/hub.md section 5). The limits set on
+//! this machine, in the same directory, are read with it each time (design/mesh.md section 12.2).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nett_core::file::read_bounded;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::Receiver;
 
 use crate::config::{ConfigError, DesiredMesh, MAX_DESIRED_BYTES};
+use crate::limits::Limits;
 use crate::run::{ConfigSource, Delivery};
 use crate::status::ReloadReply;
 
@@ -59,8 +61,18 @@ impl ConfigSource for FileSource {
         };
         self.started = true;
         let path = self.path.clone();
-        let read =
-            tokio::task::spawn_blocking(move || read_bounded(&path, MAX_DESIRED_BYTES)).await;
+        let read = tokio::task::spawn_blocking(move || {
+            let limits = Limits::read(path.parent().unwrap_or(Path::new("")));
+            (read_bounded(&path, MAX_DESIRED_BYTES), limits)
+        })
+        .await;
+        let (read, limits) = match read {
+            Ok((read, limits)) => (Ok(read), limits),
+            Err(e) => (
+                Err(e),
+                Err("reading this machine's limits panicked".to_owned()),
+            ),
+        };
         let desired = match read {
             Ok(Ok(Some(bytes))) => DesiredMesh::from_json(&bytes),
             Ok(Ok(None)) => Err(ConfigError::Document(format!(
@@ -73,7 +85,11 @@ impl ConfigSource for FileSource {
             ))),
             Err(e) => Err(ConfigError::Document(format!("reading config: {e}"))),
         };
-        Some(Delivery { desired, reply })
+        Some(Delivery {
+            desired,
+            limits,
+            reply,
+        })
     }
 }
 

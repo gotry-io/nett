@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use nett_trust::payload::Protocol;
 
 use super::packet::{Ip, Transport};
-use crate::access::{FilterSpec, Match};
+use crate::access::{FilterRule, FilterSpec, Match};
 
 /// Maximum number of entries in the connection table (hard rule 14): when full, the least recently used
 /// one is evicted.
@@ -72,15 +72,17 @@ impl Filter {
                 id,
             },
             Transport::Tcp { syn, ack, .. } => {
-                return !to_device || !syn || ack || self.allowed(ip);
+                return !to_device || !syn || ack || self.allowed_to_device(ip);
             }
-            Transport::IcmpOther | Transport::Other => return !to_device || self.allowed(ip),
+            Transport::IcmpOther | Transport::Other => {
+                return !to_device || self.allowed_to_device(ip);
+            }
             // Answers to what came in, and the rest of a packet whose beginning was decided on
             Transport::Echo { request: false, .. }
             | Transport::IcmpError { .. }
             | Transport::Fragment => return true,
         };
-        if to_device && !self.flows.contains_key(&flow) && !self.allowed(ip) {
+        if to_device && !self.flows.contains_key(&flow) && !self.allowed_to_device(ip) {
             return false;
         }
         self.record(flow, now);
@@ -145,14 +147,15 @@ impl Filter {
             .retain(|_, seen| now.saturating_duration_since(*seen) < FLOW_IDLE);
     }
 
-    /// Whether the rules allow a new connection, or a datagram, with these addresses and port: in
-    /// rule order, the first matching rule decides; reject when none match.
+    /// Whether the rules allow a new connection, or a datagram, that arrives with these addresses and
+    /// port: in rule order, the first matching rule decides; reject when none match.
     pub fn allowed(&self, ip: &Ip) -> bool {
-        self.rules
-            .rules
-            .iter()
-            .find(|rule| rule.matches.iter().all(|m| matches(m, ip)))
-            .is_some_and(|rule| rule.accept)
+        first_match(self.rules.rules.iter(), ip)
+    }
+
+    /// The same for one this machine opens to a device.
+    fn allowed_to_device(&self, ip: &Ip) -> bool {
+        first_match(self.rules.to_devices(), ip)
     }
 
     #[cfg(test)]
@@ -161,8 +164,15 @@ impl Filter {
     }
 }
 
+fn first_match<'a>(mut rules: impl Iterator<Item = &'a FilterRule>, ip: &Ip) -> bool {
+    rules
+        .find(|rule| rule.matches.iter().all(|m| matches(m, ip)))
+        .is_some_and(|rule| rule.accept)
+}
+
 fn matches(m: &Match, ip: &Ip) -> bool {
     match m {
+        Match::Arriving => true,
         Match::Source(prefix) => prefix.contains(ip.src),
         Match::Destination(prefix) => prefix.contains(ip.dst),
         Match::Port(range) => match ip.transport {
@@ -176,7 +186,6 @@ fn matches(m: &Match, ip: &Ip) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::FilterRule;
     use crate::userspace::packet::{build, parse};
     use nett_core::prefix::IpPrefix;
     use nett_trust::payload::PortRange;
@@ -269,6 +278,34 @@ mod tests {
             &p(&build::tcp(ip("fd00:88::2"), 1, ip("fd00:88::1"), 22, SYN)),
             now
         ));
+    }
+
+    /// A limit set on the machine refuses what arrives, before a rule that allows it, and not what this
+    /// machine opens to a device on the same port (ADR 0037)
+    #[test]
+    fn a_limit_refuses_what_arrives_only() {
+        let now = Instant::now();
+        let mut f = filter(vec![
+            FilterRule {
+                matches: vec![
+                    Match::Arriving,
+                    Match::Port("22/tcp".parse().expect("port")),
+                ],
+                accept: false,
+            },
+            FilterRule {
+                matches: vec![],
+                accept: true,
+            },
+        ]);
+        assert!(!f.inbound(&p(&build::tcp(peer(), 40000, me(), 22, SYN)), now));
+        assert!(!f.inbound(
+            &p(&build::tcp(peer(), 40000, ip("192.0.2.5"), 22, SYN)),
+            now
+        ));
+        assert!(f.inbound(&p(&build::tcp(peer(), 40000, me(), 22, ACK)), now));
+        assert!(f.inbound(&p(&build::tcp(peer(), 40000, me(), 443, SYN)), now));
+        assert!(f.outbound(&p(&build::tcp(me(), 40000, device(), 22, SYN)), now));
     }
 
     #[test]

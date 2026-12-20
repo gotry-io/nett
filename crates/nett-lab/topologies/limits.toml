@@ -1,0 +1,22 @@
+# Scenario 39, limits set on the machine (design/mesh.md section 12.2, ADR 0037): the signed rules let
+# client reach every port of web, and web every port of client; web then refuses some itself.
+
+[mesh]
+ipv4 = "100.88.0.0/16"
+ipv6 = "fd00:88::/48"
+
+[[node]]
+name = "web"
+reachability = "public"
+
+[[node]]
+name = "client"
+reachability = "public"
+
+[[link]]
+peers = ["web", "client"]
+candidates = ["direct"]
+
+[[allow]]
+from = ["client", "web"]
+to = ["client", "web"]

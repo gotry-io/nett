@@ -352,8 +352,9 @@ pub fn tell_hub(dir: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Last step of `nett leave`: deletes the keys, the desired state, the Hub configuration and the
-/// copy of the Hub's backup, the upgrade records and the trust store (design/auth.md section 8.3).
+/// Last step of `nett leave`: deletes the keys, the desired state, the Hub configuration, the copy
+/// of the Hub's backup, the limits set on this machine, the upgrade records and the trust store
+/// (design/auth.md section 8.3).
 pub fn forget(dir: &str) -> anyhow::Result<()> {
     remove_files(
         dir,
@@ -363,6 +364,7 @@ pub fn forget(dir: &str) -> anyhow::Result<()> {
             nett_mesh::config::DESIRED_FILE,
             nett_node::config::HUB_FILE,
             nett_node::session::BACKUP_FILE,
+            nett_mesh::limits::LIMITS_FILE,
         ],
     )?;
     forget_upgrades(dir)?;

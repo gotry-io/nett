@@ -15,6 +15,7 @@ use nett_trust::signed::{SignedPayload, Signer};
 
 use crate::config::DesiredMesh;
 use crate::event::{Event, EventSink};
+use crate::limits::Limits;
 use crate::probe::TUNNEL_PROBE_PORT;
 use crate::store::{FloorError, VersionRecord};
 
@@ -30,6 +31,8 @@ pub enum Match {
     Destination(IpPrefix),
     /// Protocol and destination port range.
     Port(PortRange),
+    /// The connection arrives from the mesh: such a rule never decides on one this machine opens.
+    Arriving,
 }
 
 /// A filter rule: allows or rejects when all conditions are met; with no conditions it matches all packets.
@@ -68,6 +71,7 @@ impl FilterSpec {
             r.matches.iter().all(|m| match m {
                 Match::Destination(to) => self.devices.iter().any(|d| to.overlaps(d)),
                 Match::Source(_) | Match::Port(_) => true,
+                Match::Arriving => false,
             })
         })
     }
@@ -148,6 +152,11 @@ pub struct AccessRules {
 impl AccessRules {
     pub fn version(&self) -> Option<u64> {
         self.applied.as_ref().map(|a| a.version)
+    }
+
+    /// The rule set in effect and the key that signed it.
+    pub fn in_effect(&self) -> Option<(&AccessRuleSet, &Signer)> {
+        self.applied.as_ref().map(|a| (&a.rules, &a.signer))
     }
 
     pub fn restore(&mut self, floor: Option<VersionRecord>) {
@@ -248,7 +257,9 @@ impl AccessRules {
     /// This machine's filter rules (design/mesh.md section 12):
     /// 1. Packets from members to the in-tunnel probe port of this machine are allowed: the mesh's own
     ///    measurement is not affected by access rules;
-    /// 2. The rules in the rule set, expanded in order.
+    /// 2. What the limits set on this machine refuse (section 12.2), before any signed rule;
+    /// 3. The rules in the rule set, expanded in order. With the limit on routes, only towards this
+    ///    machine's own addresses and the devices.
     ///
     /// All other new connections are rejected (ADR 0023), including those from the Edge address to prefixes
     /// advertised by this machine, and those this machine opens to one of `devices`.
@@ -257,9 +268,11 @@ impl AccessRules {
         own: &NodeId,
         members: &BTreeMap<NodeId, Member>,
         devices: Vec<IpPrefix>,
+        limits: &Limits,
     ) -> Result<FilterSpec, AccessError> {
         let mut rules = Vec::new();
-        let own_addrs = members.get(own).map(|m| mesh_addrs(&m.addresses));
+        let me = members.get(own);
+        let own_addrs = me.map(|m| mesh_addrs(&m.addresses));
         if let Some(own_addrs) = own_addrs {
             for member in members.values().filter(|m| &m.node_id != own) {
                 for (from, to) in mesh_addrs(&member.addresses).into_iter().zip(own_addrs) {
@@ -278,10 +291,36 @@ impl AccessRules {
                 }
             }
         }
+        if limits.all {
+            rules.push(FilterRule {
+                matches: vec![Match::Arriving],
+                accept: false,
+            });
+        }
+        rules.extend(limits.ports.iter().map(|port| FilterRule {
+            matches: vec![Match::Arriving, Match::Port(*port)],
+            accept: false,
+        }));
+        // Where a rule leads when this machine forwards nothing
+        let reachable: Option<Vec<IpPrefix>> = limits.routes.then(|| {
+            me.iter()
+                .flat_map(|m| crate::members::addresses(m))
+                .map(IpPrefix::host)
+                .chain(devices.iter().copied())
+                .collect()
+        });
         for rule in self.applied.iter().flat_map(|a| &a.rules.rules) {
             let accept = rule.action == RuleAction::Allow;
+            let to: Vec<IpPrefix> = match &reachable {
+                None => rule.to.clone(),
+                Some(hosts) => hosts
+                    .iter()
+                    .filter(|host| rule.to.iter().any(|t| t.overlaps(host)))
+                    .copied()
+                    .collect(),
+            };
             for from in &rule.from {
-                for to in rule.to.iter().filter(|t| t.is_ipv4() == from.is_ipv4()) {
+                for to in to.iter().filter(|t| t.is_ipv4() == from.is_ipv4()) {
                     let base = [Match::Source(*from), Match::Destination(*to)];
                     if rule.ports.is_empty() {
                         rules.push(FilterRule {
@@ -428,7 +467,7 @@ mod tests {
         access.apply(&validated(d), &mut VecSink::default());
         let device = vec![p("100.88.0.9/32"), p("fd00:88::9/128")];
         let spec = access
-            .filter(&node_id(2), &members, device.clone())
+            .filter(&node_id(2), &members, device.clone(), &Limits::default())
             .expect("filter");
         assert_eq!(spec.devices, device);
         let chosen: Vec<_> = spec.to_devices().map(|r| r.matches.clone()).collect();
@@ -442,7 +481,7 @@ mod tests {
         assert_eq!(chosen, want);
         // Without devices nothing is decided on the way out
         let spec = access
-            .filter(&node_id(2), &members, vec![])
+            .filter(&node_id(2), &members, vec![], &Limits::default())
             .expect("filter");
         assert_eq!(spec.to_devices().count(), 0);
     }
@@ -474,7 +513,7 @@ mod tests {
         )));
         access.apply(&validated(d), &mut VecSink::default());
         let spec = access
-            .filter(&node_id(2), &members, vec![])
+            .filter(&node_id(2), &members, vec![], &Limits::default())
             .expect("filter");
         let r = &spec.rules;
         // In-tunnel probes of members 1 and 3 (one each for IPv4 and IPv6) come first; after them only the rule
@@ -514,6 +553,74 @@ mod tests {
         );
     }
 
+    /// The limits set on the machine come before every signed rule and leave the mesh's own probes and
+    /// what the machine opens to a device alone (ADR 0037)
+    #[test]
+    fn limits_come_before_the_rule_set() {
+        let mesh = Mesh::new(&[1, 2, 3]);
+        let members = members(&mesh);
+        let mut access = AccessRules::default();
+        let mut d = mesh.desired(
+            2,
+            vec![
+                mesh.edge_material(1, 1),
+                mesh.material(2, 1),
+                mesh.material(3, 1),
+            ],
+        );
+        // A stolen key signs everything open, this machine's LAN included
+        d.access_rules = Some(mesh.sign(&rule_set(
+            1,
+            vec![AccessRule {
+                action: RuleAction::Allow,
+                from: vec![p("0.0.0.0/0")],
+                to: vec![p("0.0.0.0/0")],
+                ports: vec![],
+            }],
+        )));
+        access.apply(&validated(d), &mut VecSink::default());
+        let device = vec![p("100.88.0.9/32")];
+        let with = |limits: Limits| {
+            access
+                .filter(&node_id(2), &members, device.clone(), &limits)
+                .expect("filter")
+        };
+        let ssh: PortRange = "22/tcp".parse().expect("port");
+
+        let spec = with(Limits {
+            ports: vec![ssh],
+            ..Limits::default()
+        });
+        assert!(spec.rules[..4].iter().all(|r| r.accept), "the probes");
+        let refused = FilterRule {
+            matches: vec![Match::Arriving, Match::Port(ssh)],
+            accept: false,
+        };
+        assert_eq!(spec.rules[4], refused);
+        assert!(spec.rules[5].accept, "the signed rule comes after");
+        assert!(!spec.to_devices().any(|r| *r == refused));
+
+        let spec = with(Limits::everything());
+        assert_eq!(
+            spec.rules[4],
+            FilterRule {
+                matches: vec![Match::Arriving],
+                accept: false,
+            }
+        );
+
+        // Nothing but this machine and the devices is left of the signed rule
+        let spec = with(Limits {
+            routes: true,
+            ..Limits::default()
+        });
+        let to: Vec<Match> = spec.rules[4..].iter().map(|r| r.matches[1]).collect();
+        assert_eq!(
+            to,
+            ["100.88.0.2/32", "100.88.0.9/32"].map(|a| Match::Destination(p(a)))
+        );
+    }
+
     #[test]
     fn too_many_rules_fail_closed() {
         let mesh = Mesh::new(&[1, 2]);
@@ -538,7 +645,7 @@ mod tests {
             set.members().clone()
         };
         assert_eq!(
-            access.filter(&node_id(2), &members, vec![]),
+            access.filter(&node_id(2), &members, vec![], &Limits::default()),
             Err(AccessError::TooManyRules)
         );
     }

@@ -80,6 +80,11 @@ impl Routes {
         self.applied.get(node).map(|a| a.version)
     }
 
+    /// The key that signed the prefixes a member advertises.
+    pub fn signer(&self, node: &NodeId) -> Option<&Signer> {
+        self.applied.get(node).map(|a| &a.signer)
+    }
+
     /// Applies the advertisements in the desired state; `members` are the admitted members.
     pub fn apply(
         &mut self,

@@ -4,6 +4,14 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- `sudo nett trust` lists what a machine has accepted: the trust anchors, members, access rules,
+  routes, devices and revocations, each with the key that signed it. It reads the machine's own trust
+  store, verifies every signature again and asks neither the Hub nor the nett service.
+- `sudo nett block` refuses new connections from the mesh on the machine it runs on, whatever the
+  signed access rules allow: on ports (`22/tcp`), to the networks behind the machine (`routes`) or
+  all of them (`all`). Neither the Hub nor a signature lifts it, only `sudo nett unblock` there.
+  `nett status` and `nett site status` show it. The limits are in `limits.json` in nett's directory,
+  which exists only once there are some, and `sudo nett leave` deletes it (ADR 0037).
 - After `nett-hub restore`, the next `nett site` command lists what was signed since the backup and
   pushes it back to the Hub once you confirm, also when the command only shows the site, as
   `nett site status` does. Up to 0.17 only the next change brought it back, and until then the Hub
