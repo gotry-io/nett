@@ -248,16 +248,20 @@ impl std::fmt::Display for SiteChanged {
 
 impl std::error::Error for SiteChanged {}
 
+/// The site of a Hub restored from a backup that this computer's copy is ahead of.
+#[derive(Debug)]
+pub struct Behind {
+    pub state: State,
+    pub revision: u64,
+}
+
 /// Brings this computer's copy of the site up to the one the Hub holds (design/hub.md section 4),
 /// taking only a site signed by a key in trust anchors that follow from the ones the copy holds.
-/// A Hub restored from a backup behind the copy keeps the copy; a Hub without a signed site (from a
-/// release before signatures, or none yet) gets the copy as its next push, revision 1.
-pub fn fetch_site(hub: &SiteHub, site: &SiteDir) -> anyhow::Result<()> {
-    let (bytes, signature) = site.load_copy()?;
-    let copy = State::from_json(&bytes)?;
-    let copy_revision = site.copy_revision()?;
-    let reply: SiteResponse = match request(&hub.target(), "GET", SITE_PATH, Some(&hub.token), None)
-    {
+/// A Hub restored from a backup behind the copy keeps the copy, and is returned; a Hub without a
+/// signed site (from a release before signatures, or none yet) gets the copy as its next push,
+/// revision 1.
+pub fn fetch_site(hub: &SiteHub, site: &SiteDir) -> anyhow::Result<Option<Behind>> {
+    let reply = match request(&hub.target(), "GET", SITE_PATH, Some(&hub.token), None) {
         Ok(reply) => reply,
         // A Hub of the release before signatures has no site to give
         Err(e) if status_of(&e) == Some(405) => SiteResponse {
@@ -268,16 +272,19 @@ pub fn fetch_site(hub: &SiteHub, site: &SiteDir) -> anyhow::Result<()> {
         },
         Err(e) => return Err(e),
     };
+    take_site(site, reply)
+}
+
+fn take_site(site: &SiteDir, reply: SiteResponse) -> anyhow::Result<Option<Behind>> {
+    let (bytes, signature) = site.load_copy()?;
+    let copy_revision = site.copy_revision()?;
     let (Some(text), Some(theirs)) = (reply.state, reply.signature) else {
         if signature.is_some() {
             site.save_copy(&bytes, None)?;
         }
-        return Ok(());
+        return Ok(None);
     };
-    if reply.restored && copy_revision > reply.revision {
-        return Ok(());
-    }
-    if reply.revision < copy_revision {
+    if reply.revision < copy_revision && !reply.restored {
         bail!(
             "the Hub holds revision {} of the site, behind the copy here at revision \
              {copy_revision}; a Hub rebuilt from a backup is restored with `nett-hub restore`, \
@@ -286,7 +293,7 @@ pub fn fetch_site(hub: &SiteHub, site: &SiteDir) -> anyhow::Result<()> {
         );
     }
     if reply.revision == copy_revision && text.as_bytes() == bytes {
-        return Ok(());
+        return Ok(None);
     }
     let theirs: SignedPayload =
         serde_json::from_value(theirs).context("the Hub's site signature is not valid")?;
@@ -297,9 +304,16 @@ pub fn fetch_site(hub: &SiteHub, site: &SiteDir) -> anyhow::Result<()> {
         verified.revision,
         reply.revision
     );
+    if verified.revision < copy_revision {
+        return Ok(Some(Behind {
+            state: verified.state,
+            revision: verified.revision,
+        }));
+    }
+    let copy = State::from_json(&bytes)?;
     pushed::follows(&copy.trust_anchors, &verified.state).context("the site from the Hub")?;
     site.save_copy(text.as_bytes(), Some(&theirs))?;
-    Ok(())
+    Ok(None)
 }
 
 /// The HTTP status of a failed Hub request.
@@ -1498,6 +1512,54 @@ mod tests {
                  answers c"
             )
         );
+    }
+
+    /// What the Hub holds decides what happens to this computer's copy: a site ahead of the copy
+    /// replaces it, a Hub restored from a backup keeps it and is told what it lacks, and a Hub that
+    /// went back by itself is an error (design/hub.md sections 4 and 8.2).
+    #[test]
+    fn a_restored_hub_behind_the_copy_is_reported_and_keeps_it() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let dir = tmp.path().join("site");
+        SiteDir::init(&dir, "https://nett.invalid").expect("init");
+        let site = SiteDir::open(&dir).expect("open");
+        let key = site.recovery().expect("recovery");
+        let signed = |revision: u64| {
+            let mut state = site.load().expect("load");
+            state.next_rule = u32::try_from(revision).expect("small");
+            let bytes = site_bytes(&state).expect("bytes");
+            let signature = pushed::sign(&bytes, revision, &key).expect("signed");
+            (bytes, signature)
+        };
+        let reply = |revision: u64, restored: bool| {
+            let (bytes, signature) = signed(revision);
+            SiteResponse {
+                state: Some(String::from_utf8(bytes).expect("UTF-8")),
+                signature: Some(serde_json::to_value(signature).expect("json")),
+                revision,
+                restored,
+            }
+        };
+        let copy = || site.copy_revision().expect("copy");
+        let (bytes, signature) = signed(4);
+        site.save_copy(&bytes, Some(&signature)).expect("copy");
+
+        let behind = take_site(&site, reply(2, true))
+            .expect("restored")
+            .expect("behind");
+        assert_eq!((behind.revision, copy()), (2, 4));
+        let error = take_site(&site, reply(2, false)).expect_err("went back");
+        assert!(
+            error.to_string().contains("behind the copy here"),
+            "{error}"
+        );
+        assert_eq!(copy(), 4);
+        // Once the Hub holds the copy or more, restored or not, there is nothing to bring back
+        for (revision, restored) in [(4, true), (5, true), (6, false)] {
+            let behind = take_site(&site, reply(revision, restored)).expect("taken");
+            assert!(behind.is_none());
+            assert_eq!(copy(), revision);
+        }
     }
 
     #[test]

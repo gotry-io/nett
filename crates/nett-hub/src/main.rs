@@ -259,7 +259,7 @@ async fn restore(data: &Path, file: &Path) -> anyhow::Result<()> {
     outln!(
         "Restored the Hub for {url} from a backup made at {}: {machines} machines, generation {generation}.
          Start `nett-hub serve --data {}` and point {url} at this host; the machines connect on their own.
-         Then run any `nett site` command on a computer that signs the site: it pushes what changed since the backup.",
+         Then run `nett site status` on the computer that made the latest change to the site: it lists what changed since the backup and pushes it back once you confirm.",
         nett_trust::encoding::Timestamp::from_unix_seconds(bundle.made_at),
         data.display()
     );

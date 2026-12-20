@@ -4,6 +4,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- After `nett-hub restore`, the next `nett site` command lists what was signed since the backup and
+  pushes it back to the Hub once you confirm, also when the command only shows the site, as
+  `nett site status` does. Up to 0.17 only the next change brought it back, and until then the Hub
+  stayed at the backup without a word. Run it first on the computer that made the latest change.
 - `nett doctor` and `nett status` report that nett-relay has not asked for its ports only on a relay
   that serves TLS. On a relay with UDP only, which has no nett-relay, `nett doctor` reported a
   problem where there was none.

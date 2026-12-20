@@ -616,6 +616,16 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         kept.exists(),
         format!("{} keeps {}", lab_nodes[0].name, kept.display()),
     );
+    // A change made after the backup: a member takes the next one only when it connects again or 6
+    // hours later, and the copy used here cannot be replaced meanwhile
+    let older = out.join("older-backup.enc");
+    std::fs::copy(&kept, &older)?;
+    let since = h.site_cmd(&["allow", &b.name, &a.name, "82/tcp", "--yes"]);
+    report.check(
+        "rebuild:changed-since-the-backup",
+        since.is_ok(),
+        since.unwrap_or_else(|e| format!("{e:#}")),
+    );
     h.stop_hub();
     let lost = out.join("hub-lost");
     std::fs::remove_dir_all(&lost).ok();
@@ -632,7 +642,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
             "restore".as_ref(),
             "--data".as_ref(),
             h.hub_dir.as_os_str(),
-            kept.as_os_str(),
+            older.as_os_str(),
         ],
         Some(&key_line),
         Duration::from_secs(30),
@@ -647,7 +657,42 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
             .map_or_else(|e| format!("{e:#}"), Clone::clone),
     );
     h.start_hub()?;
-    let pushed = h.site_cmd(&["allow", &b.name, &a.name, "82/tcp", "--yes"]);
+    // The computer that signs the site holds a later copy than the backup. A command that only shows
+    // the site says so; it pushes the copy back once that is confirmed, and then the Hub is no longer
+    // behind
+    let behind = |out: &anyhow::Result<String>| {
+        out.as_ref()
+            .is_ok_and(|o| o.contains("restored from a backup"))
+    };
+    let shown = |out: anyhow::Result<String>| out.unwrap_or_else(|e| format!("{e:#}"));
+    let unasked = [h.site_cmd(&["status"]), h.site_cmd(&["status"])];
+    report.check(
+        "rebuild:behind-and-unasked",
+        unasked.iter().all(&behind),
+        unasked.map(&shown).join("\n"),
+    );
+    let confirmed = h.site_cmd(&["status", "--yes"]);
+    report.check(
+        "rebuild:copy-pushed",
+        behind(&confirmed) && confirmed.as_ref().is_ok_and(|o| o.contains("82/tcp")),
+        shown(confirmed),
+    );
+    let after = h.site_cmd(&["status"]);
+    report.check(
+        "rebuild:no-longer-behind",
+        after.is_ok() && !behind(&after),
+        shown(after),
+    );
+    let current = h.wait_acked("applied", RECONNECT);
+    report.check(
+        "rebuild:members-on-the-copy",
+        current.is_ok(),
+        current.as_ref().map_or_else(
+            |e| format!("{e:#}"),
+            |s| format!("generation {}", s.generation),
+        ),
+    );
+    let pushed = h.site_cmd(&["allow", &b.name, &a.name, "83/tcp", "--yes"]);
     report.record("rebuild:push", pushed.unwrap_or_else(|e| format!("{e:#}")));
     let current = h.wait_acked("applied", RECONNECT);
     report.check(

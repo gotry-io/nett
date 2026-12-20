@@ -354,7 +354,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: machine-readable output stays machine-readable; an error names what was being done and the likely cause; a diagnostic tests the component itself, not a proxy for it; output shows what the reader needs at that point (architecture.md section 14.3).
 
-**Breaks when** a report goes to standard output beside JSON; a write to a reader that has gone panics; an error is wrapped as a generic one; a check asks a different component than the one it judges; output repeats what was needed only once.
+**Breaks when** a report goes to standard output beside JSON; a write to a reader that has gone panics; an error is wrapped as a generic one; a check asks a different component than the one it judges; a message names a next step that does not do what it says; output repeats what was needed only once.
 
 **Where it holds**
 
@@ -362,6 +362,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett doctor` asks the DNS responder for this machine's own name and tells apart the ways a resolver can bypass it (names-and-diagnostics.md section 6);
 - `nett doctor` judges ufw's rules only when it can read them, which only root does, and names ufw dropping a reverse proxy in a container on its way to nett-relay unless an established connection shows the proxy gets through (names-and-diagnostics.md section 6);
 - `nett doctor` and the Hub choose the highest failed upgrade by its numeric version, including across 0.9 and 0.10;
+- The command `nett-hub restore` gives as the next step does what it says: `nett site status`, like every `nett site` command, says that the restored Hub is behind this computer's copy, lists what it lacks and pushes it back once confirmed, rather than showing the copy as if the Hub had it (hub.md section 8.2);
 - A download over the upgrade limit names the URL and the limit;
 - `sudo nett install` prints the machine's keys only while it has no desired state;
 - A data plane failure stays listed while its retries fail, also after the 5 minutes a single failure is listed, and goes once a retry succeeds (status.md section 6);
@@ -381,6 +382,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 **Guards**
 
 - `nett-cli:doctor_reports_the_highest_failed_upgrade_by_version`
+- `nett-cli:a_restored_hub_behind_the_copy_is_reported_and_keeps_it`
+- `lab:hub` (a Hub restored from a backup older than the last change gets that change back from a command that only shows the site)
 - `nett-cli:a_responder_that_does_not_answer_its_own_name_is_a_problem`
 - `nett-cli:a_resolv_conf_past_systemd_resolved_is_named`
 - `nett-cli:ufw_rules_this_user_cannot_read_are_not_judged`

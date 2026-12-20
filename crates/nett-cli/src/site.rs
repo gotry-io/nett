@@ -200,7 +200,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     if !matches!(words.as_slice(), ["init"] | ["link", _] | ["signer", "key"])
         && let Some(hub) = SiteHub::load(&dir)?
     {
-        sync(&dir, &hub, json)?;
+        sync(&SiteDir::open(&dir)?, &hub, json, yes)?;
     }
     let recovery = recovery.as_deref();
     let change: Change = match words.as_slice() {
@@ -807,11 +807,7 @@ fn aliases(dir: &Path, json: bool) -> anyhow::Result<()> {
 /// a new version (narrowing), and learned public addresses are recorded. These are only recording
 /// and narrowing, so no confirmation is needed. Skipped when the Hub is away: commands that read
 /// the site read this computer's copy, and a change reports that it needs the Hub.
-fn sync(dir: &Path, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
-    sync_with(&SiteDir::open(dir)?, hub, json)
-}
-
-fn sync_with(site: &SiteDir, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
+fn sync(site: &SiteDir, hub: &SiteHub, json: bool, yes: bool) -> anyhow::Result<()> {
     // With --json the report goes to standard error, so that standard output stays JSON
     let say = |line: String| {
         if json {
@@ -821,7 +817,14 @@ fn sync_with(site: &SiteDir, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
         }
     };
     match crate::hub::fetch_site(hub, site) {
-        Ok(()) => {}
+        Ok(None) => {}
+        // Recording the Hub's events pushes the copy they are recorded in: it waits until the copy
+        // has been pushed
+        Ok(Some(behind)) => {
+            if !push_back(site, hub, &behind, json, yes, &say)? {
+                return Ok(());
+            }
+        }
         Err(e) if crate::hub::hub_failed(&e) => return Ok(()),
         Err(e) => return Err(e),
     }
@@ -862,6 +865,53 @@ fn sync_with(site: &SiteDir, hub: &SiteHub, json: bool) -> anyhow::Result<()> {
     }
     say(String::new());
     Ok(())
+}
+
+/// A Hub restored from a backup lacks what was signed since (design/hub.md section 8.2): lists what
+/// this computer's copy brings back and pushes it once confirmed. It asks because the restored Hub
+/// takes one copy only, which has to be the latest of those the signing computers hold. A command
+/// that cannot ask says so and goes on with the copy. Returns whether the Hub took it.
+fn push_back(
+    site: &SiteDir,
+    hub: &SiteHub,
+    behind: &crate::hub::Behind,
+    json: bool,
+    yes: bool,
+    say: &impl Fn(String),
+) -> anyhow::Result<bool> {
+    let copy = site.load()?;
+    say(format!(
+        "The Hub was restored from a backup with revision {} of the site; the copy here is revision \
+         {}. Since the backup:",
+        behind.revision,
+        site.copy_revision()?
+    ));
+    for line in describe(&behind.state, &copy) {
+        say(format!("  {line}"));
+    }
+    if copy.trust_anchors.signers.len() > 1 {
+        say(
+            "Several computers sign this site, and the Hub takes the copy of one: push from the \
+             computer that made the latest change."
+                .to_owned(),
+        );
+    }
+    if !yes && (json || !std::io::stdin().is_terminal()) {
+        say(
+            "Nothing was pushed: run `nett site status` in a terminal, or with --yes, to push it \
+             back.\n"
+                .to_owned(),
+        );
+        return Ok(false);
+    }
+    let key = site.key(&copy.trust_anchors)?;
+    confirm(yes, "Push it back to the Hub?")?;
+    let pushed = crate::hub::push(hub, site, &copy, &key);
+    say(match &pushed {
+        Ok(_) => "Pushed.\n".to_owned(),
+        Err(e) => format!("(pushing this to the Hub failed: {e:#})\n"),
+    });
+    Ok(pushed.is_ok())
 }
 
 /// The site state with the Hub's events recorded, and what they were; `None` when the site already
@@ -1016,7 +1066,7 @@ pub(crate) fn modify(
                 outln!(
                     "Another computer changed the site meanwhile; starting again from the Hub's."
                 );
-                sync_with(&site, hub, false)?;
+                sync(&site, hub, false, yes)?;
             }
             other => return other,
         }
