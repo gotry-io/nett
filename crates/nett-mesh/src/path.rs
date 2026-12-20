@@ -917,8 +917,8 @@ impl PeerPaths {
     /// paths stay after the configured ones, and the pair stays on the path it uses, with the tunnel's
     /// state, when that path remains. Starting over would move it to where a new pair starts, while the
     /// other end of a two-ended pair stays where both were: the tunnel breaks until they meet again.
-    /// When the path in use is gone, the pair starts over as a new one. A two-ended switchover that was
-    /// waiting for its confirmation is dropped with the caller's proposal.
+    /// When the path in use is gone, the pair starts over as a new one. The choice of a better path
+    /// is free again unless the caller holds it for a switchover that goes on.
     ///
     /// A choice that changed moves the pair by the rules of section 8.2, not at once.
     pub fn reconfigured(

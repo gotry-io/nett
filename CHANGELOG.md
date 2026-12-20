@@ -34,7 +34,8 @@ then take it from the website with the install script and `sudo nett install`.
   system gave up on it, about a quarter of an hour later, and a machine with no other path was cut off
   for that long. The machine that connects needs this release for it.
 - Two machines behind NAT that move to another relay together are connected again at once. Up to
-  0.17.1 it could take seconds when both also kept a TLS connection to that relay.
+  0.17.1 it could take seconds when both also kept a TLS connection to that relay, and one of the two
+  could stay behind when the Hub sent it a new configuration in the same moment.
 
 ## [0.17.1] - 2026-12-20
 

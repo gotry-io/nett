@@ -220,6 +220,32 @@ struct Together {
     hub_wait: Option<Instant>,
 }
 
+impl Together {
+    /// The same switchover for a changed candidate list (design/mesh.md section 8.4), in which
+    /// `moved` finds a candidate again: what the two ends have proposed or confirmed goes on while
+    /// its target remains, for the other end carries out its half. A recovery goes on while the pair
+    /// stays on its path (`stays`); a pair that starts over begins without one.
+    fn reconfigured(&self, stays: bool, moved: impl Fn(usize) -> Option<usize>) -> Self {
+        Self {
+            proposal: self.proposal.as_ref().and_then(|p| {
+                let index = moved(p.index)?;
+                Some(Proposal { index, ..p.clone() })
+            }),
+            accepted_round: self.accepted_round,
+            accepted: self
+                .accepted
+                .and_then(|(index, due)| Some((moved(index)?, due))),
+            rotation: self.rotation.clone().filter(|_| stays),
+            hub_wait: self.hub_wait.filter(|_| stays),
+        }
+    }
+
+    /// The choice of a better path waits while the two ends are settling one.
+    fn holds(&self) -> bool {
+        self.proposal.is_some() || self.rotation.is_some() || self.hub_wait.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Proposal {
     round: u32,
@@ -614,7 +640,16 @@ impl Prober {
             }
             let together = match before {
                 Some((prev, _)) if unchanged => prev.together.clone(),
-                _ => role.and_then(|r| r.together().then(Together::default)),
+                Some((prev, was)) => prev.together.as_ref().map(|t| {
+                    let stays = paths
+                        .as_ref()
+                        .is_some_and(|now| now.current().endpoint() == was.current().endpoint());
+                    t.reconfigured(stays, |index| {
+                        let target = prev.routes.get(index)?;
+                        routes.iter().position(|r| r == target)
+                    })
+                }),
+                None => role.and_then(|r| r.together().then(Together::default)),
             };
             let punch = match before {
                 Some((prev, _)) if punch_wanted => prev
@@ -630,6 +665,9 @@ impl Prober {
                 p.set_blocked(&self.blocked);
                 if fresh {
                     p.start_unblocked();
+                }
+                if !unchanged && together.as_ref().is_some_and(Together::holds) {
+                    p.set_hold(true);
                 }
             }
             let mut keying = previous
@@ -2742,24 +2780,42 @@ mod tests {
 
         /// A new desired state for B: its candidates to A are now `candidates`.
         fn reconfigure_b(&mut self, candidates: Vec<Candidate>) {
-            self.b.paths = [(
-                node_id(1),
+            self.b.paths = Self::paths_to(1, candidates);
+            self.b.configure(&self.members);
+        }
+
+        /// The same for A, toward B.
+        fn reconfigure_a(&mut self, candidates: Vec<Candidate>) {
+            self.a.paths = Self::paths_to(2, candidates);
+            self.a.configure(&self.members);
+        }
+
+        fn paths_to(peer: u8, candidates: Vec<Candidate>) -> BTreeMap<NodeId, PeerPathConfig> {
+            [(
+                node_id(peer),
                 PeerPathConfig {
                     reachability: Reachability::DialOnly,
                     candidates,
                     choice: None,
                 },
             )]
-            .into();
-            self.b.configure(&self.members);
+            .into()
         }
 
         /// B's candidate through relay `i`, as configured at the start.
         fn b_relay(&self, i: usize) -> Candidate {
+            self.relay_candidate(i, TOKEN_B)
+        }
+
+        fn a_relay(&self, i: usize) -> Candidate {
+            self.relay_candidate(i, TOKEN_A)
+        }
+
+        fn relay_candidate(&self, i: usize, token: [u8; 32]) -> Candidate {
             Candidate::Relay {
                 relay: node_id(9 + u8::try_from(i).expect("small")),
                 endpoint: self.relays[i],
-                token: ProbeToken(TOKEN_B),
+                token: ProbeToken(token),
             }
         }
 
@@ -3708,6 +3764,75 @@ mod tests {
             .filter(|(_, _, s)| s.reason == SwitchReason::Rotation)
             .collect();
         assert!(rotations.is_empty(), "{rotations:?}");
+    }
+
+    /// B has confirmed a switch and carries it out a moment later; a new desired state that changes
+    /// its candidates arrives in between, as when the relay they move to has just come back. A has
+    /// switched on the confirmation, so B still does.
+    #[test]
+    fn a_confirmed_switch_survives_a_new_desired_state() {
+        let mut pair = Pair::new();
+        pair.run(Duration::from_secs(10));
+        let (start, _) = pair.endpoints();
+        let current = pair
+            .relays
+            .iter()
+            .position(|r| Some(*r) == start)
+            .expect("on a relay");
+        pair.lossy = Some((current, 2));
+        let accepted = |pair: &Pair| {
+            pair.b.prober.peers[&pair.a.id]
+                .together
+                .as_ref()
+                .is_some_and(|t| t.accepted.is_some())
+        };
+        let until = pair.now + Duration::from_secs(20);
+        while !accepted(&pair) && pair.now < until {
+            pair.run(Duration::from_millis(100));
+        }
+        assert!(accepted(&pair), "{:?}", pair.switches);
+        pair.lossy = None;
+        // The new list has them in another order
+        let lan = Candidate::Lan {
+            endpoint: addr("192.168.1.20:41820"),
+        };
+        pair.reconfigure_b(vec![lan, pair.b_relay(0), pair.b_relay(1)]);
+        pair.run(Duration::from_secs(2));
+        let (a, b) = pair.endpoints();
+        assert_ne!(a, start, "{:?}", pair.switches);
+        assert_eq!(a, b, "{:?}", pair.switches);
+    }
+
+    /// A's proposal is on its way through the Hub when a new desired state changes A's candidates. B
+    /// confirms it and moves, so A takes the confirmation and moves too, at the first proposal.
+    #[test]
+    fn a_proposal_survives_a_new_desired_state() {
+        let mut pair = Pair::new();
+        pair.hub = true;
+        pair.hub_delay = Duration::from_millis(400);
+        pair.a.prober.set_hub(true);
+        pair.b.prober.set_hub(true);
+        pair.run(Duration::from_secs(10));
+        let (start, _) = pair.endpoints();
+        let failed = pair
+            .relays
+            .iter()
+            .position(|r| Some(*r) == start)
+            .expect("on a relay");
+        pair.relay_up[failed] = false;
+        let down = pair.now;
+        while pair.hub_queue.is_empty() && pair.now < down + Duration::from_secs(10) {
+            pair.run(Duration::from_millis(100));
+        }
+        assert!(!pair.hub_queue.is_empty(), "A proposes through the Hub");
+        let lan = Candidate::Lan {
+            endpoint: addr("192.168.1.30:41820"),
+        };
+        pair.reconfigure_a(vec![lan, pair.a_relay(1), pair.a_relay(0)]);
+        pair.run(Duration::from_secs(1));
+        let (a, b) = pair.endpoints();
+        assert_ne!(b, start, "B moved: {:?}", pair.switches);
+        assert_eq!(a, b, "{:?}", pair.switches);
     }
 
     /// A blocked endpoint's record lasts while a plain UDP candidate leads to it and ends once none
