@@ -752,6 +752,11 @@ mod tests {
         let addr = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .expect("free port");
+        // A program another test is starting holds a copy of the listener until it runs its own
+        // image, and would take the connection: nobody listens once one is refused
+        while TcpStream::connect(addr).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let receiver = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(2500));
             let listener = TcpListener::bind(addr).expect("binding the receiver");
