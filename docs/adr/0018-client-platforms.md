@@ -27,7 +27,7 @@ The user decided: the macOS native member is completed in M1; the phone app and 
 
 - Laptops and phones are the end devices personal users use most;
 - The macOS native member shares userspace WireGuard with DSM, and what is added is mainly utun, routes and DNS, so the work is manageable;
-- The standard WireGuard configuration carries everything any client needs (keys, addresses, the gateway's endpoint and `AllowedIPs`), and is the one format every WireGuard implementation reads; an open-source project names no particular client;
+- The standard WireGuard configuration carries everything any client needs (keys, addresses, the relay's endpoint and `AllowedIPs`), and is the one format every WireGuard implementation reads; an open-source project names no particular client;
 - The apps and Windows are a lot of work, and putting them in M1 would delay the first usable version too long; with a platform-independent core library from the start, nothing needs to be rewritten later.
 
 ## Alternatives considered
@@ -40,4 +40,4 @@ The user decided: the macOS native member is completed in M1; the phone app and 
 
 - The choice of userspace WireGuard covers DSM, old-kernel Linux and macOS at the same time (design/userspace.md section 3);
 - macOS gains a backend for utun, routes and DNS; laptop sleep, wake and frequent network changes are included in testing; the resource budget applies equally to the nett daemon on macOS;
-- Until the phone app is done, the Web console still handles all viewing, management, approval and signing.
+- Until the phone app is done, viewing, management, approval and signing happen with the command line on the user's computer (ADR 0024).

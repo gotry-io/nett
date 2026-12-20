@@ -7,12 +7,12 @@ This document is the overall design of nett: what runs on each machine, how the 
 ```
 ┌──────────────────────── The user's computer ─────────────────────┐
 │ nett site: maintains the site; computes, displays and signs      │
-│ locally (recovery key)                                           │
+│ locally (this computer's key or the recovery key)                │
 └───────────────┬──────────────────────────────────────────────────┘
                 │ HTTPS: REST/JSON
 ┌───────────────▼─────────────────── Hub host ─────────────────────┐
 │ Reverse proxy (Caddy by default): the Hub's HTTPS; hands off to  │
-│   nett-relay by SNI                                              │
+│   nett-relay by host                                             │
 │ nett-hub: public API · authentication · desired state · audit    │
 │           SQLite · node gateway                                  │
 │ nett-relay: the relay's public TCP entry (low privilege)         │
@@ -48,7 +48,7 @@ The ingress plane depends on the mesh data plane. The control plane can use the 
 | **The mesh** (in the nett daemon) | WireGuard configuration, path layer (measurement, path selection, switchover), DNS, access rules and address translation, admission material verification, the TLS transport (ciphertext only); keeps working while nett-node is stopped (ADR 0013) | Connecting to the Hub; executing external commands | The daemon's: `CAP_NET_ADMIN` and `CAP_NET_RAW` for WireGuard, nftables and probing on the WireGuard port (ADR 0021), `CAP_NET_BIND_SERVICE` for DNS on the mesh address | Only the WireGuard port: answers only authenticated probes and, like the kernel implementation, does not respond to unauthenticated packets |
 | **nett-relay** | The relay's public TCP entry: terminates the TLS transport and hands its messages to the relay in the nett daemon over the loopback address (ADR 0032) | Decrypting mesh traffic; holding a mesh private key; any management function | Low | Yes (TCP) |
 | **Edge** | A reverse proxy the user runs on the ingress node (any implementation): terminates TLS and forwards requests to services through the mesh by domain name; nett does not generate or manage its configuration (section 8) | Any management function | Low | Yes |
-| **Signing tool** (`nett site`) | Maintains the site on the user's own computer; computes, displays and signs changes that raise privileges (design/site.md) | Running as a daemon; connecting to nodes directly | Holds the recovery key | No |
+| **Signing tool** (`nett site`) | Maintains the site on the user's own computer; computes, displays and signs changes that raise privileges (design/site.md) | Running as a daemon; connecting to nodes directly | Holds this computer's signing key or the recovery key | No |
 
 **Three principles**
 
@@ -69,15 +69,14 @@ nett-node is the control agent. It only handles enrollment, connecting to the Hu
 
 ### Module switches
 
-**Effective = not forbidden locally ∩ node capabilities ∩ signed policy**
+**Effective = node capabilities ∩ signed policy**
 
 | Layer | Decided by | Effect |
 |---|---|---|
-| Local hard prohibition | Node administrator | An optional absolute upper bound that a signed policy cannot exceed |
 | Node capabilities | Automatically detected by the node | When kernel modules, root permission and the like are missing, the corresponding module is unavailable or an alternative implementation is used |
 | Signed policy | Issued by the Hub | Lowering privileges can be issued directly; **raising privileges requires the user's signature**; the version number only increases |
 
-The mesh module and the following roles can be switched. Roles are written in the signed node policy (`node.set_roles`, requires a signature):
+The mesh module and the following roles can be switched. `subnet_router` and `edge` are written in the signed node policy (`node.set_roles`, requires a signature); being a relay is not signed, since a relay sees only ciphertext (design/site.md section 4.1):
 
 | Switch | Effect | Typically enabled on |
 |---|---|---|
@@ -88,17 +87,17 @@ The mesh module and the following roles can be switched. Roles are written in th
 
 ### Zero configuration
 
-A node stores only **identity and permissions** locally; everything else comes from the Hub or local detection: the Hub endpoint list (at enrollment only one public address is needed, the Hub pushes the rest, and the node probes them concurrently and picks the best), network reachability (`public` / `dial-only`), LAN addresses, mesh address, and so on. The mesh private key is generated on the machine and never leaves the node.
+A node stores only **identity and permissions** locally; everything else comes from the Hub or local detection: the Hub's address (one public address, in the enrollment token), LAN addresses, mesh address, and so on. The mesh private key is generated on the machine and never leaves the node.
 
 ```bash
-curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- install <token>
+curl -fsSL https://nett.gotry.io/install.sh | sh && sudo nett install <token>
 ```
 
 ## 4. Hub
 
 - **Public API**: REST + JSON, resource-oriented; OpenAPI 3.1 generated from code; the command line, scripts, and later the web console and mobile clients all use the same API;
 - **node gateway**: WebSocket + Protobuf;
-- **Mesh control**: allocates addresses, distributes public keys and candidate paths, maintains the relay list and the link quality matrix;
+- **Mesh control**: allocates addresses, distributes public keys and candidate paths, maintains the relay list;
 - **Storage**: SQLite (WAL);
 - **HTTPS**: the Hub sits behind a reverse proxy on the same machine, run with Caddy by default through Compose (ADR 0009, design/hub.md section 8). When the Hub host also relays, the same proxy hands the relay's domain off to nett-relay on port 443 (design/mesh.md section 5.3); `nett-hub init` prints the Hub's configuration snippet and `nett site relay --domain` the relay's. This reverse proxy can also be the user's Edge, but nett only provides the two snippets for the Hub and nett-relay.
 
@@ -108,8 +107,8 @@ curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- install <token>
 
 | Identity | Authentication |
 |---|---|
-| User | Recovery key, used by the signing tool on the user's computer (design/site.md section 8); passkeys and sessions arrive with the web console (ADR 0024) |
-| API token | `owner` (issued to the signing tool when the site is linked, design/hub.md section 4) and `script`; has a permission scope and an expiry time and is revocable; fixed prefix; the server stores only the hash |
+| User | The signing key of each signing computer, or the recovery key, used by the signing tool (ADR 0036, design/site.md sections 3.1 and 8); passkeys and sessions arrive with the web console (ADR 0024) |
+| API token | `owner` (issued to the signing tool when the site is linked, design/hub.md section 4), and `script`, added with the web console; has a permission scope and an expiry time and is revocable; fixed prefix; the server stores only the hash |
 | node | One-time enrollment token → X25519 identity key; the enrollment private key is generated by the signing tool, and the node uses it to sign its admission proof (ADR 0014); on connection, the Noise protocol inside the WebSocket provides mutual authentication and end-to-end encryption |
 | Phone device | Device credentials (a WireGuard key) |
 
@@ -125,14 +124,14 @@ At enrollment, the signing tool allocates the node ID and address and generates 
 
 | Root of trust | Signs | Verified by |
 |---|---|---|
-| The user's recovery key (passkeys later) | Trust anchor updates; change approvals; node policy; mesh admission material (members, device credentials, advertised routes, access rule sets); permission to downgrade | Nodes verify independently, without trusting the Hub |
+| The user's recovery key, and the keys of the signing computers it admits (ADR 0036; passkeys later) | Trust anchor updates (the recovery key only); change approvals; node policy; mesh admission material (members, device credentials, advertised routes, access rule sets); permission to downgrade (not built yet) | Nodes verify independently, without trusting the Hub |
 | The one-time enrollment private key generated by the signing tool | Admission proof (binds node ID, identity public key, mesh public key) | The Hub and all mesh members |
 | The project's release signing keys (primary and backup, ADR 0020) | Release packages | Nodes (the public keys are embedded in `nett` at build time) |
 | The user's backup key | Encrypted Hub backup | Only the user holding the offline private key can decrypt it |
 
 After a Hub compromise, the attacker **can**: view the mesh state; perform low-risk operations; confirm medium-risk operations, such as changing a connection's policy; disconnect the mesh; and withhold a revocation from a member that has never received it. The attacker **cannot**: raise any node's privileges; add mesh members or widen mesh access (including by relabeling, and by letting an Edge address reach more targets); downgrade nodes; forge node identity; or restore revoked privileges by replaying old signed artifacts.
 
-None of this requires the user to avoid anything the compromised Hub provides: the content to be signed is computed and displayed by the signing tool on the user's computer, and the enrollment command states the release package's hash, neither going through the Hub; `nett trust log` on a node lets the user check afterward which authorizations the node has accepted (design/auth.md section 2; ADR 0006, 0012, 0014, 0024).
+None of this requires the user to avoid anything the compromised Hub provides: the content to be signed is computed and displayed by the signing tool on the user's computer, and the first install takes the program from the project website, not from the Hub (design/auth.md section 2; ADR 0006, 0014, 0020, 0024).
 
 ## 6. The mesh
 
@@ -157,7 +156,7 @@ It works like a navigation app: there are multiple candidate paths and multiple 
 │ Measure continuously → score → select best (with hysteresis) →   │
 │ switch fast when degraded                                        │
 └──────────────────────────────────────────────────────────────────┘
-Control plane: Hub (addresses, public keys, candidate paths, relay list, link quality matrix)
+Control plane: Hub (addresses, public keys, candidate paths, relay list)
 ```
 
 - **The session layer uses only WireGuard**: compact code, formally verified, natively supported by the Linux kernel, with standard clients on every platform. WireGuard lets a peer change its address (designed for roaming), so switching paths only requires updating the session's peer address, and upper-layer connections are unaffected. WireGuard configuration, the path layer, and the userspace implementation on platforms without the kernel module are all in the mesh, in the nett daemon (ADR 0013); macOS joins as a native member (ADR 0018), and a container joins as a member of its own, with its services sharing its network (ADR 0016).
@@ -171,7 +170,7 @@ Control plane: Hub (addresses, public keys, candidate paths, relay list, link qu
 | LAN direct | The peer's LAN addresses (the Hub issues each node's LAN addresses to its peers, and probing decides which ones work) |
 | Public direct | At least one end is reachable from outside (`public`; IPv4 and IPv6 are judged separately) |
 | Via relay | Forwarded through the relay of some `public` node |
-| Multi-hop relay | Through two or more relays (for example, over a high-quality line when crossing borders) |
+| Multi-hop relay (M2) | Through two or more relays (for example, over a high-quality line when crossing borders) |
 | Hole-punched direct | At least one end is behind a cone NAT, or both ends have global IPv6 addresses; the mapped address is taken from the source address seen by a `public` node, agreed over the current tunnel, then packets are sent simultaneously from the WireGuard port, and the switch happens after the path is verified; a failure does not affect the current connection (design/mesh.md section 6.1); both ends behind symmetric NAT comes later |
 
 Path selection:
@@ -179,12 +178,11 @@ Path selection:
 - Latency, loss and jitter are measured continuously for each candidate path;
 - The current path is chosen by score; among paths of the same type, a new path must be **clearly better and stay so for a while** before switching, to avoid flapping; a better type of path (for example, from relay back to direct) is switched back to as soon as it is verified;
 - When probes on the current path get no response several times in a row, extra probes are sent immediately and all candidates are probed at the same time; a failure is declared after about 3 seconds, and traffic switches **immediately** to the best candidate just measured (design/mesh.md section 8.2);
-- Nodes switch on their own according to the locally cached topology, **without depending on the Hub being online**;
-- Policy overrides are supported, for example preferring direct for a class of traffic, or forcing a particular relay.
+- Nodes switch on their own according to the locally cached topology, **without depending on the Hub being online**.
 
 ### 6.4 Relays
 
-- **All `public` nodes are relay-capable** (`dial-only` nodes and phones cannot relay for other nodes). The Hub decides which relays to actually use based on location, measured quality, traffic quota and spare resources.
+- **Every `public` Linux machine can relay** (`dial-only` nodes and phones cannot relay for other nodes). The user chooses which ones do (`nett site relay`), and measurement picks among them for each pair; relay choice from a line quality matrix and traffic limits per relay come in M2 (design/mesh.md section 18).
 - **A relay only forwards encrypted packets and cannot see the content**, so end-to-end encryption is unaffected.
 - Relaying runs in the nett daemon of a `public` machine that relays (ADR 0032), with bounded tables, and consumes resources only while forwarding traffic; the separate low-privilege process nett-relay terminates its public TCP.
 - Each relay uses a single UDP port. On an entry node, such as the Hub host, its TLS entry shares 443 with the websites: the reverse proxy hands the relay's domain off to nett-relay by host, and members verify the proxy's certificate against that domain (section 4, ADR 0011).
@@ -196,7 +194,7 @@ Path selection:
 | `public` | Reachable from outside (a public address, or a mapped port) | Can accept connections and can act as a relay |
 | `dial-only` | Can only dial out | Connects to `public` nodes; **connects to at least two** to avoid a single point |
 
-Reachability is detected jointly by the node and the Hub, with IPv4 and IPv6 judged separately, and is updated automatically after network changes. Cloud provider security groups must be opened manually by the user; the ports each role needs are in design/mesh.md section 5.4.
+The user states which type a machine is (`nett site add --public`, `nett site set`); the Hub learns the address of a `public` machine, IPv4 and IPv6 separately, and follows its changes (design/hub.md section 5). Cloud provider security groups must be opened manually by the user; the ports each role needs are in design/mesh.md section 5.4.
 
 ### 6.6 LAN access
 
@@ -228,7 +226,7 @@ The last hop of origin traffic determines two things: whether the service can ge
 
 The Edge is a reverse proxy the user runs on the ingress node, and any implementation works (Caddy, nginx, Traefik, and so on); nett does not generate or manage its configuration (ADR 0019). Origin traffic from the Edge goes through the mesh, and the path layer selects the path; the Edge configuration uses mesh addresses instead of hostnames (the Edge often runs in a container and cannot resolve the mesh suffix).
 
-**Edge address**: the `edge` role in the node policy (`node.set_roles`, requires a signature) declares that this machine runs an Edge and how to identify traffic sent by the Edge: the address of the container the Edge runs in, or the system user when it runs natively. An Edge address is allocated accordingly, and the mesh rewrites the source of mesh traffic sent by the Edge to this address; other processes and containers on the machine cannot use it (ADR 0015).
+**Edge address**: the `edge` role in the node policy (`node.set_roles`, requires a signature) declares that this machine runs an Edge and how to identify traffic sent by the Edge: the address of the container the Edge runs in. An Edge address is allocated accordingly, and the mesh rewrites the source of mesh traffic sent by the Edge to this address; other processes and containers on the machine cannot use it (ADR 0015).
 
 **Origin identity** (ADR 0015): for a service that needs the visitor's real IP, the last hop must come from an address that only the Edge can use; the service trusts only the `X-Forwarded-For` sent from this address, and the user configures the corresponding forwarder address as a trusted proxy in the service. The Edge must overwrite this header with the visitor's real address (Caddy does so by default, fact 6 in section 17), so that a header forged by the visitor is overwritten.
 
@@ -321,7 +319,7 @@ The Hub is the control plane and the node is the executor:
 2. **At least two usable relays**, on different hosts. This is a redundancy floor, not a limit on the number of relays.
 3. **The mesh does not depend on the control plane being online**: the topology and keys are persisted locally on each node and do not expire; when the Hub is absent, nodes keep selecting paths and switching.
 4. **A device uses one relay**: a standard WireGuard client cannot choose between two, so while that relay is down its devices reach nothing in the mesh, until the phone app, which chooses paths itself (ADR 0008).
-5. **Backup and rebuild**: the Hub's database, together with the Hub identity private key, is encrypted with the backup public key and pulled periodically by other nodes (the Hub never connects to nodes); an operations manual for rebuilding the Hub on another host is provided. The node's endpoint list includes a backup entry, so after the Hub moves, nodes connect to the new Hub automatically. A backup always lags behind the state of the nodes; on restore the site directory pushes back the signed artifacts in effect, and once the site state lives on the Hub, the nodes send them back (protocol.md section 6.4, design/hub.md section 8.2).
+5. **Backup and rebuild**: the Hub's database, together with the Hub identity private key, is encrypted with the backup public key and pulled periodically by other nodes (the Hub never connects to nodes); an operations manual for rebuilding the Hub on another host is provided. After the Hub moves behind the same domain name, nodes connect to it automatically; backup endpoints are not built yet (design/hub.md section 8.1). A backup always lags behind the state of the nodes; after a restore, the signing computers' copies of the site bring back what was signed since the backup (design/protocol.md section 6.4, design/hub.md section 8.2).
 
 ## 13. Packaging, installation and operation
 
@@ -331,7 +329,7 @@ The Hub is the control plane and the node is the executor:
 |---|---|---|
 | **`nett`** | One executable that runs as different roles by subcommand: command line, `nett daemon`, `nett relay`, `nett container` | All nodes |
 | **`nett-hub`** | The Hub (executable and container image, design/hub.md section 8) | The Hub host only |
-| **HA app** | The container image of `nett` and the app repository (ADR 0017) | Devices running Home Assistant OS |
+| **HA app** (unscheduled, see the roadmap) | The container image of `nett` and the app repository (ADR 0017) | Devices running Home Assistant OS |
 
 At the code level, node, mesh, transport, relay and cli remain separate crates that are finally linked into the same executable. This way installation and upgrade happen once and versions cannot be mismatched; the nett daemon and nett-relay map the same file, so code pages are shared by the system and total memory is lower. Security isolation relies on the user and privileges each process runs with, regardless of whether it is the same file: nett-relay, which listens on public addresses, runs as an unprivileged user apart from the root daemon (ADR 0013).
 
@@ -342,7 +340,7 @@ At the code level, node, mesh, transport, relay and cli remain separate crates t
 | Service | Runs as | Keys held | Listens on | When it runs |
 |---|---|---|---|---|
 | The nett daemon (`nett daemon`: `nett.service` on Linux, `io.gotry.nett` on macOS) | root; on Linux with only `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, on a file system that is read-only except its directory, the program and nett's units (ADR 0013); runs directly on the system, not in a container (section 3); on userspace platforms it creates the TUN | Mesh private key, node identity key | Mesh address (DNS, probe responses, served ports); on userspace platforms, the WireGuard port | All nodes; with its own memory limit and a lower OOM priority |
-| `nett-relay` | A user systemd allocates while it runs (`DynamicUser`), may bind 443 | The relay's TLS certificate private key; does not hold the mesh private key | Public TCP 443, or behind a reverse proxy a local address only the proxy reaches | The Hub decides whether it is enabled based on node reachability and signed policy; nett-node enables or disables it, and it fetches its assignment from the nett daemon; `dial-only` nodes do not run it |
+| `nett-relay` | A user systemd allocates while it runs (`DynamicUser`), may bind 443 | The relay's TLS certificate private key; does not hold the mesh private key | Public TCP 443, or behind a reverse proxy a local address only the proxy reaches | While the machine's relay serves TLS: nett-node enables or disables it with the desired state, and it fetches its ports from the nett daemon |
 | `nett-hub` | A dedicated low-privilege user; can also run in a container (the Hub does not need to access the host) | Hub identity key | Local (exposed through the reverse proxy in front of the Hub) | The Hub host |
 | Reverse proxy in front of the Hub | Low privilege | Private key of the certificate for the Hub domain | Public 80, 443 | The Hub host |
 
@@ -350,7 +348,7 @@ The user's own Edge is not part of nett and is not listed here. The list of publ
 
 Each service is restarted automatically by the service manager after it exits; nett-node is started again by the daemon it runs in (section 3). Service management: Linux uses systemd (with a memory limit), macOS uses launchd, Synology DSM uses a systemd unit that a boot task starts (design/dsm.md), nett's container image uses its first process, `nett container` (design/container.md), and on Home Assistant OS that image runs as an app (ADR 0017).
 
-**Open files**: each service raises its soft limit on open files to its hard limit when it starts, and on macOS to at most `kern.maxfilesperproc`, since older releases refuse a soft limit above it. Service managers start a service with a soft limit sized for programs built around `select()`: launchd with 256 (hard limit unlimited, measured on macOS 15), systemd with 1024 under a hard limit of 524288 (systemd v262.2 `src/core/main.c` and `meson.build`; the comment there asks programs that use poll or epoll to raise their soft limit themselves), and systemd before 240, such as DSM's 219, under the kernel's hard limit of 4096 (systemd `NEWS` for 240; Linux v7.3 `include/uapi/linux/fs.h`). What each service's bounds hold fits under 4096. The bounds of nett's services hold more at once: a served connection takes two descriptors (design/mesh.md section 12.1), as do a connection a smart gateway without nftables forwards, within the same bound, and a connection to nett-relay, and a UDP flow through that gateway takes one (design/mesh.md section 10.2). Go's runtime raises the limit the same way for every Go program, Tailscale's among them (go1.27.5 `src/syscall/rlimit.go` and `rlimit_darwin.go`; tailscale v1.106.4 writes no limit into its launchd configuration and relies on it). Each service knows what its bounds hold at once, plus a reserve of 128 for its own sockets and files (an idle daemon with two peers and a served port holds 25 to 27, measured on Linux); where the hard limit is below that, the nett daemon lists it as a problem (design/status.md section 6), and nett-relay and the Hub log an error. The programs nett runs (`route`, `launchctl`, `plutil`, `systemctl`, nett itself) inherit the raised limit; Go and systemd give a child the lower limit back, for a child that calls `select()` on more than 1024 descriptors of its own, which none of these opens.
+**Open files**: each service raises its soft limit on open files to its hard limit when it starts, and on macOS to at most `kern.maxfilesperproc`, since older releases refuse a soft limit above it. Service managers start a service with a soft limit sized for programs built around `select()`: launchd with 256 (hard limit unlimited, measured on macOS 15), systemd with 1024 under a hard limit of 524288 (systemd v262.2 `src/core/main.c` and `meson.build`; the comment there asks programs that use poll or epoll to raise their soft limit themselves), and systemd before 240, such as DSM's 219, under the kernel's hard limit of 4096 (systemd `NEWS` for 240; Linux v7.3 `include/uapi/linux/fs.h`). What each service's bounds hold fits under 4096. The bounds of nett's services hold more at once: a served connection takes two descriptors (design/mesh.md section 12.1), as do a connection a smart gateway without nftables forwards, within the same bound, and a connection to nett-relay, and a UDP flow through that gateway takes one (design/mesh.md section 10.2). Go's runtime raises the limit the same way for every Go program, Tailscale's among them (go1.27.5 `src/syscall/rlimit.go` and `rlimit_darwin.go`; tailscale v1.106.4 writes no limit into its launchd configuration and relies on it). Each service knows what its bounds hold at once, plus a reserve of 128 for its own sockets and files (an idle daemon with two peers and a served port holds 25 to 27, measured on Linux); where the hard limit is below that, the nett daemon lists it as a problem (design/status.md section 6), and nett-relay and the Hub log an error. The programs nett runs (`systemctl`, `launchctl`, `resolvectl`, DSM's `esynoscheduler`, nett itself) inherit the raised limit; Go and systemd give a child the lower limit back, for a child that calls `select()` on more than 1024 descriptors of its own, which none of these opens.
 
 **Reaching a bound** (hard rule 14): what a full bound does depends on who is on the other end.
 
@@ -367,16 +365,15 @@ nett-hub init --url https://hub.example.com   # on the Hub host: prints a one-ti
 nett site link nett_lnk_…                     # on the user's own computer
 ```
 
-The link code is valid for 1 hour and can be used only once, which keeps others from linking first; `nett site link` hands the site's trust anchors to the Hub (design/hub.md section 3.1). The recovery key is generated at `nett site init` and is stored only on the user's computer (design/site.md section 8).
+The link code is valid for 1 hour and can be used only once, which keeps others from linking first; `nett site link` hands the site's trust anchors to the Hub (design/hub.md section 3.1). The recovery key is generated at `nett site init` and stays with the user: on that computer, or offline once the computer has a signing key of its own (design/site.md sections 3.1 and 8).
 
 **Nodes**: on the user's computer run `nett site add <name>`, then run the command it prints on that machine (design/hub.md section 3.3):
 
 ```bash
-curl -fsSLo nett.tar.gz https://hub.example.com/dl/nett-<version>-<target>.tar.gz \
-  && echo "<SHA-256>  nett.tar.gz" | sha256sum -c && tar -xzf nett.tar.gz && sudo ./nett install nett_enr_…
+curl -fsSL https://nett.gotry.io/install.sh | sh && sudo nett install nett_enr_…
 ```
 
-- **Installation runs no code provided by the Hub**: the enrollment command is generated by the signing tool and states the release package's SHA-256, and the signing tool has already checked the release signature with the embedded release public keys (the primary and backup public keys are embedded in `nett` at build time, ADR 0020). The release package can be downloaded from the Hub's cache (nodes do not need to reach public code hosting platforms, which is more reliable in regions with restricted networks) or from the project's release page, and it runs only after the hash is verified (design/hub.md section 3.3);
+- **Installation runs no code provided by the Hub**: the enrollment command is generated by the signing tool, and the install script comes from the project website and checks the archive against the SHA-256 written in it (design/release.md section 6, ADR 0020). Later upgrades are downloaded through the Hub, and each machine verifies their release signature with the public keys embedded in `nett` (ADR 0025);
 - The token is valid once and expires quickly;
 - You can also download manually, verify the signature with minisign, then run `sudo nett install <token>`;
 
@@ -386,7 +383,7 @@ curl -fsSLo nett.tar.gz https://hub.example.com/dl/nett-<version>-<target>.tar.g
 
 Commands are in three groups by scope, and each command does one thing. `nett` or `nett help` lists all commands in these three groups, and any command with `--help` shows its usage.
 
-**The whole network**: run only on the computer that holds the site. The `nett site` commands maintain machines, Edges, advertised routes and access rules, and link with the Hub; each modifying command lists what is to be signed, and after confirmation signs and delivers it. Commands and usage are in design/site.md section 3.
+**The whole network**: run only on a computer that signs the site. The `nett site` commands maintain machines, Edges, advertised routes and access rules, and link with the Hub; each modifying command lists what is to be signed, and after confirmation signs and delivers it. Commands and usage are in design/site.md section 3.
 
 **This machine**: run on each machine, most need root.
 
@@ -400,9 +397,9 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 | `nett keys` | Only generates this machine's keys and prints the line needed by `nett site add --keys`: for machines whose service configuration is written by hand |
 | `nett leave` | Leaves this network (root): notifies the Hub, tears down the mesh interface, deletes this machine's keys, trust anchors and desired state, and uninstalls the services; the machine can then join any network (design/auth.md section 8.3) |
 | `nett doctor` | Automatic diagnosis, with plain-language explanations and suggested fixes |
+| `nett ping <peer>` | Probes a peer through the tunnel and shows the path each reply took (design/names-and-diagnostics.md section 5) |
 | `nett whois <address>` | Looks up which node, device or Edge a mesh address belongs to, according to the admission material this machine has verified |
-| `nett trust log` | Lists the signed artifacts and revocations this machine has accepted, without going through the Hub (design/auth.md section 2) |
-| `nett deny <module>` | Sets a local hard prohibition (section 3) that a signed policy cannot exceed |
+| `nett join <token>` | Enrolls without installing services, for containers and other service managers (design/hub.md section 7) |
 
 `nett-hub` on the Hub host is a separate executable; its commands are in design/hub.md section 8.
 
@@ -413,12 +410,12 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 | Form | Typical machine | Processes run | Mesh | Notes |
 |---|---|---|---|---|
 | Hub host | A public VPS that can use the Hub domain | nett-hub, reverse proxy in front of the Hub (Caddy by default), the nett daemon, nett-relay | Kernel WireGuard, `public` | After the web console arrives, only this one address is used (design/auth.md section 5) |
-| Public node | An ordinary VPS | The nett daemon, nett-relay, optionally the user's own Edge | Kernel WireGuard, `public` | All are relay-capable |
+| Public node | An ordinary VPS | The nett daemon, nett-relay, optionally the user's own Edge | Kernel WireGuard, `public` | Can relay |
 | NAT node | A NAT-type VPS | The nett daemon | Kernel WireGuard, `dial-only` | Connects to at least two `public` nodes |
-| Smart gateway | An always-on NAS, Mac or small host at home | The nett daemon, optionally nett-relay | Kernel or userspace (in the nett daemon) | Advertises the LAN prefix; becomes `public` once the router maps a port |
+| Smart gateway | An always-on NAS, Mac or small host at home | The nett daemon, on Linux optionally nett-relay | Kernel or userspace (in the nett daemon) | Advertises the LAN prefix; becomes `public` once the router maps a port |
 | LAN host | Other machines at home | Does not run nett | Through the smart gateway | Add an alias when a name is needed (design/mesh.md section 11) |
 | macOS host | A Mac (including laptops) | The nett daemon, native | Native member: userspace WireGuard + utun (ADR 0018) | An always-on Mac can act as a smart gateway; a container on it that runs nett's image is a member of its own (ADR 0016) |
-| HAOS device | A device running Home Assistant OS | The nett daemon in the app, optionally nett-relay | Kernel WireGuard (ADR 0017) | Can act as a smart gateway |
+| HAOS device (unscheduled) | A device running Home Assistant OS | The nett daemon in the app, optionally nett-relay | Kernel WireGuard (ADR 0017) | Can act as a smart gateway |
 | Device | Phone | Any WireGuard client, from the standard configuration | A session with each machine, through a relay (ADR 0008) | Does not run nett; the app arrives in M3 |
 
 ## 14. Supported platforms and external integrations
@@ -429,13 +426,13 @@ Commands are in three groups by scope, and each command does one thing. `nett` o
 |---|---|---|---|
 | Linux (Debian, Ubuntu, and other distributions with kernel ≥ 5.6) | systemd, native | Kernel WireGuard | All |
 | Linux (older kernels) | systemd, native | Userspace WireGuard | All |
-| Synology DSM 7.x | systemd units started by a boot task, native (design/dsm.md) | Userspace WireGuard | mesh (can act as a smart gateway), relay |
-| macOS | launchd, native | Native member: userspace WireGuard + utun (ADR 0018) | mesh (can act as a smart gateway), relay |
+| Synology DSM 7.x | systemd units started by a boot task, native (design/dsm.md) | Userspace WireGuard | mesh (can act as a smart gateway), relay over UDP |
+| macOS | launchd, native | Native member: userspace WireGuard + utun (ADR 0018) | mesh (can act as a smart gateway) |
 | Docker on Linux or macOS (OrbStack, Docker Desktop) | nett's image, one container (ADR 0016, design/container.md) | Kernel WireGuard, or userspace over TUN | mesh |
-| Home Assistant OS | App, nett's image on the host network (ADR 0017) | Kernel WireGuard | mesh (can act as a smart gateway), relay |
 | Phone | Any WireGuard client, from the standard configuration | — | — |
 
 - Windows members and the iOS and Android apps arrive in M3 (ADR 0018);
+- The Home Assistant OS app, nett's image on the host network (ADR 0017), is unscheduled (see the roadmap); until then a smart gateway advertises the device's address;
 - Other platforms are marked "untested" and support is not promised; capability detection explains what is missing and what it degrades to;
 - Home Assistant running on ordinary Linux (the Container and Core installation methods) is treated as Linux.
 
@@ -465,9 +462,9 @@ No usage data is collected or reported by default.
 |---|---|
 | Release signing belongs to the project, with a primary and a backup key: the primary key is available only in a separate signing job in CI, and the backup key is stored offline only; nodes automatically accept only higher versions, and downgrades require a signature; upgrades go only through the `release` partition | design/auth.md section 11.3, ADR 0012, 0020 |
 | The backup contains the Hub identity private key, is encrypted with the backup public key, and is pulled periodically by other nodes | design/auth.md section 12, design/protocol.md section 5 |
-| The recovery key is used only by the signing tool on the user's computer, and the Hub has never seen the recovery private key | design/site.md section 8, design/auth.md section 4 |
+| The recovery key and the signing computers' keys are used only by the signing tool, and the Hub never sees a private key of theirs | design/site.md sections 3.1 and 8, design/auth.md section 4 |
 | Nodes do not serve DNS on the "LAN address" of a cloud host; probe responses on LAN addresses do not respond to unauthenticated probes | design/mesh.md sections 7, 11 |
-| The content to be signed is computed and displayed locally by the signing tool, not through the Hub; `nett trust log` checks afterward | design/auth.md section 2, ADR 0024 |
+| The content to be signed is computed and displayed locally by the signing tool, not through the Hub | design/auth.md section 2, ADR 0024 |
 | Revocations: old signed artifacts cannot restore revoked privileges; admission material is not rejected by its approved expiry time | design/auth.md sections 10.2, 10.4 |
 | Access rules are signed as the expanded result, so relabeling cannot widen access | design/mesh.md section 12, design/api-resources.md section 5.5 |
 | Edge address anti-spoofing | ADR 0015; design/mesh.md section 12 |
@@ -481,7 +478,7 @@ No usage data is collected or reported by default.
 | Mesh workload | M1 is the largest piece of the whole project: path layer, admission verification, single-port relay, classified translation, hole punching | The first step of M1 is the Linux prototype gate, which measures relay takeover, switchover time, roaming correction and MTU, and compares performance with native WireGuard and Tailscale; only after it passes is the work spread out; the macOS native member and DSM share the userspace WireGuard; the core logic is platform-independent, leaving room for M3 clients |
 | Userspace WireGuard performance and memory | Throughput, latency, CPU and idle memory | The session layer is wrapped behind a trait so the implementation can be replaced (design/userspace.md section 3); performance is compared with wireguard-go on the same Mac and with Tailscale on the same NAS; TUN, IP forwarding and NAT capabilities are verified one by one on the NAS system first |
 | Network environment | UDP throttled or identified, poor cross-border line quality at evening peak, domain filing restrictions | TLS transport as a fallback; the mesh measures continuously and reports line quality; whether a given transport (for example, TLS by IP without SNI) is usable in a given network is decided by measurement, not assumed |
-| Resource budget | Up to two resident processes per node (the nett daemon, and nett-relay on relays): idle, the daemon ≤ 8 MB and nett-relay ≤ 5 MB of private memory, ≤ 10 MB together (CLAUDE.md hard rule 14) | Measured as private memory per process and PSS per machine, RSS recorded beside them (CLAUDE.md, "Resource discipline"); fragment reassembly is spilled to disk; a soak test at every milestone |
+| Resource budget | Up to two resident processes per node (the nett daemon, and nett-relay on relays): idle, the daemon ≤ 8 MB and nett-relay ≤ 5 MB of private memory, ≤ 10 MB together (CLAUDE.md hard rule 14) | Measured as private memory per process and PSS per machine, RSS recorded beside them (CLAUDE.md, "Resource discipline"); message reassembly is bounded (design/protocol.md section 11); a soak test at every milestone |
 | Cloud security groups can only be changed by hand | Cannot be automated | The port list in design/mesh.md section 5.4, and `nett doctor` gives specific hints |
 | The Hub host is the largest single point | The Hub, the reverse proxy and the devices' relay are concentrated on one machine | Section 12.3; encrypted backups are pulled by other nodes |
 

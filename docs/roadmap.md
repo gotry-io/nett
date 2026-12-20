@@ -6,7 +6,7 @@ Every phase is **usable on its own**. Before each phase starts, write that phase
 P0 Kickoff → M1 Mesh → M2 Mesh enhancements → M3 Clients
 ```
 
-nett only does the mesh (ADR 0019). M1 is divided into stages that run in order, each usable once done; M2 and M3 list directions only and are detailed before they start.
+nett only does the mesh (ADR 0019). M1 is divided into stages that run in order, each usable once done; M3, and M2 beyond its checked items, list directions only and are detailed before they start.
 
 ## Where things stand
 
@@ -23,7 +23,7 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 | M1 | 8. Home gateways | Done; the Home Assistant OS app is unscheduled |
 | M1 | 9. Several signing devices | Done |
 | M1 | Acceptance | Done but for the phone's access with the devices of stage 7; a Mac laptop changing networks and waking from sleep is in M2 |
-| M2 | Mesh enhancements | Directions |
+| M2 | Mesh enhancements | In progress: obfuscated UDP and a Mac as a smart gateway are done, the rest are directions |
 | M3 | Clients | Directions |
 
 ## P0: Kickoff
@@ -155,7 +155,7 @@ Checked items are met; the others say what verifies them.
   - [x] A machine's own obfuscated port in the userspace data plane, the data plane following the desired state, and relays reaching members through theirs (ADR 0031); the cost measured again with the receiving end on the userspace data plane, on one CPU
   - [x] Batched receive and send in the userspace data plane on Linux (`recvmmsg`, `sendmmsg`): obfuscated UDP to a machine's port at 95-99% of plain kernel WireGuard on one CPU (design/obfuscation.md section 9)
   - [x] The userspace data plane under a handshake flood: the pair leaves a path for its loss only for one measured to lose less, and compares paths that lose alike on latency (mesh.md section 8.2); the loss is the socket's buffer filling while the kernel processes the flood (design/userspace.md section 9)
-- [ ] A Mac as a smart gateway, forwarding connections as on DSM ([design/mesh.md](design/mesh.md) section 10.2; CI, through a utun; on the site, pending)
+- [x] A Mac as a smart gateway, forwarding connections as on DSM ([design/mesh.md](design/mesh.md) section 10.2; CI, through a utun; on the site, the reverse proxy on an entry node reaches a web service on a virtual machine through the Mac that runs it, and its other ports stay closed)
 - Then QUIC transport
 - Hole punching when both sides are behind symmetric NAT (port guessing)
 - A Mac laptop changing networks and waking from sleep, measured when one joins a site (the mesh's handling of network changes is in [design/userspace.md](design/userspace.md) section 6.4)
@@ -171,7 +171,9 @@ Checked items are met; the others say what verifies them.
 ## Unscheduled
 
 - **Home Assistant OS app** (ADR 0017): nett's image on the host network, upgraded like the container, and its app repository. Until then a Home Assistant at home is reached through a smart gateway that advertises its address (stage 8).
-- **Web console and passkeys** (ADR 0024): a graphical interface on the same API, added after the site state moves to the Hub (M1 stage 9). View first: nodes, members and devices, access rules, and for each pair of nodes the current path, transport, latency and loss; then passkey login and signing, and change sets (design/changes.md)
+- **Web console and passkeys** (ADR 0024): a graphical interface on the same API and the same site state on the Hub. View first: nodes, members and devices, access rules, and for each pair of nodes the current path, transport, latency and loss; then passkey login and signing, and change sets (design/changes.md)
+- **Checks and limits on the machine itself**: a command that lists the signed artifacts and revocations a machine has accepted, without going through the Hub (design/auth.md section 2), and a limit the machine's administrator sets that a signed policy cannot exceed
+- **Policy overrides for a link**: prefer the direct path, pin a relay or pin the transport, beyond what measurement chooses (design/mesh.md section 8.1)
 
 ## To be discussed
 

@@ -14,8 +14,8 @@ Signing, verification and mesh behavior are the same as after joining the Hub: t
 | Included | Not included |
 |---|---|
 | The signing tool `nett site`, running on the user's own computer: generates the recovery key and the trust anchor list, assigns addresses, signs node policy, advertised routes and access rule sets, generates a desired state file for each node; maintains the site with commands (site.md) | Hub, nett-node, console, passkey, upgrades through the Hub |
-| `nett daemon --dir` in the official build: reads the desired state file in its directory and reloads on `SIGHUP` | Device credentials, hostnames and DNS |
-| `nett keys`, which generates keys on the node (on macOS done by `sudo nett install`) | Native macOS member, DSM, Home Assistant OS |
+| `nett daemon --dir` in the official build: reads the desired state file in its directory and reloads on `SIGHUP` | |
+| `nett keys`, which generates keys on the node (on macOS done by `sudo nett install`) | |
 | Access control (mesh.md section 12), the Edge address (ADR 0015), a member forwarding Edge traffic to the routes it advertises (mesh.md section 10) | |
 | Deployment: the systemd unit on Linux (`packaging/systemd/nett.service`) | |
 
@@ -29,7 +29,7 @@ Candidate paths, relays and transports are the same as in the prototype (mesh.md
 | The node's mesh private key (X25519) and identity private key (X25519) | `nett keys`, on the node itself | On the node itself, mode `0600`, never leaving the node (hard rule 10); only the public keys are given to the signing tool |
 | Enrollment key (Ed25519, auth.md section 8) | `nett site add`, one per node | Not stored: discarded after the admission proof is signed |
 
-- The trust anchor list (auth.md section 11.1) contains only the recovery key, with no passkey. The console address (`origin`) can be set with `nett site init --origin`; when it is not yet known it is `https://nett.invalid`, and when joining the Hub the recovery key signs one trust anchor update that changes it to the console address (auth.md section 11.2);
+- The trust anchor list (auth.md section 11.1) contains only the recovery key, with no passkey. The console address (`origin`) can be set with `nett site init --origin`; when it is not yet known it is `https://nett.invalid`, and a trust anchor update that changes it to the console address is added with the Web console (auth.md section 11.2);
 - The recovery key is equivalent to the console's recovery key: leaking it hands over all control; losing it means no new authorizations can be issued, the trust anchor can only be rebuilt, and all nodes must enroll again. Keep the site directory on an encrypted volume and keep an offline backup of the private key file;
 - The admission proof is signed by the enrollment private key over the node ID, identity public key and mesh public key; the node policy is bound to the enrollment public key and signed by the recovery key. The artifact formats are the same as when enrolling through the Hub, and other members verify along the same chain (mesh.md section 4.1).
 
@@ -61,7 +61,7 @@ Implemented according to mesh.md section 12 and ADR 0015. The approach in this p
 - **Prepare in parallel**: the new mesh uses its own port and prefix (`41820`, `100.88.0.0/16`), so it does not interfere with the old tunnel; confirm that both ends connect and the access rules take effect before switching;
 - **Switch**: change the Edge upstream to the service's address through the mesh, and the trusted proxy to the address the service sees (ADR 0015);
 - **Roll back**: change the Edge upstream back to the old address. Keep the old tunnel's configuration until verification passes;
-- Before executing anything on the user's machines, list the commands and the rollback method and get the user's confirmation (CLAUDE.md "Privacy and operating boundaries").
+- Before executing anything on the user's machines, list the commands and the rollback method and get the user's confirmation (CLAUDE.md "Privacy and operational boundaries").
 
 ## 8. Verification
 

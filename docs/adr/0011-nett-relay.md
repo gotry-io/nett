@@ -1,6 +1,6 @@
 # 0011. nett-relay: independent low-privilege relay and transport entry point
 
-- Status: accepted
+- Status: accepted (the relay runs in the nett daemon and nett-relay is its public TCP entry, see 0032)
 - Date: 2026-10-12
 
 ## Context
@@ -9,12 +9,12 @@ The self-built mesh (ADR 0007) needs relay forwarding, transport entry points su
 
 ## Decision
 
-Add an independent process, **nett-relay**, running with low privileges on `public` nodes:
+A relay on `public` nodes, in two parts (ADR 0032): the nett daemon forwards packets and answers probes over UDP, and an independent process, **nett-relay**, runs with low privileges as its public TCP entry:
 
 | Function | Description |
 |---|---|
 | Packet relay | Forwards WireGuard-encrypted packets without seeing their contents. **Each relay uses only one UDP port** and determines the destination from the WireGuard messages themselves (see below) |
-| Transport entry point | Accepts TCP/TLS 443 transport (QUIC later) and hands packets to the local WireGuard; the UDP relay port does the same for a member that reaches this machine through its relay |
+| Transport entry point | Accepts TCP/TLS 443 transport (QUIC later) and hands packets to the relay in the nett daemon, which passes them on, to the local WireGuard too; the UDP relay port does the same for a member that reaches this machine through its relay |
 | Probe responses | Answers path-layer measurement probes; does not respond to unauthenticated probes |
 
 **Single-port relay**: `mac1` in a handshake initiation and a handshake response is computed with the receiver's public key as the key, so the relay can determine the receiver by trying the known public keys one by one. When forwarding a handshake initiation, it first records the initiator's session index and source (a pending entry), so a cookie reply can be sent back accordingly; after receiving the handshake response, it records both session indexes; subsequent data messages are forwarded by receiver index. The relay needs no private key.
@@ -38,16 +38,16 @@ Add an independent process, **nett-relay**, running with low privileges on `publ
 
 ## Alternatives considered
 
-- **Implement the relay in the nett daemon**, as Tailscale's peer relay runs in `tailscaled`: one process fewer, but the process that listens on public ports would hold the mesh private key and root, which violates ADR 0001 (ADR 0013).
+- **Public TCP in the nett daemon too**: one process fewer, but a TLS and HTTP parser open to the internet would run in the process that holds the mesh private key and root (ADR 0032).
 - **Allocate two ports per relayed connection (like TURN)**: simple to implement, but a large range of ports must be opened in the security group, and a node with only one port mapped cannot act as a relay.
 - **Routing the TLS transport by SNI before TLS terminates** (a layer-4 router in front of the website): the relay could keep its own certificate and fingerprint, but stock Caddy routes by SNI only after it terminates TLS, so this would need a plugin or a different proxy in front of every website. Routing by host, as headscale's and NetBird's documentation configure their proxies (headscale v0.29.8 `docs/ref/integration/reverse-proxy.md`, NetBird v0.85.0 `infrastructure_files/getting-started.sh`), works with any reverse proxy that passes WebSocket upgrades.
 - **An HTTPS CONNECT proxy on nett-relay**, for clients that take only an HTTPS proxy: none of the comparable products opens such an entry into its mesh for devices outside it. Tailscale's outbound HTTP proxy serves programs on its own machine, without authentication (v1.106.4 `cmd/tailscaled/proxy.go`); its one CONNECT on a public port, DERP's experimental ACE, reaches only Tailscale's control plane (`cmd/derper/ace.go`); and `tailscale serve` and Funnel route no CONNECT (`ipn/ipnlocal/serve.go`). NetBird has no CONNECT proxy and publishes services through a reverse proxy (v0.85.0 `proxy/README.md`); ZeroTier falls back to relaying its packets over TCP 443 (1.16.2 `service/OneService.cpp`); Nebula relays only between members (v1.12.0 `examples/config.yml`). Each need has its own answer: a member on a network that blocks UDP goes through a TLS relay (design/mesh.md section 5.3); a phone runs the app, a full member that uses the same relays (ADR 0018); a device outside the mesh reaches a service the user publishes through their own reverse proxy (Edge), as Tailscale Funnel and NetBird's reverse proxy publish one; where a proxy app holds a phone's one VPN slot, Tailscale's answer is its client embedded in the app, as sing-box (a `tailscale` endpoint since 1.12.0, v1.14.8 `docs/configuration/endpoint/tailscale.md`) and mihomo (v1.19.34 `adapter/parser.go`) embed it. What CONNECT alone would serve is a proxy app that reaches the mesh through a WireGuard outbound on a network that blocks UDP; for it the mesh would take connections from the internet for clients that are not members, with tokens as credentials, the nett daemon opening connections on their requests, and mesh addresses and filter rules of their own.
-- **Excluding the relay on the peer's own machine**, as Nebula does (v1.12.0 `relay_manager.go`): there the relay shares the node's one port, so going through the target gains nothing; nett-relay has a port of its own, and that port is what passes when the WireGuard port is blocked.
+- **Excluding the relay on the peer's own machine**, as Nebula does (v1.12.0 `relay_manager.go`): there the relay shares the node's one port, so going through the target gains nothing; the relay has a port of its own, and that port is what passes when the WireGuard port is blocked.
 - **Moving the WireGuard port when it is blocked**: it leaves the current entry of the block list but not the detection that filled it, and moving ports repeatedly has been reported to end with the whole address blocked (net4people/bbs#425, 2024); measurement chooses among the paths that pass instead, and an obfuscated transport (roadmap M2) is what addresses the detection.
 
 ## Consequences
 
 - A single-port relay has to handle session index collisions and entry aging, and the cost of trying `mac1` must have an upper bound; when switching to a relay that has not yet handled a given connection, a new handshake is needed to establish the index (mesh.md section 8.4);
-- At startup nett-relay obtains the relay assignment from the mesh in the nett daemon over the helper socket (design/status.md section 3.1), and does not depend on nett-node when restarting (ADR 0013);
+- At startup nett-relay obtains its ports from the mesh in the nett daemon over the helper socket (design/status.md section 3.1), and does not depend on nett-node when restarting (ADR 0013);
 - A nett-relay on a non-entry node binds 443 and needs `CAP_NET_BIND_SERVICE`;
 - One more process on `public` nodes, and its idle memory counts toward the resource budget.

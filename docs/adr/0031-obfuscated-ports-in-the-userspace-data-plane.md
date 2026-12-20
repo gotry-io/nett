@@ -7,7 +7,7 @@
 
 ADR 0030 put obfuscated UDP on relays: a member reaches a relay's obfuscated port, and a machine is reached obfuscated only through a relay, its own or another. A public machine that should be reached obfuscated has to become a relay for every pair, and with it a candidate for their traffic; a machine with a small uplink cannot take that. A relay also forwards to a public member's WireGuard port, so the relay's leg to it carries plain WireGuard. Connections across a border to a machine that runs no relay stay plain, and so does the far leg of every relayed path to a public member.
 
-For the nett daemon to open obfuscated datagrams on its own port, it has to hold the socket WireGuard reads, which kernel WireGuard keeps for itself: only the userspace data plane can do it. On Linux the userspace data plane has no Edge source address translation and no forwarding (userspace.md section 5), which the machines that would offer such a port use.
+For the nett daemon to open obfuscated datagrams on its own port, it has to hold the socket WireGuard reads, which kernel WireGuard keeps for itself: only the userspace data plane can do it. On Linux that data plane then also needs the Edge's source address translation and forwarding, which the machines that would offer such a port use.
 
 What comparable products do:
 
@@ -41,8 +41,8 @@ What comparable products do:
 
 ## Consequences
 
-- A machine that offers an obfuscated port loses what kernel WireGuard gives across restarts: its connections pause for the seconds a restart or an upgrade takes (userspace.md section 6.3);
+- A machine that offers an obfuscated port loses what kernel WireGuard gives across restarts: its connections pause for the seconds a restart or an upgrade takes (userspace.md section 4.2);
 - Each packet costs more CPU: with the whole lab on one CPU and the userspace data plane receiving and sending in batches, obfuscated UDP to a machine's port reaches 95-99% of plain kernel WireGuard on a 1 Gbit/s path, and the round trip and the CPU at the same rate stay within bounds (design/obfuscation.md section 9). Its receive capacity under a flood stays below kernel WireGuard's (userspace.md section 9);
 - One public UDP port more per machine that offers one, opened in its firewall once;
-- Synology DSM offers an obfuscated port once its userspace data plane forwards (roadmap stage 8);
+- A machine whose kernel has no WireGuard, such as Synology DSM, is on the userspace data plane already, and can offer an obfuscated port without changing it (userspace.md section 4.2);
 - ADR 0030's format, keys, relay port and record of blocked endpoints stay; its path through the relay on the peer's machine gives way to the machine's own port.

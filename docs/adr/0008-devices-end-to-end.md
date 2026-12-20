@@ -15,7 +15,7 @@ Whoever decrypts a device's traffic on the way can act as the device towards eve
 - **End to end**: a device has one WireGuard peer per machine, with that machine's key and addresses, and each machine it talks to has the device as a peer of its own, from the signed credential. No machine carries a device's address for another;
 - **Through a relay**: the endpoint of every peer is the same relay port. The relay finds the receiver from WireGuard's own messages (ADR 0011) and forwards ciphertext, so one endpoint the client can always reach serves every machine, those behind NAT included;
 - **No access by default**: a device reaches what rules allow, like a machine (ADR 0023), and is reached as rules allow: a standard client filters nothing itself, so the machine that opens a connection to it applies them;
-- **Devices and credentials are separate**: a device can have multiple credentials (for example one each for two different client programs), each revoked independently, with permissions granted per device;
+- **Devices and credentials are separate**: a credential has an ID, a key and addresses of its own and is revoked by its ID, while rules name the device; `nett site` gives each device one (design/devices.md section 2);
 - Pairing: the signing tool adds the device -> allocates the address and keys -> signs the credential -> exports a standard WireGuard configuration (config file and QR code) (ADR 0024);
 - **Direct paths come with the phone app** (M3, ADR 0018): there the phone is a full member and selects its paths itself, directly to home and to other nodes as the network allows.
 

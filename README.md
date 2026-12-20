@@ -9,8 +9,8 @@ nett is for individuals and small teams with a few scattered machines, for examp
 - Services:
   - `nett-hub`: the mesh control plane, operated with the `nett` command line; a web console comes later (ADR 0024)
   - the nett daemon (`nett daemon`): one process on every machine (ADR 0013). It runs the mesh, which handles WireGuard, path selection and switching, DNS and access rules, and carries traffic over TLS when UDP is unavailable; and nett-node, the control agent that handles enrollment, the connection to the Hub and upgrades
-  - `nett-relay`: relay and public transport entry point on nodes that accept inbound connections
-- Status: **M1 in development** ([roadmap](docs/roadmap.md)). A mesh can be deployed with local signing ([design/local-signing.md](docs/design/local-signing.md)) or with a Hub ([design/hub.md](docs/design/hub.md)): Linux uses kernel WireGuard, macOS joins as a native member, and a container joins with nett's image, with its services sharing its network ([design/container.md](docs/design/container.md)).
+  - `nett-relay`: the relay's public TCP entry, on machines whose relay serves TLS; the relay itself runs in the daemon (ADR 0032)
+- Status: **M1 in development** ([roadmap](docs/roadmap.md)). A mesh can be deployed with local signing ([design/local-signing.md](docs/design/local-signing.md)) or with a Hub ([design/hub.md](docs/design/hub.md)): Linux uses kernel WireGuard where the kernel has it and the machine offers no obfuscated port, macOS joins as a native member, and a container joins with nett's image, with its services sharing its network ([design/container.md](docs/design/container.md)).
 - License: [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option
 
 ## Install
@@ -21,7 +21,7 @@ nett is for individuals and small teams with a few scattered machines, for examp
 curl -fsSL https://nett.gotry.io/install.sh | sh
 ```
 
-The script installs only the `nett` program to `/usr/local/bin`, after checking the download against the hash written in the script. Release archives and their signatures are also on the [releases page](https://github.com/gotry-io/nett/releases) ([keys/](keys/README.md) explains how to verify them).
+The script installs only the `nett` program, so that `nett` is on the path (`/usr/local/bin/nett`), after checking the download against the hash written in the script. Release archives and their signatures are also on the [releases page](https://github.com/gotry-io/nett/releases) ([keys/](keys/README.md) explains how to verify them).
 
 ### With a Hub
 

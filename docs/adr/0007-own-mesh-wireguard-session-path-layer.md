@@ -20,12 +20,12 @@ No existing solution fully satisfies this:
 nett builds its own mesh, in three layers:
 
 - **Session layer: WireGuard**, responsible only for encryption. Linux uses the kernel implementation; platforms without a kernel module use a Rust userspace implementation. No other encryption protocol is maintained alongside.
-- **Transport layer: pluggable**. UDP is the default; when UDP is restricted, TCP/TLS 443 is used; QUIC and obfuscation wrappers are added later. Encrypted packets are placed into these transports, and WireGuard itself is unchanged.
+- **Transport layer: pluggable**. UDP is the default; where WireGuard is blocked, obfuscated UDP carries it (ADR 0030), and when UDP is restricted, TCP/TLS 443 is used; QUIC is added later. Encrypted packets are placed into these transports, and WireGuard itself is unchanged.
 - **Path layer: the mesh** in the nett daemon (ADR 0013). For each pair of nodes it maintains candidate paths (direct LAN, direct public, through a relay, multi-hop relay), measures continuously, selects by score with hysteresis, and switches quickly when a path degrades. A switch only updates the peer address of the WireGuard session; the session and upper-layer connections are unaffected.
 
 Supporting rules:
 
-- All `public` nodes have relay capability, and the Hub chooses which relays are actually used; a relay only forwards encrypted packets;
+- Every `public` Linux machine can relay, and the user chooses which ones do (`nett site relay`); a relay only forwards encrypted packets;
 - A `dial-only` node connects to at least two `public` nodes;
 - Topology and keys are persisted locally on nodes, and nodes keep selecting paths and switching when the Hub is offline;
 - A LAN joins through one host running nett acting as the smart gateway;
@@ -47,6 +47,6 @@ Supporting rules:
 
 ## Consequences
 
-- The mesh is the largest piece of work in the project; M1 needs session management, the path layer, nett-relay and the TCP/TLS transport;
-- A Rust userspace WireGuard implementation needs to be evaluated and selected;
+- The mesh is the largest piece of work in the project; M1 needs session management, the path layer, the relay and the TCP/TLS transport;
+- The Rust userspace WireGuard implementation is gotatun (design/userspace.md section 3);
 - Links where both ends are behind NAT: hole-punched direct connection when at least one end has a cone NAT, or both ends have global IPv6 addresses (M1), otherwise connectivity goes through a relay; hole punching when both ends have symmetric NAT is in M2. The kernel WireGuard port belongs to the kernel; the mesh sends probes using this port as the source port and receives copies of probes through nftables, and switches only after the hole-punched path has been verified, without interrupting the current connection (design/mesh.md sections 6.1 and 7.1, ADR 0021).

@@ -40,11 +40,11 @@ nett differs in three ways. The Hub already gathers every machine's status, so a
 ```
 nett top  mac (node_01JD…)  100.88.0.4  dial-only, userspace WireGuard, port 53557      live
 
-PEER    ADDRESS     STATE      PATH           RTT     LOSS  IN          OUT         RTT
+PEER      ADDRESS     STATE      PATH           RTT     LOSS  IN          OUT         RTT
 edge-vps  100.88.0.1  connected  direct (obfs)  9.2 ms  0%    1.2 Mbit/s  48 kbit/s   ▁▁▁▂▁▁▁▁▁▁▁▁▁▁
-vps-02  100.88.0.6  connected  direct (obfs)  164 ms  0%    12 kbit/s   3.0 kbit/s  ▃▃▃▄▃▃▇▃▃▃▃▃▃▃
-nas     100.88.0.8  no path    -              -       -     -           -
-vps-03  100.88.0.5  connected  direct (obfs)  5.5 ms  0%    9.6 Mbit/s  320 kbit/s  ▁▁▁▁▁▁▂▁▁▁▁▁▁▁
+nas       100.88.0.8  no path    -              -       -     -           -
+vps-02    100.88.0.6  connected  direct (obfs)  164 ms  0%    12 kbit/s   3.0 kbit/s  ▃▃▃▄▃▃▇▃▃▃▃▃▃▃
+vps-03    100.88.0.5  connected  direct (obfs)  5.5 ms  0%    9.6 Mbit/s  320 kbit/s  ▁▁▁▁▁▁▂▁▁▁▁▁▁▁
 
 EVENTS
 12s ago  vps-02: path switched to direct 203.0.113.20:41820 (peer restarted)
@@ -62,20 +62,21 @@ EVENTS
 ## 5. `nett site top`
 
 ```
-nett site top  hub.example.com  5 machines  access rules v5                             live
+nett site top  hub.example.com  4 machines  access rules v5                             live
 
-MACHINE  HUB     VERSION  NETWORK               RELAY                PROBLEMS
-edge-vps   online  0.12.0   public, userspace     -                    -
-vps-02   online  0.12.0   public, userspace     4 members, 5 links  -
-mac      online  0.12.0   dial-only, userspace  -                    -
+MACHINE   HUB     VERSION  NETWORK               RELAY               PROBLEMS
+edge-vps  online  0.12.0   public, userspace     -                   -
+mac       online  0.12.0   dial-only, userspace  -                   -
+vps-02    online  0.12.0   public, userspace     4 members, 5 links  -
+vps-03    online  0.12.0   public, userspace     -                   -
 
-LINK           STATE      PATH           RTT     LOSS  JITTER  A→B         B→A         RTT
+LINK               STATE      PATH           RTT     LOSS  JITTER  A→B         B→A         RTT
 edge-vps - vps-02  connected  direct (obfs)  164 ms  0%    0.5 ms  12 kbit/s   3.0 kbit/s  ▃▃▃▄▃▃▇▃▃▃▃
-mac - vps-03   connected  direct (obfs)  4.8 ms  0%    0.2 ms  9.6 Mbit/s  320 kbit/s  ▁▁▁▁▁▁▂▁▁▁▁
+mac - vps-03       connected  direct (obfs)  4.8 ms  0%    0.2 ms  9.6 Mbit/s  320 kbit/s  ▁▁▁▁▁▁▂▁▁▁▁
 
 EVENTS
-12s ago  laptop  vps-02: path switched to direct 203.0.113.20:41820 (peer restarted)
-7m ago   mac     vps-02: path switched to relay 198.51.100.20:41822 (high loss)
+12s ago  edge-vps  vps-02: path switched to direct 203.0.113.20:41820 (peer restarted)
+7m ago   mac       vps-02: path switched to relay 198.51.100.20:41822 (high loss)
 
 ↑↓ select   enter details   t traffic or rtt   q quit
 ```

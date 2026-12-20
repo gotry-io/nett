@@ -53,7 +53,7 @@ The mesh itself runs no external command (hard rule 1); `nett resolver` is a sep
 ## 4. `nett whois <address>`
 
 - A query on the local socket, `{"v":1,"query":"whois","address":"100.88.0.6"}`, answered for every local user, as Tailscale's `whois` needs only read access (status.md section 3);
-- The mesh answers from verified admission material only: the member whose mesh or Edge address it is (node ID, name, mesh addresses, roles), or, for an address inside a prefix a member advertises, that gateway; otherwise "not a member". The name is shown as a label; the node ID and the verified material are the identity (mesh.md section 11);
+- The mesh answers from verified admission material and device credentials only: the member whose mesh or Edge address it is (node ID, name, mesh addresses, roles); for an address inside a prefix a member advertises, that gateway; for a device's address, the device (name, credential ID) and the machine whose relay it uses; otherwise that it belongs to no member this machine has verified. The name is shown as a label; the node ID and the verified material are the identity (mesh.md section 11);
 - `--json` prints the answer as is.
 
 ## 5. `nett ping <name or address>`
@@ -74,7 +74,7 @@ Runs a fixed list of checks on this machine, prints one line per check (`ok`, `w
 | Peers | a linked peer is unreachable or never connected | its candidates and their state: all relays failing points at the relay port, every direct candidate failing at the WireGuard port in the cloud's security group (the port list of mesh.md section 5.4) |
 | Clock | not synchronized | enable time synchronization; switching by time slot needs it (mesh.md section 8.4) |
 | Upgrade | the last upgrade failed | the reason recorded in `upgrade.json`; the next higher release is tried on its own |
-| Relay | this machine runs a relay but nett-relay has not fetched its assignment in the last minute | the relay service's log |
+| Relay | this machine's relay serves TLS but nett-relay has not asked for its ports in the last minute | the relay service's log |
 | Names | the responder does not answer this machine's own name, or the system resolver does not send `nett.internal` to it | per section 3 |
 | Units (Linux) | `nett.service` or `nett-relay.service` in `/etc/systemd/system` overrides nett's | move it away (release.md section 5) |
 | Host firewall (Linux) | ufw is on, denies incoming connections and has no rule for `nett0`: it drops what nett's own filter lets in, in-tunnel probes included, so other members see this machine as unreachable. A warning when this machine's relay sits behind a reverse proxy, no ufw rule lets TCP reach the address nett-relay listens on for it, and no connection to that address is established: a proxy in a container reaches that address as incoming traffic, which ufw drops, while a proxy on the host comes over the loopback interface, which ufw accepts, so an established connection shows that the proxy gets through. Only root reads ufw's rules: run as another user, the check says so instead of judging them | `sudo ufw allow in on nett0`: nett filters the interface itself (mesh.md section 12), so this opens nothing the access rules do not allow; `sudo nett install` says the same when it finds this. For the relay, `sudo ufw allow from <the proxy's container network> to <address> port <port> proto tcp` |

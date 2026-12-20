@@ -2,7 +2,7 @@
 
 Every problem fixed in nett belongs to a class: a rule that must hold, which the same mechanism can break in more than one place. This page is the one list of those classes. Each one says what must hold, how it breaks, where the design holds it, and which tests guard it. Fixing one place and leaving the others leaves the class open, so a fix starts from its class (CLAUDE.md, "Handling problems").
 
-- **Adding**: a fixed problem gets a test that reproduces it, and the test is listed under the problem's class. A problem whose mechanism no class covers starts a new class. Where the problem was found and when goes in the CHANGELOG and the commit, not here;
+- **Adding**: a fixed problem gets a test that reproduces it, and the test is listed under the problem's class. A problem whose mechanism no class covers starts a new class. Where and when the problem was found is not recorded here;
 - **Converging**: when a fix adds a place to a class, check whether one general mechanism can replace the class's places. Before each minor version (0.4.0, 0.5.0, ...) every class is reviewed: two classes that share a mechanism become one, a rule enforced case by case moves to one mechanism, a guard that a broader one covers goes, and each "Not yet guarded" item gets a test or a reason;
 - **Checked**: CI checks that every test named here exists and that every lab scenario and CI step named here runs in CI (`scripts/check-failure-classes.sh`). A guard that does not run does not guard.
 
@@ -72,13 +72,13 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A transport's loopback port that failed to open is opened again with backoff, without waiting for a configuration change, on the TLS and the obfuscated transport alike (mesh.md section 5.3);
 - A record of a blocked endpoint ends once no candidate leads to that endpoint, so a peer that moved to another address or port is tried there (obfuscation.md section 5);
 - The program of a release that could not be fetched is fetched again later, by nodes and by the Hub, after 1 minute and then twice as long each time up to an hour; a version is marked failed only when fetching again cannot change the outcome (release.md section 7);
-- The version of a machine's advertised routes keeps counting after all of them are removed (site.md section 5.2);
+- The version of a machine's advertised routes keeps counting after all of them are removed;
 - A new desired state that changes a pair's candidates keeps the pair on the path it uses, with what was measured and reported of it, instead of starting the pair over: one end of a two-ended pair starting from the first relay while the other stays split the pair until it met again (mesh.md section 8.4);
 - A candidate a new desired state adds is probed every second for its first minute, as one at startup, also while the direct path in use is within 5 ms, where a candidate tried and never answered is left alone: a peer's new obfuscated port is taken without a restart (mesh.md section 7);
-- `nett site status` lists the problems of a machine that applied the latest push from the status it reports every 15 seconds, not from the reason it gave when applying, which describes that moment only (hub.md section 3.4);
+- `nett site status` lists the problems of a machine that applied the latest push from the status it reports when that changes, not from the reason it gave when applying, which describes that moment only (hub.md section 3.4);
 - launchd keeps the configuration it loaded: `sudo nett install` compares the fingerprint the loaded service carries with the current configuration, not the file, which the service itself rewrites after an upgrade (release.md section 7);
 - On Linux the data plane follows the desired state: the daemon starts on the userspace data plane when the desired state it starts from gives the machine an obfuscated port and on kernel WireGuard otherwise, and an accepted desired state that needs the other one is saved and the daemon exits to start on it; the userspace data plane takes over the interface and probe copy rules kernel WireGuard left (userspace.md section 4.2);
-- The DNS responder judges each query by the names and the devices in effect once the query has arrived, also among the queries it reads in one batch: a device's query sent after the machine learned the device is forwarded (names-and-diagnostics.md section 2.1);
+- The DNS responder judges each query by the names and the devices in effect once the query has arrived, also among the queries it reads in one batch: a device's query sent after the machine learned the device is forwarded;
 - A member is a WireGuard peer only while the desired state connects the pair, and goes with its learned endpoint, session and keepalive when the connection does (mesh.md section 4).
 
 **Guards**
@@ -323,7 +323,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The target names of a release manifest are checked before the Hub names files after them, and the version and target a node asks for are only compared with what the Hub holds, never used as a path (release.md section 7);
 - A TLS connection nett-relay hands to the relay in the daemon gets nothing forwarded and no answer until an authenticated probe identifies its member, and nett-relay closes one the relay has not answered within 30 seconds (mesh.md section 5.3);
 - Every datagram on a machine's obfuscated port is opened with its key before WireGuard or the mesh reads it, and what does not open, a replay among it, gets no answer; which port a peer is answered through is learned only from a packet WireGuard authenticated, so a forged source address moves no peer's replies between the ports (userspace.md section 4.1);
-- JSON from outside is bounded in size before it is parsed and in depth while it is: the link request, which the Hub parses before it looks at the link code, a machine's status report and signed payloads go through one parser whose depth limit counts every level, those of a value it reads again included (hub.md sections 3.1 and 5, auth.md section 10.5);
+- JSON from outside is bounded in size before it is parsed and in depth while it is: the link request, which the Hub parses before it looks at the link code, a machine's status report and signed payloads go through one parser whose depth limit counts every level, those of a value it reads again included;
 - What the Hub reads before it knows the sender is as large as that request gets: a request head is at most 16 KiB, a link request at most 64 KiB, and on every other route the Hub checks the owner token, which is in the headers, before it reads the body (hub.md section 4, protocol.md section 11).
 
 **Guards**
@@ -415,7 +415,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 **Where it holds**
 
 - Both ends of a TLS relay connection turn Nagle's algorithm off: the TLS transport when it connects, nett-relay when it accepts (mesh.md section 5.3);
-- A served port's forwarder turns it off on both of its connections (mesh.md section 12.1);
+- A served port's forwarder turns it off on both of its connections;
 - A TLS relay connection that falls behind sends its newest packets: each end's send queue keeps 32 and drops the oldest, and the probe that opens the connection goes first and is never dropped (mesh.md section 5.3);
 - Every socket that carries tunnel traffic asks for a 1 MiB receive buffer: the WireGuard port socket, the relay's sockets, and the transports' loopback ports and the obfuscated transport's socket to its relay (userspace.md section 4);
 - The mesh opens each new loopback port of the transports before it points WireGuard at it, and the transports take it from there; targets that stay keep their task and connection when others change (mesh.md section 5.3);
@@ -438,7 +438,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 ## 10. A secret is readable only where it is meant to go
 
-**Holds**: private keys, tokens, obfuscation keys and the site's relay key are written out only where they are meant to go: the files that keep them (`0600`), and the messages that deliver them to the process that uses them. Everywhere else, a log line, an error, an event file or a `Debug` print, they read as redacted (hard rule 10).
+**Holds**: private keys, tokens, obfuscation keys and the site's relay key are written out only where they are meant to go: the files that keep them (`0600`; a desired state nett-node writes new is `0640`, in a directory only root enters, ADR 0035), and the messages that deliver them to the process that uses them. Everywhere else, a log line, an error, an event file or a `Debug` print, they read as redacted (hard rule 10).
 
 **Breaks when** a type that holds a secret derives `Debug` or `Serialize`, and a structure that contains it is logged or written to an event file whole.
 
@@ -555,14 +555,14 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: what a program's bounds let it hold at once (connections, sockets) is sized from the use it serves and fits in the limits the system and the service manager give its process, and a limit the program may raise itself is raised before the bound is needed rather than inherited from a default sized for other programs. At a full bound, a connection nett carries for another program waits for a place instead of being refused (hard rule 14).
 
-**Breaks when** a bound is sized on its own, or fails what arrives beyond it. launchd starts a service with 256 open files, so the nett daemon on macOS ran out of descriptors well before the connections its served ports allow, two descriptors each, and reset every connection beyond that unread: a web page that loads a hundred files at once through a served port failed to load. A bound that closes each connection beyond it fails the same way at a busier moment: the reverse proxy in front of the port answers the request with an error, where waiting only makes the page load more slowly. A queue in front of the bound that is shorter than it loses what the bound would hold: 1024 connections opened at once through a smart gateway, behind the standard library's listen queue of 128, left 83 of them connected on the member and absent on the gateway until the member closed them 30 seconds later.
+**Breaks when** a bound is sized on its own, or fails what arrives beyond it. launchd starts a service with 256 open files, fewer than the connections of the served ports need at two descriptors each: a daemon that keeps that limit runs out well below its bound and resets each connection beyond that unread, as when a web page loads a hundred files at once. A bound that closes each connection beyond it fails the same way at a busier moment: the reverse proxy in front of the port answers the request with an error, where waiting only makes the page load more slowly. A queue in front of the bound that is shorter than it loses what the bound would hold: in a burst longer than the queue, such as the 128 of the standard library, some connections are open on the member and absent on the gateway until the member sends again or closes them.
 
 **Where it holds**
 
 - Each nett service raises its soft limit on open files to the hard limit when it starts, and knows what its bounds hold at once; a hard limit below that is listed as a problem by the nett daemon and logged as an error by nett-relay and the Hub (architecture.md section 13.2, status.md section 6).
 - Served ports forward 1024 connections at once, and one beyond waits until another closes; the relay's public entry and the Hub refuse a connection over their bound at once, since their clients are nett's own programs, which retry (architecture.md section 13.2).
 - A smart gateway without nftables forwards 1024 connections at once, within the same bound as served ports, and drops the first packet of one beyond, so the member's TCP sends it again until a place frees (mesh.md section 10.2).
-- The listen queue of a served port and of the forwarding port is as long as the bound, so a burst of handshakes the bound lets through waits in it; behind a shorter queue the system answers the burst with SYN cookies and drops a final ACK that finds the queue full, and the client stays connected to nothing until it sends again (architecture.md section 13.2).
+- nett asks for a listen queue as long as the bound for a served port and for the forwarding port, so a burst of handshakes the bound lets through waits in it, up to the system's own cap (4096 by default on Linux, 128 on macOS); behind a shorter queue the system answers the burst with SYN cookies and drops a final ACK that finds the queue full, and the client stays connected to nothing until it sends again (architecture.md section 13.2).
 
 **Guards**
 

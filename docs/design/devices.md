@@ -64,7 +64,7 @@ $ nett site device remove phone
     "device_id": "dev_…",
     "credential_id": "dcr_…",
     "public_key": "…",
-    "addresses": { "ipv4": "100.88.0.9", "ipv6": "fd…::9" }
+    "addresses": { "ipv4": "100.88.0.10", "ipv6": "fd…::a" }
   }
   ```
 
@@ -108,7 +108,7 @@ The signing tool writes the file with mode `0600`, refusing to overwrite an exis
 # phone.conf
 [Interface]
 PrivateKey = …
-Address = 100.88.0.9/32, fd…::9/128
+Address = 100.88.0.10/32, fd…::a/128
 MTU = 1280
 DNS = <the DNS machine's mesh IPv4>, nett.internal   # only with --dns
 

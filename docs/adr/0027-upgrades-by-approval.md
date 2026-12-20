@@ -15,8 +15,8 @@ Comparable products leave the decision to the administrator: automatic updates a
 
 ## Decision
 
-- **The Hub holds a release, and relays it only as the user approves**: it fetches the release manifest and mirrors the programs as before (ADR 0025), so an approved upgrade starts at once from its copy, and shows the release as available. It relays the release to a machine, and upgrades itself, only up to the version the user approved for that machine and for the Hub;
-- **The user approves from the computer that holds the site**: `nett site upgrade` approves the release the Hub holds for the Hub and every machine, `nett site upgrade <machine>...` for those machines only, and `nett site upgrade --hub` for the Hub alone. The Hub upgrades before the machines approved with it; then each machine upgrades as before, verifying the release signature and rolling back a version that does not settle (release.md section 7);
+- **The Hub holds a release, and relays it only as the user approves**: it fetches the release manifest and mirrors the programs (ADR 0025), so an approved upgrade starts at once from its copy, and shows the release as available. It relays the release to a machine, and upgrades itself, only up to the version the user approved for that machine and for the Hub;
+- **The user approves from a computer that signs the site**: `nett site upgrade` approves the release the Hub holds for the Hub and every machine, `nett site upgrade <machine>...` for those machines only, and `nett site upgrade --hub` for the Hub alone. The Hub upgrades before the machines approved with it; then each machine upgrades, verifying the release signature and rolling back a version that does not settle (release.md section 7);
 - **Approvals are part of the site**, pushed to the Hub with it, as the version each machine and the Hub may be upgraded to. They are not signed: they decide when a genuine release is installed, never what is installed, which the release signature decides on every machine;
 - **Nothing is approved by default**: a site whose user approves nothing stays on the versions it runs, and `nett site status` says which release is available and the command that approves it.
 
@@ -30,7 +30,7 @@ Comparable products leave the decision to the administrator: automatic updates a
 
 - **Automatic upgrades by default, staged** (one machine first, the rest after it settles): limits how far a bad release reaches, but still at a time no one chose; it can be added as a setting the user turns on, when one is wanted;
 - **Signed approvals that machines check themselves**: protects against a Hub that relays a genuine release early, which installs nothing the release signature does not allow; the cost is a signed artifact and a check on every machine for no gain in what can run;
-- **Only `--releases off` on the Hub**: all or nothing for the whole site, on the Hub host instead of the computer that holds the site.
+- **Only `--releases off` on the Hub**: all or nothing for the whole site, on the Hub host instead of a computer that signs the site.
 
 ## Consequences
 

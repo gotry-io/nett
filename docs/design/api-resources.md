@@ -1,7 +1,7 @@
 # API Resource Model
 
 - Status: draft
-- Phase: P0 (resources are implemented in M1, see section 8)
+- Phase: P0 design; M1 implements the `site` resource, and the others come with the web console (section 8)
 - Related: [architecture.md](../architecture.md), ADR [0003](../adr/0003-api-and-protocols.md), [0006](../adr/0006-auth-and-passkey-signing.md), [0015](../adr/0015-origin-identity-and-lan-default-deny.md), [0019](../adr/0019-mesh-only.md)
 
 ## 1. Scope
@@ -87,7 +87,7 @@ Read-only resources (such as `events`) have no `spec`.
 
 ### 2.6 Errors
 
-Uses RFC 9457 (`application/problem+json`) with a stable `code`:
+Uses RFC 9457 (`application/problem+json`). M1 returns `title` and `detail`; the other fields are added with the web console:
 
 ```json
 {
@@ -112,7 +112,7 @@ Uses RFC 9457 (`application/problem+json`) with a stable `code`:
 |---|---|---|
 | **Low** | Changing names and labels | Modify the resource directly |
 | **Medium** | Changing a link's policy override (`link.set_policy`) | Through a change set: plan → apply |
-| **High** | Enabling a module, setting a node role (such as `edge`), adding a device or device credential, widening access rules, advertising routes, revoking a node | Through a change set, requiring passkey signature approval |
+| **High** | Enabling a module, setting a node role (such as `edge`), adding a device or device credential, widening access rules, advertising routes, revoking a node | Through a change set, requiring the user's signature |
 
 - Medium- and high-risk writes do not modify the resource directly but create a `change`. When the write endpoint of the corresponding resource is called directly, the Hub returns `202` and the newly created `change`;
 - **Lowering privileges** (disabling a module, revoking a token, disabling a device, narrowing access rules) is always treated as low risk and can be executed directly;
@@ -134,22 +134,23 @@ For example `POST /api/v1/nodes/node_…/actions/remove`. Actions are also subje
 
 | Area | Resource | Phase | spec written by | status written by |
 |---|---|---|---|---|
-| Identity and access | `owner` | M1 | User | Hub |
-| | `trust` (trust anchor list) | M1 | User (signed) | Hub |
-| | `signers` (signing computers) | M1 | User (signed, in `trust`) | Hub |
-| | `passkeys` | M1 | User | Hub |
-| | `sessions` | M1 | — | Hub |
-| | `api-tokens` | M1 | User | Hub |
-| Nodes | `nodes` | M1 | User | Node, Hub |
-| | `enrollment-tokens` | M1 | User | Hub |
-| | `node-policies` | M1 | User (signed) | Node |
-| Activity | `events` | M1 | — | Hub |
-| System | `hub`, `releases`, `backups` | M1 | User | Hub |
-| Mesh | `links` | M1 | User (policy override) | Node, Hub |
-| | `devices` | M1 | User (signed) | Hub, node |
-| | `device-credentials` | M1 | User (signed) | Hub |
-| | `access-rules` | M1 | User (signed) | Hub |
-| | `hostnames` | M1 | User, Hub | Hub |
+| Identity and access | `owner` | With the web console | User | Hub |
+| | `trust` (trust anchor list) | With the web console | User (signed) | Hub |
+| | `signers` (signing computers) | With the web console | User (signed, in `trust`) | Hub |
+| | `passkeys` | With the web console | User | Hub |
+| | `sessions` | With the web console | — | Hub |
+| | `api-tokens` | With the web console | User | Hub |
+| Nodes | `nodes` | With the web console | User | Node, Hub |
+| | `enrollment-tokens` | With the web console | User | Hub |
+| | `node-policies` | With the web console | User (signed) | Node |
+| Activity | `events` | With the web console | — | Hub |
+| System | `hub`, `releases`, `backups` | With the web console | User | Hub |
+| Mesh | `links` | With the web console | User (policy override) | Node, Hub |
+| | `devices` | With the web console | User (signed) | Hub, node |
+| | `device-credentials` | With the web console | User (signed) | Hub |
+| | `access-rules` | With the web console | User (signed) | Hub |
+| | `hostnames` | With the web console | User, Hub | Hub |
+| Site | `site` (the site model, hub.md section 4) | M1 | User (signed) | Hub |
 | Changes | `changes` | With the web console | User, API token | Hub |
 | | `action-types` | With the web console | — | Hub (built in) |
 
@@ -211,7 +212,6 @@ The plaintext token is returned only once, in the creation response. Action: `re
 | `status.platform` | `os`, `distro`, `kernel`, `arch` |
 | `status.install_method` | `native` / `container` (nett's image, design/container.md) / `haos_app` (Home Assistant OS app); the console uses it to show only the modules that are available |
 | `status.capabilities` | Detection results such as `wireguard_kernel`, `tun`, `docker`, `root` |
-| `status.hard_deny` | Modules forbidden locally on the node (read-only, reported by the node) |
 | `status.modules` | The state of each module: `{ name, enabled, state, message }` |
 | `status.reachability` | `public` / `dial-only`, plus the detected external address and ports that need to be opened but are not reachable |
 | `status.addresses` | LAN address, mesh address, Edge address (when the node has the `edge` role) |
@@ -229,7 +229,7 @@ A node's module permissions are not changed in `spec` but through `node-policies
 | `spec.node_name` | The node's name after enrollment |
 | `spec.modules` | Modules enabled initially |
 | `spec.labels` | Initial labels |
-| `spec.expires_at` | Expiry time (30 minutes by default, at most 24 hours) |
+| `spec.expires_at` | Expiry time, 30 minutes after creation |
 | `spec.enrollment_public_key` | The enrollment public key generated by the signing tool (the private key lives only in the token, see `auth.md` section 8.1) |
 | `status.phase` | `active` / `used` / `expired` / `revoked` |
 | `status.node_id` | The node ID assigned at creation; the node enters `pending` at the same time |
@@ -241,15 +241,15 @@ A node's module permissions are not changed in `spec` but through `node-policies
 |---|---|
 | `spec.node_id` | Target node |
 | `spec.modules` | Modules allowed to be enabled |
-| `spec.roles` | Roles: `relay`, `subnet_router` (smart gateway), `edge` (runs Edge on this machine and declares how to recognize traffic sent by Edge: the address of the container Edge runs in, or the system user when running natively); signed by `node.set_roles` |
+| `spec.roles` | Roles: `subnet_router` (smart gateway), `edge` (runs Edge on this machine and declares how to recognize traffic sent by Edge: the address of the container Edge runs in); signed by `node.set_roles` |
 | `spec.addresses` | Mesh address; with the `edge` role, also the Edge address |
 | `spec.serve` | TCP ports the mesh forwards from the mesh address to the same port on `127.0.0.1` (ADR 0028) |
 | `spec.advertised_routes` | Advertised LAN prefixes (signed by `node.advertise_routes`) |
 | `spec.enrollment_public_key` | Enrollment public key, used to verify admission proofs |
 | `spec.policy_version` | Only increases |
-| `spec.signature` | Passkey signature (may be omitted when lowering privileges) |
+| `spec.signature` | Signature of a signing computer's key or the recovery key, later also of a passkey |
 | `status.phase` | `pending` / `applied` / `rejected` |
-| `status.reason` | Why it was rejected (such as invalid signature, version too old, hit a local hard deny) |
+| `status.reason` | Why it was rejected (such as invalid signature, version too old) |
 
 ### 5.3 Activity: `events`
 
@@ -266,8 +266,8 @@ Read-only and append-only; serves as both the audit log and the activity timelin
 | `summary` | A one-sentence description for the timeline |
 | `details` | Structured details; sensitive values are redacted |
 
-- Recorded: all write operations and security events (login, token creation and revocation, signing, enrollment, and so on); queries are not recorded;
-- Retained for 90 days by default; the API provides no deletion;
+- Recorded in M1: each machine's connections, enrollment, departure, configuration results and upgrades, kept for 30 days and at most 100 per machine (hub.md section 8); the API provides no deletion;
+- With the web console: all write operations and security events (login, token creation and revocation, signing, and so on); queries are not recorded;
 - Can be filtered by time, actor, action and target resource; real-time streaming is in section 7.
 
 ### 5.4 System
@@ -290,14 +290,14 @@ Read-only and append-only; serves as both the audit log and the activity timelin
 | `status.rtt_ms`, `status.loss`, `status.jitter_ms` | Current quality |
 | `status.candidates` | Candidate paths and their scores |
 | `status.switched_at`, `status.switch_reason` | Time and reason of the most recent switch |
-| `spec.policy` | Optional policy override: prefer direct, force via a given relay, fix the transport |
+| `spec.policy` | Optional policy override (unscheduled, see the roadmap): prefer direct, force via a given relay, fix the transport |
 
 **`devices`**
 
 | Field | Description |
 |---|---|
 | `spec.name`, `spec.kind` | Name; `phone` / `laptop` / `other` |
-| `spec.relay_node_id` | The node whose relay the device connects through (`devices.md` section 6) |
+| `spec.relay_node_id` | The node whose relay the device connects through (`devices.md` section 7) |
 | `spec.disabled` | When disabled, all of the device's credentials become invalid immediately (lowering privileges, executed directly) |
 | `status.last_handshake_at` | The most recent handshake among all credentials |
 
@@ -380,8 +380,8 @@ Uses SSE:
 
 | Endpoint | Contents |
 |---|---|
-| `GET /api/v1/streams/events` | Newly added activity events |
-| `GET /api/v1/streams/resources?kind=nodes` | Resource changes (`status` updates), for the console to refresh |
+| `GET /api/v1/streams/events` (with the web console) | Newly added activity events |
+| `GET /api/v1/streams/resources?kind=nodes` (with the web console) | Resource changes (`status` updates), for the console to refresh |
 | `GET /api/v1/streams/links` | Each machine's status reports and its samples every 2 seconds, which the machines send while a stream is open; for `nett site top` (design/top.md section 6) |
 
 The number of connections is capped; idle connections periodically send comment lines to stay alive.
@@ -390,8 +390,8 @@ The number of connections is capped; idle connections periodically send comment 
 
 | Phase | Resources |
 |---|---|
-| M1 | `owner`, `trust`, `signers`, `nodes`, `enrollment-tokens`, `node-policies`, `events`, `hub`, `releases`, `backups`; site: `site` (the site model, with its revision and the signature of the computer that pushed it, hub.md section 4); mesh: `links`, `devices`, `device-credentials`, `access-rules`, `hostnames` (node names and aliases), `whois` |
-| Added with the web console (ADR 0024) | `passkeys`, `sessions`, `api-tokens` (`script`), `changes`, `action-types` |
+| M1 | `site` (the site model, with its revision and the signature of the computer that pushed it, its status, updates and events, hub.md section 4), `link`, `signers/{id}/link`, `streams/links` |
+| Added with the web console (ADR 0024) | `owner`, `trust`, `signers`, `nodes`, `enrollment-tokens`, `node-policies`, `events`, `hub`, `releases`, `backups`, `links`, `devices`, `device-credentials`, `access-rules`, `hostnames` (node names and aliases), `whois`, `passkeys`, `sessions`, `api-tokens` (`script`), `changes`, `action-types`, `streams/events`, `streams/resources` |
 
 ## 9. Open questions
 

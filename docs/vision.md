@@ -24,7 +24,7 @@ nett is designed as an open-source project: anyone can deploy it on their own ma
 
 - **Hub**: the center, that is, the mesh control plane. It handles node enrollment and signed admission, devices and credentials, access rules, hostnames and the external API; it is not on the data path, and the mesh keeps working while it is offline;
 - **The nett daemon**: one process per machine, running directly on the system (not in a container) (ADR 0013). Its **mesh** is responsible for WireGuard, path selection and switchover, DNS and access rules, and its TLS transport carries traffic when UDP is unavailable. **nett-node**, the control agent, runs beside the mesh on a thread of its own: it handles enrollment, connects to the Hub, upgrades, hands the signed mesh configuration to the mesh, and reports status. The mesh keeps working while nett-node or the Hub is away;
-- **nett-relay**: a low-privilege process on nodes that are reachable from outside, responsible for relay forwarding and the public transport entry point;
+- **nett-relay**: a low-privilege process on machines whose relay serves TLS; it terminates the relay's public TCP and hands the ciphertext to the relay in the nett daemon (ADR 0032);
 - **Command line `nett`**: the operating interface. On the user's computer it defines and signs the whole network and shows all machines; on each machine it handles installation and troubleshooting. What gets signed is computed and displayed by the command line locally, not through the Hub (ADR 0024). A web console is added later as a graphical interface on the same API. The mobile app arrives in M3; until then, phones join the mesh with any WireGuard client, from the standard configuration.
 
 The reverse proxy at the entry node (Edge) is run by the user and can be any implementation (Caddy, nginx, Traefik, and so on); nett neither generates nor manages its configuration. It only makes sure the proxy's origin traffic is encrypted through the mesh and lets services that need the real IP recognize it (ADR 0015, 0019).
@@ -35,7 +35,7 @@ The reverse proxy at the entry node (Edge) is run by the user and can be any imp
 |---|---|
 | **Path selection and switchover** | LAN direct, public direct, via relay, multi-hop relaying, hole punching; continuous measurement, automatic path selection and switching, with in-flight connections kept alive |
 | **Transports** | UDP, TLS, QUIC and obfuscated transports; automatic fallback to other transports when UDP is blocked |
-| **Relay** | Nodes reachable from outside run nett-relay, which only forwards encrypted packets and does not decrypt mesh traffic |
+| **Relay** | Nodes reachable from outside can relay: the relay in the nett daemon only forwards encrypted packets and does not decrypt mesh traffic |
 | **LAN access** | LAN smart gateway: other hosts at home join the mesh through the smart gateway without installing nett |
 | **Phone access** | End to end with each machine, through a relay, with any WireGuard client, from the standard configuration; direct paths to home with the phone app |
 | **Hostnames and access control** | Node hostnames and aliases; identity lookup (`whois`); access rules: default deny, allow by rule |
@@ -67,7 +67,7 @@ When M1 is done: hand-written tunnels, home broadband port forwarding and existi
 | **High performance** | Mesh encryption uses WireGuard, done by the kernel on Linux; bulk traffic prefers the direct path and avoids relays |
 | **Adapts to complex networks** | LAN, public internet, mainland China, cross-border; home broadband without inbound 80/443, NAT-based VPSes, links where UDP is throttled or identified |
 | **High availability** | Automatic switching when a path jitters, breaks or a node goes offline, with connections kept alive; no single point; the mesh is unaffected when the Hub is offline |
-| **Multi-platform** | Linux, Synology DSM, macOS (native mesh membership), containers on Linux and macOS (nett's image, with services sharing its network), Home Assistant OS (runs as an app); phones join with any WireGuard client, from the standard configuration; iOS, Android apps and Windows in M3. See architecture.md section 14 for the support matrix |
+| **Multi-platform** | Linux, Synology DSM, macOS (native mesh membership), containers on Linux and macOS (nett's image, with services sharing its network), Home Assistant OS (as an app, unscheduled); phones join with any WireGuard client, from the standard configuration; iOS, Android apps and Windows in M3. See architecture.md section 14 for the support matrix |
 | **General purpose** | Open-source project: does not depend on a specific cloud vendor, region or network environment; differences between environments are handled by capability detection and measurement, not hard-coded |
 | **One language** | The command line, API error messages, the web console and the documentation are in plain English, in one version without translations |
 | **Single user** | Each deployment serves a single user; no multi-tenancy |

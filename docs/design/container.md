@@ -42,7 +42,7 @@ volumes:
 - The member is the machine named in `nett site add`; its access rules, Edge and routes are set with `nett site` like any other member's (site.md);
 - The service listens in the container's network namespace, so members reach it at the member's mesh address, as the access rules allow, and it sees the mesh source address of each connection, an Edge address included (ADR 0015), whether the host is Linux or macOS;
 - The service's own published ports keep working beside the mesh, on the host's addresses;
-- `docker compose exec nett nett status` shows the member as `nett status` does on a machine (status.md), and `nett diagnose` works the same way.
+- `docker compose exec nett nett status` shows the member as `nett status` does on a machine (status.md), and `nett doctor` works the same way.
 
 ## 4. Processes
 
@@ -50,7 +50,7 @@ volumes:
 
 | Process | Capabilities | Notes |
 |---|---|---|
-| Supervisor (`nett container`) | Keeps only what the nett daemon needs, and the right to drop capabilities for the processes it starts; drops the rest when it starts | Starts the nett daemon, restarts it when it exits after 2 seconds, doubling to at most 30 seconds (from 2 seconds again after a run of a minute), reaps every process in the container, and on `SIGTERM` stops it within Docker's stop timeout. Reads nothing from the network |
+| Supervisor (`nett container`) | Keeps only what the nett daemon needs, and the right to drop capabilities for the processes it starts; drops the rest when it starts | Starts the nett daemon, restarts it when it exits, after 4 seconds, doubling to at most 30 seconds (after 2 seconds when it had run for a minute), reaps every process in the container, and on `SIGTERM` stops it within Docker's stop timeout. Reads nothing from the network |
 | nett daemon (`nett daemon --dir /var/lib/nett`) | `NET_ADMIN`, `NET_RAW`, `NET_BIND_SERVICE` | The one nett process of a machine (ADR 0013), in the container's network namespace: the mesh with kernel WireGuard, or the userspace data plane over the TUN device when the kernel has no WireGuard (userspace.md); the TLS transport; and nett-node, which receives the desired state from the Hub, hands it to the mesh and upgrades (section 6). It starts no services: the container runs no relay |
 
 - Both processes log to the container's output, which `docker logs` shows;
@@ -69,7 +69,7 @@ volumes:
 The container upgrades as ADR 0026 decides, in the same container and the same network namespace:
 
 - **Starting**: the image's `nett` looks in `/var/lib/nett` for `nett` and `nett.minisig`. When the signature holds for the release keys built into the image's program and the signed comment names its target and a higher version (release.md section 7), it runs that file, through the open file, as `nett container`; otherwise it runs itself, and deletes the programs in the volume when they are not newer than itself (a newer image was pulled). Every `nett` command in the container (`docker compose exec nett nett status`) runs the same program, so the command matches the services: the image sets `NETT_STATE_DIR=/var/lib/nett`, which tells `nett` where to look;
-- **Placing**: once the user has approved a higher release for this member (release.md section 7), nett-node fetches and verifies its program from the Hub or the website as on a machine, writes it to `nett.new` with its signature, keeps the program it replaces as `nett.previous` (with its signature), renames the new one into place and records the upgrade marker. Then the nett daemon exits; the supervisor finds the new version in place, waits until no other process runs in the container, and runs the image program's check, which runs the new version as the container's first process. WireGuard sessions in the kernel stay up while the nett daemon restarts, as on Linux (release.md section 7);
+- **Placing**: once the user has approved a higher release for this member (release.md section 7), nett-node fetches and verifies its program from the Hub or the website as on a machine, writes it to `nett.new` with its signature, keeps the program it replaces as `nett.previous` (with its signature), renames the new one into place and records the upgrade marker. Then the nett daemon exits; the supervisor finds the new version in place, ends every other process in the container, and runs the image program's check, which runs the new version as the container's first process. WireGuard sessions in the kernel stay up while the nett daemon restarts, as on Linux (release.md section 7);
 - **Settling**: the new version has settled when nett-node has connected to the Hub, or after five minutes of running. Until then, a nett daemon that exits, or one whose mesh does not answer on its local interface within 60 seconds, sends the container through the check again, which counts it as a start; so does the container itself exiting and being started by Docker. After three starts without settling, the check restores `nett.previous` (or, when there is none, runs the image's program), records the version with its reason in `upgrade.json` in the volume, and does not try it again; the next higher version is;
 - `nett site status` shows the member's version and its last upgrade problem like any machine's.
 

@@ -52,7 +52,7 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site signer link <name>` | A new link code for a signing computer that has not linked yet (section 3.1) |
 | `nett site signers` | List the signing computers |
 
-- Run only on the computer that holds the site, as an ordinary user, without `sudo`; the site directory defaults to `$XDG_CONFIG_HOME/nett` (`~/.config/nett` when unset), and `--dir` can place it elsewhere;
+- Run only on a computer that signs the site, as an ordinary user, without `sudo`; the site directory defaults to `$XDG_CONFIG_HOME/nett` (`~/.config/nett` when unset), and `--dir` can place it elsewhere;
 - Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `alias`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`, `signer add`, `signer remove`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
 - Viewing commands (`rules`, `status`, `aliases`, `devices`, `signers`) output the full content with `--json`.
 
@@ -69,8 +69,8 @@ On a computer that holds the site's recovery key, run:
 
 # On the computer that holds the recovery key
 $ nett site signer add laptop nett_sgk_…
-Trust anchors v1 -> v2:
-  + signer laptop (sgn_01JF…)
+~ trust anchors v1 -> v2, signed by the recovery key
++ signing computer laptop: its key signs this site
 Sign with the recovery key and push? [y/N] y
 Pushed. 6 of 6 machines applied.
 On laptop, run within 1 hour (once):

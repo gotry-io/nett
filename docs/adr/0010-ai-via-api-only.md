@@ -25,4 +25,4 @@ nett only does mesh networking (ADR 0019), but AI agents may need to use nett, f
 ## Consequences
 
 - The API design must cover all UI capabilities and label every operation with a risk level;
-- API tokens have only one type, `script`, and tokens used by AI are the same as those of other scripts (design/auth.md section 6.2).
+- Tokens used by AI are `script` tokens, the same as those of other scripts (design/auth.md section 6.2); they are added with the web console (ADR 0024).

@@ -38,7 +38,7 @@ Goals:
 | Hub identity key | X25519 static key | The public key is pinned to the node at enrollment (the full public key is contained in the enrollment token, since the IK handshake needs it) |
 | Node identity key | X25519 static key | Generated locally on the node at enrollment; the private key never leaves the node; the Hub stores the mapping between the public key and the node ID |
 
-The Noise static keys serve directly as identity keys, with no separate signing key: the channel itself provides mutual authentication, and artifacts that need independent verification (node policies, trust anchors) are signed by the user's passkey or recovery key (see `auth.md`).
+The Noise static keys serve directly as identity keys, with no separate signing key: the channel itself provides mutual authentication, and artifacts that need independent verification (node policies, trust anchors) are signed by a signing computer's key or the recovery key (see `auth.md`).
 
 ### 3.2 Handshake (IK pattern, 1 round trip)
 
@@ -63,9 +63,9 @@ node                                                     Hub
 | `protocol_versions` | Range of supported protocol versions |
 | `node_version` | nett version |
 | `node_id` | Node ID; at enrollment, the ID pre-assigned in the token |
-| `admission_proof` | Carried only at enrollment: the signature by the enrollment private key over `{node ID, identity public key, mesh public key}`, that is, the JSON of the admission proof in `auth.md` section 10.5 (section 8.2); the identity public key in it must be the one used in the handshake |
+| `admission_proof` | Carried only at enrollment: the signature by the enrollment private key over `{node ID, identity public key, mesh public key}`, that is, the JSON of the admission proof in `auth.md` section 10.5 (`auth.md` section 8.2); the identity public key in it must be the one used in the handshake |
 | `boot_id` | Random ID of this process start, used to detect restarts |
-| `applied_generation` | The desired state generation applied locally (section 6) |
+| `applied_generation` | Reserved: 0, since every session starts with a full snapshot (section 6) |
 | `capabilities` | Optional feature flags (section 9) |
 
 | Welcome (Hub → node) | Description |
@@ -73,7 +73,7 @@ node                                                     Hub
 | `protocol_version` | The selected protocol version |
 | `hub_version` | Hub version |
 | `session_id` | ID of this session |
-| `server_time` | Server time, for clock calibration |
+| `server_time` | Server time; the node does not evaluate it yet |
 | `keepalive_secs` | Keepalive interval |
 
 At enrollment, Welcome is the same as usual: the node obtains the trust anchor list and its own admission material from the first desired state that follows, and checks that the fingerprint of the trust anchor list matches the one in the token (`auth.md` section 8.2).
@@ -118,17 +118,17 @@ A fatal error (such as a revoked node or a refused enrollment) is sent and then 
 
 | Category | Direction | Message | Purpose |
 |---|---|---|---|
-| Session | Both | `Ping` / `Pong` | Keepalive, round-trip time, clock offset |
+| Session | Both | `Ping` / `Pong` | Keepalive; `Pong` carries the server time |
 | | Both | `Goodbye` | Deliberate close, with a reason (upgrade, restart, shutdown) |
 | | node → Hub | `Leave` | The node leaves on its own (`nett leave`); the Hub marks the node `removed`, which lowers privileges and needs no signature |
 | | Both | `Error` | See 4.3 |
 | Desired state | Hub → node | `DesiredState` | Desired state snapshot or delta (section 6) |
 | | node → Hub | `StateAck` | Application result, reported per partition |
-| Inventory and status | node → Hub | `Inventory` | Platform, capabilities, addresses (the address this machine uses when connecting to the Hub, from which the Hub learns the public address of a `public` machine, hub.md section 5); the full version is sent on connect, changes afterwards |
-| | node → Hub | `ModuleStatus` | Status and conditions of each module |
-| Events | node → Hub | `NodeEvent` | Events that occur on the node: policy rejected, upgrade result, etc. |
-| Tasks | Hub → node | `Task` | A request to execute a change set step on the node (section 7) |
-| | node → Hub | `TaskUpdate` | Accepted, running, succeeded, failed, interrupted (`interrupted`), and the result |
+| Inventory and status | node → Hub | `Inventory` | Platform, capabilities, addresses (the address this machine uses when connecting to the Hub, from which the Hub learns the public address of a `public` machine, hub.md section 5); sent when the session opens |
+| | node → Hub | `ModuleStatus` | Status and conditions of each module; added with change sets (ADR 0024) |
+| Events | node → Hub | `NodeEvent` | Events that occur on the node: policy rejected, upgrade result, etc.; added with change sets (ADR 0024) |
+| Tasks | Hub → node | `Task` | A request to execute a change set step on the node (section 7); added with change sets (ADR 0024) |
+| | node → Hub | `TaskUpdate` | Accepted, running, succeeded, failed, interrupted (`interrupted`), and the result; added with change sets (ADR 0024) |
 | Backup | node → Hub | `BackupFetch` | Asks for the latest encrypted backup of the Hub, with the SHA-256 of the one the node has; sent on connect and every 6 hours (the Hub never initiates connections to nodes, hub.md section 8.2) |
 | | Hub → node | `Backup` | The encrypted backup and its SHA-256, when the node does not have it yet; up to 4 MiB, sent in chunks (section 4.1) |
 | Mesh | Hub → node | The mesh partition in `DesiredState` | Addresses, peer public keys and admission material, candidate paths, relay list |
@@ -147,15 +147,13 @@ The desired state is organized in partitions, each versioned independently:
 
 | Partition | Content | Phase |
 |---|---|---|
-| `trust` | Trust anchor list (signed) | M1 |
-| `policy` | Node policy (signed when it raises privileges) | M1 |
 | `hub_endpoints` | The Hub's endpoint list: a JSON array of `https://` addresses | M1 |
 | `release` | The release manifest (`release.json`, release.md section 7), sent to a node once the user has approved its version for that machine: the version and, per target, the URL, SHA-256 and signature of the program; the node verifies the program with the project public keys (primary and backup) built into `nett` and installs only higher versions (`auth.md` section 11.3). This is the only path for upgrades. When only this partition changes, the Hub sends it as an increment (`base_generation` equal to `generation`) | M1 |
-| `mesh` | Mesh topology, admission material, and revocations. Members, advertised routes, and access rule sets are signed artifacts, verified independently by the mesh (`mesh.md` section 4.1); node names are not signed and are used only for display (`status.md` section 5); nett-node only hands them over. The content is the mesh's desired state file (JSON), identical to the file the signing tool writes when no Hub is used (`hub.md` section 4) | M1 |
+| `mesh` | The trust anchor list, mesh topology, admission material, and revocations. Members, advertised routes, and access rule sets are signed artifacts, verified independently by the mesh (`mesh.md` section 4.1); node names are not signed and are used only for display (`status.md` section 5); nett-node only hands them over. The content is the mesh's desired state file (JSON), identical to the file the signing tool writes when no Hub is used (`hub.md` section 4) | M1 |
 
 - Each node has a monotonically increasing **generation**; a change in any partition increments it by one;
 - `DesiredState` carries `generation`, `base_generation`, and a number of partitions: when `base_generation` is empty it is a full snapshot, otherwise a delta relative to that generation;
-- On connect, if the node's `applied_generation` is too far from the current generation, or the Hub no longer keeps the corresponding deltas, the Hub sends a full snapshot.
+- On connect and on every change the Hub sends a full snapshot; only a change of `release` alone goes as an increment.
 
 ### 6.2 Applying and acknowledging
 
@@ -175,14 +173,13 @@ The desired state is organized in partitions, each versioned independently:
 A backup always lags behind the nodes: a node may already have applied a higher generation, higher-versioned signed artifacts, or received newer revocations. A restored Hub must not require nodes to go backwards:
 
 - The signing computers' copies of the site bring back everything signed since the backup (hub.md sections 4 and 8.2), and nodes accept artifacts by signature and version, never by generation, so the restored Hub's generations may start lower than before, and its first desired state for each node is a full snapshot;
-- Members remove a peer only because of a revocation: a member missing from the snapshot is not removed;
+- A member missing from the snapshot is not treated as revoked (`auth.md` section 10.4);
 - A node that enrolled after the backup was taken is not known to the restored Hub; `nett site invite` reconnects it (hub.md section 8.2);
-- When the Hub identity key is replaced, a backup is generated immediately (`auth.md` section 8.3): earlier backups contain the old key, and a Hub restored from them cannot handshake with nodes;
 - M1 acceptance uses a backup that lags behind the node state (roadmap.md).
 
 ## 7. Tasks
 
-The steps of a change set that need a node to execute them are delivered as tasks:
+Added with change sets (ADR 0024). The steps of a change set that need a node to execute them are delivered as tasks:
 
 ```protobuf
 message Task {
@@ -207,17 +204,16 @@ message Task {
 |---|---|
 | Keepalive | A `Ping` every 25 seconds (also to keep intermediate proxies from dropping the connection as idle); 3 consecutive unanswered pings count as disconnected |
 | Reconnection | Exponential backoff, starting at 1 second with a cap of 60 seconds, with random jitter; it starts again at 1 second after a `Goodbye` from the Hub, and after a session that lasted longer than 60 seconds |
-| Endpoint selection | Try the endpoints in the Hub-delivered list concurrently and pick the first to complete the handshake; after connecting to a fallback endpoint, periodically retry the preferred endpoint. The list keeps at least one endpoint that does not go through the mesh: the control connection can route through the mesh but must not rely on it alone, otherwise one wrong mesh configuration would leave the node never receiving a correction again. A fallback endpoint through another entry node is forwarded to the Hub by that reverse proxy, and the user maintains that configuration |
-| Session | No session resumption; every reconnect performs a fresh handshake and catches up state through `applied_generation` and unacknowledged task results |
-| Clock | Estimate the offset from the server time in `Pong`; report an event when the offset exceeds 30 seconds |
+| Endpoint selection | The node connects to the one address in its Hub configuration (hub.md section 7), which does not go through the mesh. Several endpoints are not built yet: the node then tries the endpoints in the Hub-delivered list concurrently and picks the first to complete the handshake; after connecting to a fallback endpoint, it periodically retries the preferred one. The list keeps at least one endpoint that does not go through the mesh: the control connection can route through the mesh but must not rely on it alone, otherwise one wrong mesh configuration would leave the node never receiving a correction again. A fallback endpoint through another entry node is forwarded to the Hub by that reverse proxy, and the user maintains that configuration |
+| Session | No session resumption; every reconnect performs a fresh handshake and gets a full snapshot |
 
 ## 9. Version compatibility
 
 - Protocol versions use "major.minor": different major versions are incompatible; minor versions make only incremental changes;
 - The Hub supports nodes of at least the current and the previous minor version; a node can likewise connect to a Hub of the previous minor version;
-- **Optional features** are negotiated through `capabilities` flags, for example `chunked_state`; both sides use only features both support;
+- **Optional features**: `Hello` carries `capabilities` flags, which the Hub does not evaluate yet;
 - When the Hub does not hold a program, or sends nothing for 10 seconds after `ProgramFetch`, the node fetches the program from the URL in the manifest (release.md section 7);
-- When a node's version is too old to be compatible, the Hub returns `UPGRADE_REQUIRED` but still lets it into **upgrade-only mode**: it receives only the `release` partition and upgrade tasks, so that it can complete an approved upgrade.
+- An **upgrade-only mode** for a node too old to be compatible is not built yet: the Hub would return `UPGRADE_REQUIRED` and deliver only the `release` partition, so that it can complete an approved upgrade.
 
 ## 10. Security
 
@@ -240,7 +236,7 @@ message Task {
 | Chunk reassembly | 8 MiB per stream, reassembled in memory: the mesh has to parse the whole desired state anyway, and the desired state file itself does not exceed 4 MiB (`mesh.md` section 17); 2 streams at the same time, released as soon as they are used |
 | Program download | Written to disk as it arrives, never held whole in memory; one at a time |
 | Samples | At most one a second, for at most 60 seconds after the last `SampleRequest` |
-| Completed task records | 7 days, at most 1000 entries; entries whose `deadline` has not passed are not evicted, and when full new tasks are rejected |
+| Completed task records (with change sets) | 7 days, at most 1000 entries; entries whose `deadline` has not passed are not evicted, and when full new tasks are rejected |
 
 | Item | Hub-side limit |
 |---|---|
@@ -260,20 +256,14 @@ M1 uses no compression; if snapshot size becomes a problem, per-message compress
 
 ## 12. Phased implementation
 
-Everything in this document is implemented in M1:
+M1 implements this document except what it marks as added later or not built yet:
 
 | Capability | Phase |
 |---|---|
-| Session: handshake, keepalive, reconnection, errors, version negotiation | M1 |
+| Session: handshake, keepalive, reconnection, errors | M1 |
 | Enrollment (admission proof), `Leave` | M1 |
 | Backup pull (`BackupFetch`) | M1 |
-| Desired state: `trust`, `policy`, `hub_endpoints`, `release`, `mesh` | M1 |
-| Inventory (platform, capabilities, addresses), module status, events | M1 |
-| Tasks (`node.*` actions, mesh actions); upgrades via the `release` partition | M1 |
+| Desired state: `hub_endpoints`, `release`, `mesh`; upgrades via the `release` partition | M1 |
+| Inventory (version, platform, addresses) | M1 |
+| Module status, node events, tasks (`node.*` actions, mesh actions) | Added with change sets (ADR 0024) |
 | `LinkReport`, `PathSwitch` | M1 |
-
-## 13. Open questions
-
-| Question | Description |
-|---|---|
-| How long the Hub keeps incremental state | Affects the ratio of deltas to full snapshots sent after reconnection |

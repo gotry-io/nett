@@ -5,7 +5,7 @@
 
 ## Context
 
-nett runs as one daemon on a machine, which holds the mesh, the TLS transport and nett-node, with nett-relay beside it on machines that relay (ADR 0013). Some machines can only run containers, and some services run in containers on hosts that also run nett. Measurements (architecture.md section 17) found:
+nett runs as one daemon on a machine, which holds the mesh, the TLS transport and nett-node, with nett-relay beside it on machines whose relay serves TLS (ADR 0013, ADR 0032). Some machines can only run containers, and some services run in containers on hosts that also run nett. Measurements (architecture.md section 17) found:
 
 - Docker's published ports on macOS drop the origin of the access: every client that reaches a container through a published port appears inside the container as the gateway address of the container network. On Linux, published ports keep the client's address;
 - Kernel WireGuard runs correctly in a container in Docker's Linux virtual machine on macOS (OrbStack) while the host has the enhanced mode of a proxy-style VPN app turned on.

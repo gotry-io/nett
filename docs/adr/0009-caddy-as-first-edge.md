@@ -20,8 +20,8 @@ The candidates differ markedly in resources and features. Measured with HTTPS te
 
 ## Decision
 
-- The Hub install script generates the reverse proxy configuration for the Hub's own console domain, using Caddy by default;
-- On the same 443 port, traffic for nett-relay's domain is handed over to nett-relay by SNI (for the handover method see ADR 0011);
+- `nett-hub init` prints the reverse proxy configuration for the Hub's domain, for Caddy by default, and `packaging/hub/` has a Compose example with it;
+- On the same 443 port, traffic for the relay's domain is handed over to nett-relay by host (for the handover method see ADR 0011);
 - This reverse proxy can also be the user's Edge at the same time, but nett generates only the two configuration sections for the Hub and nett-relay.
 
 ## Rationale

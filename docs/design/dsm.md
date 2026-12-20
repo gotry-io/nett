@@ -11,7 +11,7 @@ A Synology NAS on DSM 7 joins the mesh as a member, installed natively, upgraded
 
 | Included | Not included |
 |---|---|
-| The userspace data plane on Linux, chosen when the kernel has no WireGuard (DSM, old kernels) | nett-relay on DSM, and batched I/O in the userspace data plane, which comes before a userspace member is reachable from outside (userspace.md section 9) |
+| The userspace data plane on Linux, chosen when the kernel has no WireGuard (DSM, old kernels) | nett-relay on DSM: a relay there serves no TLS (`nett site relay <machine> --no-tls`) |
 | Service management on DSM: a unit that systemd 219 understands and a boot task | Names under `nett.internal` on the NAS itself: DSM has no systemd-resolved, so `nett resolver` does nothing there |
 | Installation, upgrades, uninstall and leave on DSM | |
 | The TLS transport on DSM (section 7) | |
@@ -35,12 +35,12 @@ The design rests on these properties of DSM 7 (7.4 is the reference; section 10 
 
 The same two steps as on other Linux machines (hub.md section 3.3): the install script puts the program in `/usr/local/lib/nett/nett` with the link `/usr/local/bin/nett` (release.md section 6), then `sudo nett install <token>`. SSH has to be enabled in DSM, and the user has to be in the `administrators` group to use `sudo`.
 
-`nett` recognizes DSM by `/etc.defaults/VERSION` and then uses the DSM layout below; the rest is the Linux code. There is no DSM package: a package cannot run as root or hold the capabilities a TUN needs, so it would need the boot task of section 6 anyway and add a package user and a Package Center entry on top. Comparable products need the same root step: Tailscale's package asks the user to add a root boot task, NetBird installs with its Linux install script and a boot task.
+`nett` recognizes DSM by `/etc.defaults/VERSION` and `/etc.defaults/synoinfo.conf` together and then uses the DSM layout below; the rest is the Linux code. There is no DSM package: a package cannot run as root or hold the capabilities a TUN needs, so it would need the boot task of section 6 anyway and add a package user and a Package Center entry on top. Comparable products need the same root step: Tailscale's package asks the user to add a root boot task, NetBird installs with its Linux install script and a boot task.
 
 ## 5. Data plane
 
 - The nett daemon uses kernel WireGuard when the kernel provides it, and otherwise the userspace data plane with the Linux TUN backend (userspace.md). It decides when it starts: a kernel that has no WireGuard family and no module to load for it gets the userspace data plane, and any other failure stays an error. The log records the choice and `nett status` shows it ("userspace WireGuard"). The same rule serves Linux with old kernels;
-- Filtering happens in the nett daemon before a packet reaches the TUN (userspace.md section 5), so it also comes before any destination NAT the system does, for example Docker's published ports (hard rule 6). nett adds no iptables rules on DSM: DSM rewrites the filter table at any time, so rules there would not hold. Nor are there nftables tables, which only the kernel data plane makes: `nett uninstall` and `nett leave` do not touch nftables where kernel WireGuard is missing, and DSM's kernel, which has no nftables, does not even answer such a request;
+- Filtering happens in the nett daemon before a packet reaches the TUN (userspace.md section 5), so it also comes before any destination NAT the system does, for example Docker's published ports (hard rule 6). nett adds no iptables rules on DSM: DSM rewrites the filter table at any time, so rules there would not hold. Nor are there nftables tables, which nett makes only where the kernel has WireGuard (userspace.md section 4.2): `nett uninstall` and `nett leave` do not touch nftables where kernel WireGuard is missing, and DSM's kernel, which has no nftables, does not even answer such a request;
 - The TUN interface `nett0` belongs to the nett daemon and goes away when it exits: a restart of the daemon, an upgrade included, interrupts mesh traffic until it is up again, as on macOS.
 
 ## 6. Services
