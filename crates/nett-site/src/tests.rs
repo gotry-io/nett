@@ -2065,17 +2065,6 @@ fn a_rule_links_a_device_with_its_machines() {
         .expect("composed")
         .expect("signed");
     assert!(own.device_relays.is_empty());
-
-    // For a machine on a release that does not know device links, the Hub leaves them out
-    let plain = own.without_device_links().expect("has links");
-    assert!(plain.devices.iter().all(|d| !d.linked));
-    assert!(plain.relay.as_ref().is_some_and(|r| r.devices.is_empty()));
-    assert!(plain.without_device_links().is_none());
-    let text = serde_json::to_string(&plain).expect("json");
-    assert!(
-        !text.contains("linked") && !text.contains("device_relays"),
-        "{text}"
-    );
 }
 
 #[test]
@@ -2218,7 +2207,6 @@ fn a_site_without_devices_serializes_as_before() {
     signed(&site, &mut state);
     let json = serde_json::to_string(&state).expect("json");
     assert!(!json.contains("devices"));
-    assert!(!json.contains("gateway"));
     assert!(!json.contains("revoked_credentials"));
     assert!(!json.contains("aliases"));
 }
@@ -2254,100 +2242,6 @@ fn a_device_with_dns_gets_a_rule_to_that_machine() {
     assert_eq!(linked(&state, "phone"), ["edge-vps", "nas"]);
     state.remove_device(&name("phone")).expect("removed");
     assert!(state.rules.is_empty());
-}
-
-/// A site a release up to 0.15 signed: its devices came through a gateway and reached every machine
-/// unless limited. It reads as devices without access, keeps working as signed until the next
-/// change, which withdraws the gateway role and the access, and is written so that such a release
-/// gives the devices no access either (design/devices.md section 9)
-#[test]
-fn a_site_from_before_device_links_loses_the_gateways_access() {
-    use nett_trust::payload::{
-        AccessRule, AccessRuleSet, Artifact, Payload, PayloadDoc, Role, RuleAction,
-    };
-    use nett_trust::signing::PayloadSigner as _;
-    let (_tmp, dir) = temp_dir("device-migration");
-    let (site, mut state) = device_site(&dir);
-    state
-        .allow(&["work".into()], &["edge-vps".into()], vec![tcp(80)], None)
-        .expect("allow");
-    signed(&site, &mut state);
-    let key = site.recovery().expect("recovery");
-    // What that release signed: the role, and a rule ahead of the site's own
-    let resign = |payload: &[u8], change: &dyn Fn(&mut Artifact)| {
-        let PayloadDoc::EnrollmentPolicy {
-            v,
-            mut artifacts,
-            expires_at,
-        } = Payload::parse(payload).expect("payload").doc().clone()
-        else {
-            panic!("a policy");
-        };
-        artifacts.iter_mut().for_each(change);
-        let doc = PayloadDoc::EnrollmentPolicy {
-            v,
-            artifacts,
-            expires_at,
-        };
-        key.sign_payload(doc.to_canonical().expect("canonical"))
-            .expect("signed")
-    };
-    let edge = state
-        .machines
-        .get_mut(&name("edge-vps"))
-        .and_then(|m| m.policy.as_mut())
-        .expect("policy");
-    edge.input = nett_trust::encoding::Sha256Digest::of(b"with the role");
-    edge.material.policy = resign(&edge.material.policy.payload, &|a| {
-        if let Artifact::NodePolicy(p) = a {
-            p.roles = vec![Role::Gateway];
-        }
-    });
-    let phone = state.devices[&name("phone")].credential.addresses.ipv4;
-    let mesh = state.prefixes.ipv4;
-    let rules = state.access_rules.as_mut().expect("rules");
-    rules.input = nett_trust::encoding::Sha256Digest::of(b"with the rule");
-    rules.signed = resign(&rules.signed.payload, &|a| {
-        if let Artifact::AccessRuleSet(AccessRuleSet { rules, .. }) = a {
-            rules.insert(
-                0,
-                AccessRule {
-                    action: RuleAction::Allow,
-                    from: vec![nett_core::prefix::IpPrefix::host(phone.into())],
-                    to: vec![mesh],
-                    ports: Vec::new(),
-                },
-            );
-        }
-    });
-    let mut json = serde_json::to_value(&state).expect("json");
-    json["devices"]["phone"]
-        .as_object_mut()
-        .expect("device")
-        .remove("limited");
-    let old = State::from_json(json.to_string().as_bytes()).expect("read");
-    assert_eq!(old, state);
-    admitted(&old, "mac");
-
-    let mut new = old.clone();
-    signed(&site, &mut new);
-    assert_eq!(
-        describe(&old, &new),
-        [
-            "- edge-vps: the gateway role, with which it sent from the addresses of devices"
-                .to_owned(),
-            "Access rules v1 -> v2:".to_owned(),
-            format!("  - phone ({phone}) -> every machine and route  all ports"),
-        ]
-    );
-    let json = serde_json::to_value(&new).expect("json");
-    for device in ["phone", "work"] {
-        assert_eq!(json["devices"][device]["limited"], true);
-        assert_eq!(
-            json["devices"][device]["gateway"],
-            json["machines"]["edge-vps"]["node_id"]
-        );
-    }
 }
 
 #[test]

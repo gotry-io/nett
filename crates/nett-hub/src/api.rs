@@ -20,7 +20,6 @@ use nett_proto::api::{
     STATUS_PATH, SignerLinkResponse, SiteResponse, StatusResponse, UPDATES_PATH,
 };
 use nett_proto::token::{Bytes32, OWNER_PREFIX};
-use nett_site::state::State;
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
 
 use crate::hub::{Hub, MAX_LINK_REQUESTS, Push, PushError};
@@ -339,8 +338,7 @@ pub(crate) async fn site(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Respo
 /// Pushes the whole site state (design/hub.md section 4), signed by the computer that pushes it as
 /// the revision after the Hub's. Every signed artifact in it is verified against the trust anchors;
 /// older versions, changed content under the same version and a revoked machine coming back are
-/// refused. A release before signatures pushes the state alone, which the Hub takes only while the
-/// trust anchors name no signer. Returns the generation.
+/// refused. Returns the generation.
 #[utoipa::path(
     put, path = SITE_PATH, tag = "site",
     request_body = PushRequest,
@@ -359,20 +357,15 @@ pub(crate) async fn push(
     AxumState(hub): AxumState<Arc<Hub>>,
     body: Bytes,
 ) -> Response {
-    let push = match serde_json::from_slice::<PushRequest>(&body) {
-        Ok(req) => match serde_json::from_value(req.signature) {
-            Ok(signature) => Push::Signed {
-                bytes: req.state.into_bytes(),
-                signature,
-            },
-            Err(e) => {
-                return problem(StatusCode::BAD_REQUEST, "Site not accepted", e.to_string());
-            }
-        },
-        Err(_) => match State::from_json(&body) {
-            Ok(s) => Push::Unsigned(Box::new(s)),
-            Err(e) => return problem(StatusCode::BAD_REQUEST, "Site not accepted", e.to_string()),
-        },
+    let parsed = serde_json::from_slice::<PushRequest>(&body).and_then(|req| {
+        Ok(Push {
+            signature: serde_json::from_value(req.signature)?,
+            bytes: req.state.into_bytes(),
+        })
+    });
+    let push = match parsed {
+        Ok(push) => push,
+        Err(e) => return problem(StatusCode::BAD_REQUEST, "Site not accepted", e.to_string()),
     };
     drop(body);
     match hub.push(push, &owner.token_id, now()).await {

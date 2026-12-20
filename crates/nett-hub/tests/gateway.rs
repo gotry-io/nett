@@ -65,7 +65,7 @@ async fn nodes_receive_apply_and_acknowledge_the_desired_state() {
     // The Hub's address must be fixed before linking: reserve a port first
     let (hub, app, token, site, mut state, _linked_tmp) =
         linked("gateway", "https://127.0.0.1").await;
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     let url = serve(hub.clone()).await;
     let (_dir_tmp, dir) = temp_dir("gateway-mac");
@@ -94,7 +94,7 @@ async fn nodes_receive_apply_and_acknowledge_the_desired_state() {
         .allow(&["mac".into()], &["nas".into()], vec![tcp(22)], None)
         .expect("allow");
     resign(&site, &mut state);
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     acked(&hub, &mac, 2).await;
     let doc = written(&dir.join("desired.json"));
@@ -116,9 +116,9 @@ async fn nodes_receive_apply_and_acknowledge_the_desired_state() {
 
 #[tokio::test]
 async fn unknown_or_mismatched_machines_are_refused() {
-    let (hub, app, token, _site, state, _linked_tmp) =
+    let (hub, app, token, site, state, _linked_tmp) =
         linked("gateway-refuse", "https://127.0.0.1").await;
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     let url = serve(hub.clone()).await;
     let (_dir_tmp, dir) = temp_dir("gateway-refuse-node");
@@ -178,9 +178,9 @@ async fn unknown_or_mismatched_machines_are_refused() {
 
 #[tokio::test]
 async fn release_manifests_reach_connected_nodes_and_their_answers_are_kept() {
-    let (hub, app, token, _site, state, _linked_tmp) =
+    let (hub, app, token, site, state, _linked_tmp) =
         linked("gateway-release", "https://127.0.0.1").await;
-    assert_eq!(push(&app, &token, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
     let url = serve(hub.clone()).await;
     let (_dir_tmp, dir) = temp_dir("gateway-release-mac");
     let mac = state
@@ -236,7 +236,7 @@ async fn release_manifests_reach_connected_nodes_and_their_answers_are_kept() {
     approved
         .approve_upgrade("9.9.9".parse().expect("version"), &[name("mac")], false)
         .expect("approve");
-    assert_eq!(push(&app, &token, &approved).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &approved).await.0, StatusCode::OK);
     let mut answer = None;
     for _ in 0..200 {
         answer = answered().await;
@@ -273,9 +273,9 @@ async fn release_manifests_reach_connected_nodes_and_their_answers_are_kept() {
 /// `NOT_FOUND`, which leaves the node to fetch it from its URL
 #[tokio::test]
 async fn nodes_fetch_the_program_of_a_release_from_the_hub() {
-    let (hub, app, token, _site, state, linked_tmp) =
+    let (hub, app, token, site, state, linked_tmp) =
         linked("gateway-program", "https://127.0.0.1").await;
-    assert_eq!(push(&app, &token, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
     let target = "x86_64-unknown-linux-musl";
     let version: nett_trust::release::Version = "9.9.9".parse().expect("version");
     // Several parts, the last one shorter
@@ -369,7 +369,7 @@ async fn switch_messages_pass_between_connected_members() {
         .allow(&["mac".into()], &["nas".into()], vec![tcp(22)], None)
         .expect("allow");
     resign(&site, &mut state);
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     let url = serve(hub.clone()).await;
     let id = |n: &str| state.machine(&name(n)).expect("machine").node_id.clone();
@@ -408,7 +408,7 @@ async fn switch_messages_pass_between_connected_members() {
     // Without the rule there is no connection between the two: the Hub does not pass it on
     state.rules.clear();
     resign(&site, &mut state);
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     ends[0]
         .0
@@ -468,7 +468,7 @@ async fn a_machine_is_heard_while_a_program_waits_for_its_line() {
         .allow(&["mac".into()], &["nas".into()], vec![tcp(22)], None)
         .expect("allow");
     resign(&site, &mut state);
-    assert_eq!(push(&app, &token, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
     let target = "x86_64-unknown-linux-musl";
     let version: nett_trust::release::Version = "9.9.9".parse().expect("version");
     // More than the sockets' buffers on the way hold
@@ -542,9 +542,9 @@ async fn a_machine_is_heard_while_a_program_waits_for_its_line() {
 /// disconnection before it exits.
 #[tokio::test]
 async fn a_stopping_hub_says_goodbye_and_records_the_disconnection() {
-    let (hub, app, token, _site, state, _linked_tmp) =
+    let (hub, app, token, site, state, _linked_tmp) =
         linked("gateway-stop", "https://127.0.0.1").await;
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (url, hub_task) = serve_until(hub.clone(), async move {
@@ -599,9 +599,9 @@ async fn a_stopping_hub_says_goodbye_and_records_the_disconnection() {
 /// program it cannot place, and a version that failed before, show as the Hub's problem.
 #[tokio::test]
 async fn the_hub_relays_and_upgrades_only_as_approved() {
-    let (hub, app, token, _site, state, linked_tmp) =
+    let (hub, app, token, site, state, linked_tmp) =
         linked("gateway-approved", "https://127.0.0.1").await;
-    assert_eq!(push(&app, &token, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
     let version: nett_trust::release::Version = "99.0.0".parse().expect("version");
     let data = linked_tmp.path();
     let releases = data.join(nett_hub::mirror::DIR);
@@ -648,7 +648,7 @@ async fn the_hub_relays_and_upgrades_only_as_approved() {
     approved
         .approve_upgrade(version, &[name("mac")], false)
         .expect("approve");
-    assert_eq!(push(&app, &token, &approved).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &approved).await.0, StatusCode::OK);
     assert_eq!(
         hub.release_for(&mac).await.map(|r| r.version),
         Some(version)
@@ -661,7 +661,7 @@ async fn the_hub_relays_and_upgrades_only_as_approved() {
     approved
         .approve_upgrade(version, &[], true)
         .expect("approve the Hub");
-    assert_eq!(push(&app, &token, &approved).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &approved).await.0, StatusCode::OK);
     assert!(hub.upgrade_ready().borrow().is_none());
     assert!(hub.release_for(&mac).await.is_none());
     let problem = status().await.hub_upgrade.expect("a problem");
@@ -721,6 +721,6 @@ async fn the_hub_relays_and_upgrades_only_as_approved() {
     approved
         .approve_upgrade(next, &[name("mac")], true)
         .expect("approve");
-    assert_eq!(push(&app, &token, &approved).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &approved).await.0, StatusCode::OK);
     assert_eq!(hub.release_for(&mac).await.map(|r| r.version), Some(next));
 }

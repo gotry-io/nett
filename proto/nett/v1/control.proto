@@ -48,7 +48,7 @@ message Hello {
   bytes boot_id = 4;
   // Desired state generation already applied locally
   uint64 applied_generation = 5;
-  repeated string capabilities = 6;
+  reserved 6;
   // Only at enrollment: the JSON of the admission proof (auth.md sections 8.2, 10.5); the identity
   // public key in it is the one used for the handshake
   bytes admission_proof = 7;

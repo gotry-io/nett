@@ -393,7 +393,7 @@ fn open_relayed(b: &[u8], key: &ProbeKey, now_ms: u64) -> Option<([u8; SWITCH_LE
 
 /// A member that restarted tells a peer, through the Hub only (design/mesh.md section 8.4):
 /// `type | 0 | 0 | 0 | restart number | started ago | 0 × 4`, sealed as the switch messages relayed
-/// there. A release that does not know the type drops it, as it does any message it cannot decode.
+/// there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartNotice {
     /// Drawn at random as the sender's mesh starts.

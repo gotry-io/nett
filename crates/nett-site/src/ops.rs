@@ -14,8 +14,8 @@ use nett_trust::payload::{MeshAddresses, PortRange, Protocol, ServedPort};
 
 use crate::SiteError;
 use crate::state::{
-    Credential, Device, DeviceSelector, Edge, Enrollment, Learned, Limited, Machine, NodeKeys,
-    Part, RelayKey, RelayRole, Revoked, RevokedCredential, Rule, RuleId, Selector, State,
+    Credential, Device, DeviceSelector, Edge, Enrollment, Learned, Machine, NodeKeys, Part,
+    RelayKey, RelayRole, Revoked, RevokedCredential, Rule, RuleId, Selector, State,
 };
 
 /// A new device (design/devices.md section 3): its IDs and public key come from the caller, which
@@ -314,7 +314,6 @@ impl State {
             name.clone(),
             Device {
                 device_id: new.device_id,
-                limited: Limited,
                 relay,
                 credential: Credential {
                     id: new.credential_id,

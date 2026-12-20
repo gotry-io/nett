@@ -41,18 +41,6 @@ use crate::layout::{key_values, table};
 
 mod signer;
 
-/// The first release that knows obfuscated UDP through relays (design/obfuscation.md section 5).
-const OBFS_SINCE: &str = "0.10.0";
-/// The first release that knows a machine's own obfuscated port (ADR 0031).
-const MACHINE_OBFS_SINCE: &str = "0.11.0";
-/// The first release that knows aliases (design/site.md section 4.2).
-const NAMES_SINCE: &str = "0.13.0";
-/// The first release that knows a relay behind a reverse proxy (design/mesh.md section 5.3).
-const PROXIED_RELAY_SINCE: &str = "0.13.0";
-/// The first release whose machines are peers of devices (design/devices.md section 9).
-const DEVICES_SINCE: &str = "0.16.0";
-/// The first release that knows chosen paths (design/mesh.md section 8.6).
-const PATHS_SINCE: &str = "0.17.1";
 const DEFAULT_ORIGIN: &str = "https://nett.invalid";
 
 pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
@@ -244,7 +232,6 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             let relay = relay.as_deref().map(machine).transpose()?;
             let dns = dns.as_deref().map(machine).transpose()?;
             let out = out.unwrap_or_else(|| PathBuf::from("."));
-            require_release(&dir, DEVICES_SINCE, "a device is added")?;
             return device_add(&dir, machine(name)?, relay, dns, &out, yes);
         }
         ["device", "peers", name] => {
@@ -262,9 +249,6 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     Err(_) => AliasTo::Machine(machine(t)?),
                 }),
             };
-            if to.is_some() {
-                require_release(&dir, NAMES_SINCE, "an alias is added")?;
-            }
             Box::new(move |s| Ok(s.set_alias(name.clone(), to.clone())?))
         }
         ["path", a, b] => {
@@ -285,9 +269,6 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 !direct || relay.is_none(),
                 "--direct and --relay do not go together"
             );
-            if given {
-                require_release(&dir, PATHS_SINCE, "a path is chosen")?;
-            }
             Box::new(move |s| {
                 let way = match &relay {
                     Some(r) => Some(PathWay::Relay(s.machine(r)?.node_id.clone())),
@@ -384,13 +365,6 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 .transpose()
                 .context("--obfs-port")?;
             let enabling_obfs = obfs || obfs_port.is_some();
-            if enabling_obfs {
-                require_release(
-                    &dir,
-                    MACHINE_OBFS_SINCE,
-                    "a machine offers an obfuscated port",
-                )?;
-            }
             let (key, padding) = (new_relay_key()?, new_obfs_padding()?);
             Box::new(move |s| {
                 // The port goes before a change to dial-only, and comes after one to public
@@ -451,13 +425,6 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     "--listen is where nett-relay listens for a reverse proxy; drop it with --domain none"
                 );
             }
-            if matches!(domain, Some(Some(_))) || listen.is_some() {
-                require_release(
-                    &dir,
-                    PROXIED_RELAY_SINCE,
-                    "a relay sits behind a reverse proxy",
-                )?;
-            }
             if no_obfs && (obfs || obfs_port.is_some()) {
                 bail!("--obfs and --no-obfs do not go together");
             }
@@ -467,9 +434,6 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 .transpose()
                 .context("--obfs-port")?;
             let enabling_obfs = obfs || obfs_port.is_some();
-            if enabling_obfs {
-                require_release(&dir, OBFS_SINCE, "a relay offers obfuscated UDP")?;
-            }
             let padding = new_obfs_padding()?;
             let port: Option<u16> = port
                 .as_deref()
@@ -610,34 +574,6 @@ fn proxy_block(state: &State, name: &NodeName) -> Option<String> {
          {domain} {{\n      reverse_proxy {listen}\n  }}",
         domain = proxy.domain
     ))
-}
-
-/// With a Hub, stops unless the Hub and every machine run `since` or later: a release that does not
-/// know a candidate kind rejects the whole desired state that carries one (design/obfuscation.md
-/// section 5). Without a Hub, every machine is upgraded first.
-pub(crate) fn require_release(dir: &Path, since: &str, what: &str) -> anyhow::Result<()> {
-    let Some(hub) = SiteHub::load(dir)? else {
-        return Ok(());
-    };
-    // A machine that runs the signing tool's own release knows what the tool knows: a development
-    // build carries the version of the release before it, as the machines built with it do
-    let own = env!("CARGO_PKG_VERSION");
-    let since = match (
-        since.parse::<nett_trust::release::Version>(),
-        own.parse::<nett_trust::release::Version>(),
-    ) {
-        (Ok(a), Ok(b)) if b < a => own,
-        _ => since,
-    };
-    let older = crate::hub::older_than(&hub, since)?;
-    if !older.is_empty() {
-        bail!(
-            "the Hub and every machine need nett {since} or later before {what}; older: {}. \
-             Approve the upgrade with `nett site upgrade` first",
-            older.join(", ")
-        );
-    }
-    Ok(())
 }
 
 /// `nett site upgrade` (design/release.md section 7, ADR 0027): approves the release the Hub holds
@@ -931,8 +867,7 @@ fn sync(site: &SiteDir, hub: &SiteHub, json: bool, yes: bool) -> anyhow::Result<
     };
     let stored = site.load()?;
     let Some((next, applied)) = record(site, &stored, &updates, Timestamp::now())? else {
-        // A site the Hub holds from a release before signatures, or none: this copy becomes its
-        // revision 1 (design/hub.md section 4)
+        // The Hub has no site yet: this copy becomes its revision 1 (design/hub.md section 4)
         if site.copy_revision()? == 0 {
             let key = site.key(&stored.trust_anchors)?;
             if let Err(e) = crate::hub::push(hub, site, &stored, &key) {

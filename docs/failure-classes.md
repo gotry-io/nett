@@ -322,8 +322,6 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:a_machine_without_an_upgrader_reports_only_a_newer_release`
 - `nett-node:a_new_version_that_does_not_settle_goes_back_to_the_one_before`
 - `nett-node:failure_history_keeps_the_latest_attempt_and_the_highest_other_versions`
-- `nett-node:invalid_failure_keys_yield_to_numeric_releases`
-- `nett-node:a_legacy_spelling_cannot_hide_or_duplicate_a_failure`
 - `nett-node:recording_a_failure_replaces_unreadable_history`
 - `nett-node:files_written_by_another_version_are_read`
 - `nett-node:only_higher_versions_for_this_target_are_planned`
@@ -416,7 +414,6 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-site:every_lan_address_a_peer_reports_is_a_candidate`
 - `nett-site:what_the_hub_learns_about_a_machine_is_listed`
 - `nett-site:relay_changes_are_listed_with_the_paths_they_change`
-- `nett-cli:the_hub_and_machines_on_an_older_release_are_named`
 - `nett-cli:a_wireguard_port_others_cannot_reach_is_named`
 - `nett-cli:a_wireguard_port_obfuscation_carries_is_not_named`
 - `nett-mesh:a_follower_reached_at_its_obfuscated_port_shows_it`

@@ -142,14 +142,6 @@ impl Mesh {
         self.material_for(policy, mesh_key(n))
     }
 
-    /// A node whose policy a release up to 0.15 signed with the `gateway` role (design/devices.md
-    /// section 9).
-    pub fn gateway_material(&self, n: u8, version: u64) -> AdmissionMaterial {
-        let mut policy = self.policy(n, version);
-        policy.roles.push(Role::Gateway);
-        self.material_for(policy, mesh_key(n))
-    }
-
     /// The credential of device `n`, which uses the relay on node `relay`: its address is
     /// `100.88.0.n` and `fd00:88::n`, and its key `[0x40 + n; 32]`.
     pub fn device(&self, n: u8, relay: u8) -> DeviceDoc {

@@ -12,13 +12,9 @@ use nett_site::state::State;
 use nett_trust::encoding::Timestamp;
 use nett_trust::signing::RecoveryKeyPair;
 
-use super::{Steps, modify, require_release};
+use super::{Steps, modify};
 use crate::hub::SiteHub;
 use crate::layout::table;
-
-/// The first release that knows signing computers (ADR 0036): a machine before it refuses a
-/// desired state whose trust anchors name one.
-const SIGNERS_SINCE: &str = "0.15.0";
 
 /// `nett site signer key`: creates this computer's signing key when it has none, and prints the
 /// line that adds it.
@@ -67,10 +63,6 @@ pub fn add(
             None => (site.ensure_signer_key()?.0.public_key(), true),
         }
     };
-    let state = SiteDir::open(dir)?.load()?;
-    if state.trust_anchors.signers.is_empty() {
-        require_release(dir, SIGNERS_SINCE, "the first signing computer is added")?;
-    }
     let id = new_signer_id()?;
     let shown = name.clone();
     let linking = |state: &State| -> anyhow::Result<()> {

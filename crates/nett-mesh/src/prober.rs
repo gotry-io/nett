@@ -1844,8 +1844,7 @@ impl Prober {
                 Some(t) if at.saturating_duration_since(*t) < THROUGH_LAPSE => return,
                 // The relay answers but the path through it has not for a while: until the peer
                 // reports its leg to the relay working, that is a break beyond the relay, as when
-                // a path through it fails while it answers. A peer or relay gone back to an older
-                // release reports the leg working, and the relay is taken again
+                // a path through it fails while it answers
                 Some(_) => {
                     peer.through.remove(&relay);
                     if let Some(paths) = peer.paths.as_mut() {
@@ -2033,8 +2032,8 @@ mod tests {
         /// Packets from B's WireGuard port reach R. `false` stands in for a network that drops what
         /// leaves B's WireGuard port toward R while B's other ports get through.
         b_wg_to_relay: bool,
-        /// R forwards through probes and their replies (ADR 0029); a relay on an older release
-        /// does not.
+        /// R forwards through probes and their replies (ADR 0029); `false` stands in for a network
+        /// that loses them.
         relay_forwards_through: bool,
         /// In-tunnel packets from B to A are additionally queued this long (B's uplink is filled, the queue is
         /// deep).
@@ -2358,8 +2357,7 @@ mod tests {
         }
     }
 
-    /// Through probes that stop coming back while the relay path works, as when the peer or the relay
-    /// goes back to an older release: after 30 seconds the path through R is estimated from its
+    /// Through probes that stop coming back while the relay path works: after 30 seconds the path through R is estimated from its
     /// segments again, and A can fail over to it.
     #[test]
     fn a_relay_whose_through_probes_stop_is_measured_from_its_segments_again() {

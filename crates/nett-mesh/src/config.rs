@@ -81,9 +81,7 @@ pub struct DesiredMeshDoc {
 pub struct DeviceDoc {
     /// Signed payload carrying the `device_credential` artifact.
     pub credential: SignedPayload,
-    /// The member whose relay the device uses. Not signed: a relay only sees ciphertext. Releases up
-    /// to 0.15 know the field as `gateway` (design/devices.md section 9).
-    #[serde(rename = "gateway")]
+    /// The member whose relay the device uses. Not signed: a relay only sees ciphertext.
     pub relay: NodeId,
     /// This machine is a WireGuard peer of the device. Not signed: the signed rules decide what the
     /// device reaches here (design/devices.md section 4).
@@ -102,26 +100,6 @@ pub struct DeviceRelayDoc {
     pub relay: NodeId,
     pub endpoint: SocketAddr,
     pub token: ProbeToken,
-}
-
-impl DesiredMeshDoc {
-    /// This desired state without the links of devices, for a machine on a release that does not
-    /// know them and would refuse the whole document (design/devices.md section 9); `None` when it
-    /// has none.
-    pub fn without_device_links(&self) -> Option<Self> {
-        let links = self.devices.iter().any(|d| d.linked)
-            || !self.device_relays.is_empty()
-            || self.relay.as_ref().is_some_and(|r| !r.devices.is_empty());
-        links.then(|| {
-            let mut doc = self.clone();
-            doc.devices.iter_mut().for_each(|d| d.linked = false);
-            doc.device_relays.clear();
-            if let Some(relay) = &mut doc.relay {
-                relay.devices.clear();
-            }
-            doc
-        })
-    }
 }
 
 /// Where an alias points (design/site.md section 4.2). The mesh resolves it only to what it
@@ -983,30 +961,17 @@ mod tests {
         );
     }
 
-    /// A release up to 0.15 refuses a document with a field it does not know (design/devices.md
-    /// section 9)
     #[test]
-    fn without_device_links_an_older_release_reads_the_document() {
+    fn a_relay_measured_for_devices_is_listed_once() {
         let mesh = Mesh::new(&[1, 2]);
         let mut doc = mesh.desired(2, vec![mesh.material(1, 1), mesh.material(2, 1)]);
-        doc.devices = vec![mesh.device(9, 1)];
-        assert_eq!(doc.without_device_links(), None);
-        let plain = doc.clone();
-        doc.devices[0].linked = true;
+        doc.devices = vec![mesh.linked_device(9, 1)];
         let probed = DeviceRelayDoc {
             relay: node_id(1),
             endpoint: "192.0.2.1:41822".parse().expect("addr"),
             token: ProbeToken([7; 32]),
         };
-        doc.device_relays = vec![probed.clone()];
-        assert_eq!(doc.without_device_links(), Some(plain.clone()));
-
-        let json = serde_json::to_value(&plain).expect("json");
-        assert!(json.get("device_relays").is_none());
-        let device = json["devices"][0].as_object().expect("a device");
-        assert!(device.contains_key("gateway") && !device.contains_key("linked"));
-
-        doc.device_relays.push(probed);
+        doc.device_relays = vec![probed.clone(), probed];
         assert!(matches!(
             DesiredMesh::from_doc(doc),
             Err(ConfigError::DuplicateDeviceRelay(_))

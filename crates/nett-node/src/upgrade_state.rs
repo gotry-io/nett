@@ -22,26 +22,8 @@ pub const MARKER_FILE: &str = "upgrade-pending.json";
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
     /// Version → why it was not installed or was rolled back.
-    #[serde(default, deserialize_with = "failed_versions")]
+    #[serde(default)]
     failed: BTreeMap<Version, String>,
-}
-
-/// A legacy file may contain a malformed key or another spelling of a version.
-/// Keep every usable release and prefer its canonical spelling when both exist.
-fn failed_versions<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<BTreeMap<Version, String>, D::Error> {
-    let mut failed = BTreeMap::new();
-    for (key, reason) in BTreeMap::<String, String>::deserialize(input)? {
-        if let Ok(version) = key.parse::<Version>() {
-            if key == version.to_string() {
-                failed.insert(version, reason);
-            } else {
-                failed.entry(version).or_insert(reason);
-            }
-        }
-    }
-    Ok(failed)
 }
 
 impl State {
@@ -157,26 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_spelling_cannot_hide_or_duplicate_a_failure() {
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::write(
-            dir.path().join("upgrade.json"),
-            br#"{"failed":{"01.0.0":"one","2.0.0":"canonical","02.0.0":"alias"}}"#,
-        )
-        .expect("history");
-        assert_eq!(failure(dir.path(), release(1)).as_deref(), Some("one"));
-        assert_eq!(
-            failure(dir.path(), release(2)).as_deref(),
-            Some("canonical")
-        );
-        record_failure(dir.path(), release(1), "again");
-        let kept = history(dir.path());
-        assert_eq!(kept.len(), 2);
-        assert_eq!(kept["1.0.0"], "again");
-        assert_eq!(kept["2.0.0"], "canonical");
-    }
-
-    #[test]
     fn failure_history_keeps_the_latest_attempt_and_the_highest_other_versions() {
         let dir = tempfile::tempdir().expect("dir");
         let dir = dir.path();
@@ -194,27 +156,6 @@ mod tests {
             assert_eq!(kept.len(), 16);
             assert_eq!(kept.get(&version.to_string()), Some(&reason));
         }
-    }
-
-    #[test]
-    fn invalid_failure_keys_yield_to_numeric_releases() {
-        let dir = tempfile::tempdir().expect("dir");
-        let mut failed = serde_json::Map::new();
-        for major in 1..=15 {
-            failed.insert(release(major).to_string(), "known".into());
-        }
-        for key in ["", "1.2", "zzz"] {
-            failed.insert(key.to_owned(), "invalid".into());
-        }
-        std::fs::write(
-            dir.path().join("upgrade.json"),
-            serde_json::json!({"failed": failed}).to_string(),
-        )
-        .expect("legacy");
-        record_failure(dir.path(), release(16), "new");
-        let kept = history(dir.path());
-        assert_eq!(kept.len(), 16);
-        assert!(kept.keys().all(|key| key.parse::<Version>().is_ok()));
     }
 
     #[test]

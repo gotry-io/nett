@@ -36,9 +36,6 @@ enum Rule {
 }
 
 const RULES: [Rule; 2] = [Rule::Forwarding, Rule::Replies];
-/// The comment of the rule releases up to 0.15 added for devices (design/devices.md section 9), which
-/// is removed wherever it is found.
-const DEVICES_COMMENT: &str = "nett: devices through this mobile gateway";
 
 impl Rule {
     fn comment(self) -> &'static str {
@@ -96,14 +93,13 @@ pub(crate) fn reconcile(forwards: bool) -> Result<Vec<String>, NlError> {
             .any(|c| c.family == family && c.table == TABLE && c.name == CHAIN && c.drops);
         let wanted: &[Rule] = if forwards && drops { &RULES } else { &[] };
         let ours = our_rules(family)?;
-        let keep = |rule: &Option<Rule>| rule.is_some_and(|r| wanted.contains(&r));
-        for (handle, _) in ours.iter().filter(|(_, rule)| !keep(rule)) {
+        for (handle, _) in ours.iter().filter(|(_, rule)| !wanted.contains(rule)) {
             delete(family, *handle)?;
         }
         let missing: Vec<Rule> = wanted
             .iter()
             .copied()
-            .filter(|rule| !ours.iter().any(|(_, r)| *r == Some(*rule)))
+            .filter(|rule| !ours.iter().any(|(_, r)| r == rule))
             .collect();
         if !missing.is_empty() {
             insert(family, &missing)?;
@@ -175,8 +171,8 @@ fn forward_chains() -> Result<Vec<Chain>, NlError> {
 }
 
 /// Handles of the rules in this family's `filter FORWARD` that carry one of nett's comments, with
-/// the rule each is; `None` for one only earlier releases add.
-fn our_rules(family: u8) -> Result<Vec<(u64, Option<Rule>)>, NlError> {
+/// the rule each is.
+fn our_rules(family: u8) -> Result<Vec<(u64, Rule)>, NlError> {
     let mut m = Message::new(nft_type(NFT_MSG_GETRULE), NLM_F_DUMP);
     m.fixed(&nfgen(family, 0));
     m.attr_str(NFTA_RULE_TABLE, TABLE);
@@ -199,9 +195,7 @@ fn our_rules(family: u8) -> Result<Vec<(u64, Option<Rule>)>, NlError> {
                 NFTA_RULE_USERDATA => {
                     rule = RULES
                         .into_iter()
-                        .find(|r| payload == userdata(r.comment()).as_slice())
-                        .map(Some)
-                        .or_else(|| (payload == userdata(DEVICES_COMMENT)).then_some(None));
+                        .find(|r| payload == userdata(r.comment()).as_slice());
                 }
                 _ => {}
             }
@@ -306,11 +300,7 @@ mod tests {
 
     #[test]
     fn the_comment_is_one_nftables_userdata_entry() {
-        for comment in RULES
-            .map(Rule::comment)
-            .into_iter()
-            .chain([DEVICES_COMMENT])
-        {
+        for comment in RULES.map(Rule::comment) {
             let data = userdata(comment);
             assert_eq!(data[0], UDATA_RULE_COMMENT);
             assert_eq!(usize::from(data[1]), data.len() - 2);

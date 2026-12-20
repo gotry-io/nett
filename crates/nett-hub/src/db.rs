@@ -323,8 +323,8 @@ impl Db {
         Ok(())
     }
 
-    /// Stores a push and the state it made at once: the push as it arrived (none from a release
-    /// before signatures), the trust anchors when they changed, and with them the end of the
+    /// Stores a push and the state it made at once: the push as it arrived, the
+    /// trust anchors when they changed, and with them the end of the
     /// tokens and the link code of the signers they no longer name. The token `pushed_with` made
     /// the push, which only the holder of the recovery key can make when it removes a signer: it
     /// stays, belonging to no signer.
@@ -333,14 +333,10 @@ impl Db {
         generation: i64,
         state: &str,
         now: i64,
-        push: Option<&PushRow<'_>>,
+        push: &PushRow<'_>,
         anchors: Option<(&str, &[String])>,
         pushed_with: &str,
     ) -> Result<(), DbError> {
-        let (pushed, signature, revision) = match push {
-            Some(p) => (Some(p.pushed), Some(p.signature), Some(p.revision)),
-            None => (None, None, None),
-        };
         let mut tx = self.pool.begin().await?;
         sqlx::query!(
             "INSERT INTO site (id, generation, state, pushed_at, pushed, signature, revision, restored)
@@ -350,9 +346,9 @@ impl Db {
             generation,
             state,
             now,
-            pushed,
-            signature,
-            revision
+            push.pushed,
+            push.signature,
+            push.revision
         )
         .execute(&mut *tx)
         .await?;

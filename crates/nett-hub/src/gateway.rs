@@ -474,7 +474,6 @@ async fn session(
     let result = serve(
         &hub,
         &node,
-        &hello.node_version,
         &mut socket,
         transport,
         &replaced,
@@ -548,7 +547,6 @@ async fn identify(
 async fn serve(
     hub: &Hub,
     node: &NodeId,
-    node_version: &str,
     socket: &mut WebSocket,
     transport: Transport,
     replaced: &tokio::sync::Notify,
@@ -560,7 +558,7 @@ async fn serve(
     let mut changes = hub.subscribe();
     let mut releases = hub.subscribe_release();
     releases.mark_unchanged();
-    send_desired(hub, node, node_version, &mut out).await?;
+    send_desired(hub, node, &mut out).await?;
     // While live views are open the machine samples (design/hub.md section 5): asked at once when
     // the first opens or the session starts, then every few seconds
     let mut views = hub.views.watch();
@@ -620,7 +618,7 @@ async fn serve(
                 if changed.is_err() {
                     return Ok(());
                 }
-                send_desired(hub, node, node_version, &mut out).await?;
+                send_desired(hub, node, &mut out).await?;
             }
             changed = releases.changed(), if quiet => {
                 if changed.is_err() {
@@ -894,12 +892,7 @@ async fn handle(
 
 /// Sends down this machine's current desired state: the mesh partition (JSON of the desired state
 /// file) and the hub_endpoints partition.
-async fn send_desired(
-    hub: &Hub,
-    node: &NodeId,
-    node_version: &str,
-    out: &mut Outbox,
-) -> Result<(), String> {
+async fn send_desired(hub: &Hub, node: &NodeId, out: &mut Outbox) -> Result<(), String> {
     let Some(site) = hub.site().await else {
         return Ok(());
     };
@@ -910,7 +903,7 @@ async fn send_desired(
     let mut partitions = vec![
         Partition {
             kind: PartitionKind::Mesh as i32,
-            content: mesh.for_version(node_version).to_vec(),
+            content: mesh.clone(),
         },
         Partition {
             kind: PartitionKind::HubEndpoints as i32,

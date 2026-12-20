@@ -704,7 +704,7 @@
             "owner_token": []
           }
         ],
-        "summary": "Pushes the whole site state (design/hub.md section 4), signed by the computer that pushes it as\nthe revision after the Hub's. Every signed artifact in it is verified against the trust anchors;\nolder versions, changed content under the same version and a revoked machine coming back are\nrefused. A release before signatures pushes the state alone, which the Hub takes only while the\ntrust anchors name no signer. Returns the generation.",
+        "summary": "Pushes the whole site state (design/hub.md section 4), signed by the computer that pushes it as\nthe revision after the Hub's. Every signed artifact in it is verified against the trust anchors;\nolder versions, changed content under the same version and a revoked machine coming back are\nrefused. Returns the generation.",
         "tags": [
           "site"
         ],

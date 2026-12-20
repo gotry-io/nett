@@ -106,7 +106,7 @@ async fn a_new_machine_joins_through_the_hub_once() {
     let (hub, app, owner, site, mut state, _linked_tmp) = linked("enroll", URL).await;
     let expires = nett_hub::now() + 1800;
     let (box_id, key) = pending(&site, &mut state, expires);
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     let url = serve(hub.clone()).await;
     let join = token(&url, &state, &box_id, &key, expires);
 
@@ -135,8 +135,7 @@ async fn a_new_machine_joins_through_the_hub_once() {
         .node_id
         .clone();
     let mac_doc: DesiredMeshDoc =
-        serde_json::from_slice(current.desired[&mac].for_version(env!("CARGO_PKG_VERSION")))
-            .expect("mac desired");
+        serde_json::from_slice(&current.desired[&mac]).expect("mac desired");
     assert_eq!(mac_doc.members.len(), 4);
     let generation = current.generation;
 
@@ -157,7 +156,7 @@ async fn a_new_machine_joins_through_the_hub_once() {
 
     // Push again a site that has not yet fetched the enrollment: the Hub keeps the enrollment
     // result and does not change the generation
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     let current = hub.site().await.expect("site");
     assert_eq!(current.generation, generation);
     assert_eq!(
@@ -184,7 +183,7 @@ async fn a_new_machine_joins_through_the_hub_once() {
         Some(1),
         "the policy signed for the token stays"
     );
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     assert!(hub.db.updates().await.expect("updates").is_empty());
     assert_eq!(hub.site().await.expect("site").state, state);
 }
@@ -194,7 +193,7 @@ async fn expired_forged_and_borrowed_enrollments_are_refused() {
     let (hub, app, owner, site, mut state, _linked_tmp) = linked("enroll-refused", URL).await;
     let expired = nett_hub::now() - 10;
     let (box_id, key) = pending(&site, &mut state, expired);
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     let url = serve(hub.clone()).await;
     let config = HubConfig {
         url: url.clone(),
@@ -253,7 +252,7 @@ async fn expired_forged_and_borrowed_enrollments_are_refused() {
         .await_enrollment(&name("box"), key.public_key(), nett_hub::now() + 1800)
         .expect("await");
     resign(&site, &mut state);
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     let stranger = EnrollmentKeyPair::generate().expect("key");
     let m = attempt(proof(&stranger, identity_public)).await;
     assert!(m.contains("enrollment key"), "{m}");
@@ -283,7 +282,7 @@ async fn a_machine_that_leaves_is_removed_from_every_member() {
         .allow(&["mac".into()], &["nas".into()], vec![tcp(22)], None)
         .expect("allow");
     resign(&site, &mut state);
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     let url = serve(hub.clone()).await;
     let nas = state.machine(&name("nas")).expect("nas").node_id.clone();
     let config = HubConfig {
@@ -311,9 +310,7 @@ async fn a_machine_that_leaves_is_removed_from_every_member() {
         .expect("mac")
         .node_id
         .clone();
-    let mac_doc: DesiredMeshDoc =
-        serde_json::from_slice(current.desired[&mac].for_version(env!("CARGO_PKG_VERSION")))
-            .expect("desired");
+    let mac_doc: DesiredMeshDoc = serde_json::from_slice(&current.desired[&mac]).expect("desired");
     assert_eq!(mac_doc.members.len(), 2, "edge-vps and mac");
     assert_eq!(mac_doc.revocations.len(), 1);
     // It can no longer connect
@@ -323,7 +320,7 @@ async fn a_machine_that_leaves_is_removed_from_every_member() {
     assert!(matches!(e, SessionError::Refused { .. }), "{e}");
 
     // A site push that has not yet been fetched: still without it
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     assert!(hub.site().await.expect("site").state.by_id(&nas).is_none());
     // After the site fetches it, remove it and re-sign the access rules with a new version (narrow)
     let (_, body) = call(&app, "GET", "/api/v1/site/updates", Some(&owner), vec![]).await;
@@ -336,7 +333,7 @@ async fn a_machine_that_leaves_is_removed_from_every_member() {
     );
     resign(&site, &mut state);
     assert!(state.access_rules.as_ref().map(|r| r.version) > rules_before);
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     assert!(hub.db.updates().await.expect("updates").is_empty());
 }
 
@@ -356,13 +353,11 @@ async fn learned_public_addresses_reach_the_other_members() {
         )
         .expect("add");
     resign(&site, &mut state);
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     let vps = state.machine(&name("vps")).expect("vps").node_id.clone();
     let mac = state.machine(&name("mac")).expect("mac").node_id.clone();
     let candidates = |hub_site: &nett_hub::hub::Site| {
-        let doc: DesiredMeshDoc =
-            serde_json::from_slice(hub_site.desired[&mac].for_version(env!("CARGO_PKG_VERSION")))
-                .expect("desired");
+        let doc: DesiredMeshDoc = serde_json::from_slice(&hub_site.desired[&mac]).expect("desired");
         doc.paths
             .into_iter()
             .find(|p| p.peer == vps)
@@ -414,7 +409,7 @@ async fn learned_public_addresses_reach_the_other_members() {
         )
         .expect("set");
     resign(&site, &mut state);
-    assert_eq!(push(&app, &owner, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     assert_eq!(
         candidates(&hub.site().await.expect("site")),
         vec![Candidate::Direct {

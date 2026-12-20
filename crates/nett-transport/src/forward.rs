@@ -821,8 +821,7 @@ mod tests {
         forwarding.await.expect("stopped cleanly");
     }
 
-    /// A loopback port another process still holds, as the separate adapter of an older version
-    /// does during an upgrade, is opened once that process lets it go
+    /// A loopback port another process still holds is opened once that process lets it go
     #[tokio::test]
     async fn a_port_held_by_another_process_is_opened_once_free() {
         let relay = tokio::net::TcpListener::bind("127.0.0.1:0")

@@ -288,7 +288,6 @@ async fn connect(
             node_id: config.node_id.clone(),
             boot_id: boot.to_vec(),
             applied_generation: 0,
-            capabilities: vec!["chunked_state".to_owned()],
             admission_proof,
         }),
     );

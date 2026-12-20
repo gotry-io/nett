@@ -83,7 +83,7 @@ On laptop, run within 1 hour (once):
 - `signer add <name> <key>` adds the computer the line belongs to; without a key it adds this computer, creating its key first, after which this computer signs with it and the recovery key is needed only to add or remove a computer, so it can move offline. The name follows the rules for machine names and is unique among signers, at most 16 of them; signers are not machines and do not share their names;
 - `signer remove <name>` removes a signing computer, this one included. The listing names every artifact it signed: they are signed again with the recovery key and a higher version and delivered with the update, every machine stops counting what only the removed key signed, and the Hub deletes the removed computer's token (auth.md section 11.2). A computer that removes itself keeps its token, as the one that holds the recovery key, and signs with that key again;
 - `signer link <name>` prints a new link code for a signing computer whose code expired before it linked; a signer that has linked gets no second one (hub.md section 3.1);
-- Both change the trust anchor list, so they sign with the recovery key: `recovery.pk8` in the site directory, or the file `--recovery` names, such as an offline copy. Before the first signer is added, the Hub and every machine run a release that knows signers (ADR 0036); `signer add` refuses otherwise and names the machines to upgrade;
+- Both change the trust anchor list, so they sign with the recovery key: `recovery.pk8` in the site directory, or the file `--recovery` names, such as an offline copy;
 - `nett site signers` lists each signer's name, ID and whether it is this computer, and whether this computer holds the recovery key;
 - Signing computers need a Hub, which holds the site state they share (hub.md section 4); without one, the site has one computer (local-signing.md).
 
@@ -140,7 +140,7 @@ Sign and push? [y/N] y
     }
   ```
 
-  A firewall on the machine that filters what the proxy's containers send to the host must let that port through. With a Hub, the Hub and every machine run a release that knows relays behind a proxy before the first one is set;
+  A firewall on the machine that filters what the proxy's containers send to the host must let that port through;
 - Being a relay is not signed: a relay sees only ciphertext, and a wrong relay affects connectivity, not privileges. The probe token between each member and each relay (mesh.md section 7.2) is derived from the site's relay key (section 8), so the site and the Hub compute the same tokens and store none of them.
 
 ### 4.2 Aliases
@@ -156,7 +156,7 @@ $ nett site alias printer 192.0.2.20
 - An alias is one more name under `nett.internal` (mesh.md section 11): `nett site alias <name> <machine>` points it at a machine's mesh addresses, `nett site alias <name> <address>` at one address inside the routes a machine advertises (section 5.2), for a LAN host that runs no nett. Running it again with the same name points the alias elsewhere; `--none` removes it, and `nett site aliases` lists them;
 - The name follows the rules for machine names and is not the name of a machine, a device or another alias: machines, devices and aliases share one namespace, so an alias never hides a machine. Adding a machine or a device with an alias's name is refused until the alias is removed;
 - An alias goes with what it points at: removing its machine, or advertised routes that no longer cover its address, removes the alias, and the change listing says so;
-- Aliases are not signed: a name only locates, and every machine resolves an alias only to a member it admitted or an address inside a route it verified (names-and-diagnostics.md section 2). Changing them signs nothing; they are listed, confirmed and delivered like the rest of the site (section 7). With a Hub, the Hub and every machine run a release that knows aliases before the first one is added.
+- Aliases are not signed: a name only locates, and every machine resolves an alias only to a member it admitted or an address inside a route it verified (names-and-diagnostics.md section 2). Changing them signs nothing; they are listed, confirmed and delivered like the rest of the site (section 7).
 
 ## 5. Permissions
 
@@ -242,7 +242,7 @@ Connections:
 - `nett site path` chooses the path two machines use while it works (mesh.md section 8.6, ADR 0038); without a choice, measurement picks it. One choice for each pair: running the command again replaces it, and `--auto` removes it;
 - A choice is refused when nothing between the two offers it, with what is missing: the machines have no connection, the named machine runs no relay or its relay does not offer the transport, the peer has no obfuscated port, or TLS without a relay. The relay on one of the two machines counts only when the other end decides the path, as in rule 3 above;
 - A change that takes away what a choice names (the relay stops or is removed, a port goes, the last rule between the two machines is removed) removes the choice with it, so it does not come back into effect unseen when a relay of that name is added later. The change lists the connection as it is afterwards;
-- A choice is not signed, like the candidate paths: it is listed, confirmed and delivered like the rest of the site (section 7). With a Hub, the Hub and every machine run 0.17.1 or later before the first choice.
+- A choice is not signed, like the candidate paths: it is listed, confirmed and delivered like the rest of the site (section 7).
 
 ## 7. Changing, signing and delivery
 

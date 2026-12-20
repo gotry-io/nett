@@ -188,11 +188,6 @@ async fn a_second_computer_links_signs_and_leaves() {
     nett_site::sign::sign(&mut from_hub, &laptop, Timestamp::now(), &[]).expect("signed");
     let (status, body) = push_signed(&app, &laptop_token, &from_hub, 2, &laptop).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    // From now on every push is signed
-    let (status, body) = push(&app, &token, &from_hub).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(String::from_utf8_lossy(&body).contains("signing computers"));
-
     // Removing the laptop without signing its artifacts again is refused
     let mut state = from_hub.clone();
     let mut removed = state.clone();
@@ -255,13 +250,9 @@ async fn the_first_token_belongs_to_the_signer_that_signs_with_it() {
 }
 
 #[tokio::test]
-async fn an_unsigned_site_continues_as_revision_1_and_a_restored_hub_takes_a_copy_ahead() {
-    let (hub, app, token, site, mut state, _tmp) = linked("legacy", URL).await;
+async fn a_restored_hub_takes_a_copy_ahead() {
+    let (hub, app, token, site, mut state, _tmp) = linked("restored", URL).await;
     let recovery = site.recovery().expect("recovery");
-    // A release before signatures pushed the site
-    let (status, _) = push(&app, &token, &state).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(fetch(&app, &token).await.revision, 0);
     let (status, body) = push_signed(&app, &token, &state, 1, &recovery).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
@@ -309,89 +300,4 @@ async fn a_link_code_goes_with_its_signer() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-}
-
-/// A Hub that an earlier release linked, before signing computers: the token it issued still works
-/// once the Hub opens its database with this release, and the site, pushed unsigned, continues as
-/// revision 1 when a computer pushes its copy.
-#[tokio::test]
-async fn a_hub_linked_by_an_earlier_release_keeps_its_token_and_site() {
-    let (_tmp, dir) = temp_dir("earlier");
-    let (site, state) = site(&dir.join("site"));
-    let earlier = dir.join("migrations");
-    std::fs::create_dir_all(&earlier).expect("dir");
-    std::fs::copy(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/migrations/0001_init.sql"),
-        earlier.join("0001_init.sql"),
-    )
-    .expect("copy");
-    let id = "00112233445566778899aabbcc";
-    let token = format!("nett_tok_{id}_{}", "A".repeat(43));
-    {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(dir.join("hub.db"))
-                    .create_if_missing(true),
-            )
-            .await
-            .expect("database");
-        sqlx::migrate::Migrator::new(earlier.as_path())
-            .await
-            .expect("migrations")
-            .run(&pool)
-            .await
-            .expect("the first migration");
-        // The rows as the earlier release wrote them: its schema is not the one the query macros
-        // check against
-        sqlx::query(
-            "INSERT INTO hub (id, url, trust_anchors, owner_token_id, owner_token_hash) \
-             VALUES (1, ?, ?, ?, ?)",
-        )
-        .bind(URL)
-        .bind(serde_json::to_string(&state.trust_anchors).expect("anchors"))
-        .bind(id)
-        .bind(nett_hub::sha256(token.as_bytes()))
-        .execute(&pool)
-        .await
-        .expect("hub row");
-        sqlx::query("INSERT INTO site (id, generation, state, pushed_at) VALUES (1, 3, ?, ?)")
-            .bind(serde_json::to_string(&state).expect("state"))
-            .bind(nett_hub::now())
-            .execute(&pool)
-            .await
-            .expect("site row");
-        pool.close().await;
-    }
-    let db = nett_hub::db::Db::open(&dir.join("hub.db"))
-        .await
-        .expect("this release opens it");
-    let app = nett_hub::api::router(load(db, &dir, URL).await);
-
-    let held = fetch(&app, &token).await;
-    assert_eq!(
-        (held.state, held.revision, held.restored),
-        (None, 0, false),
-        "a site pushed unsigned has no revision yet"
-    );
-    let recovery = site.recovery().expect("recovery");
-    let (status, body) = push_signed(&app, &token, &state, 1, &recovery).await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(
-        generation(&body),
-        3,
-        "the same site makes no new generation"
-    );
-    let held = fetch(&app, &token).await;
-    assert_eq!(held.revision, 1);
-    let (status, _) = call(
-        &app,
-        "GET",
-        "/api/v1/site",
-        Some(&format!("nett_tok_{id}_{}", "B".repeat(43))),
-        vec![],
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "the hash still decides");
 }

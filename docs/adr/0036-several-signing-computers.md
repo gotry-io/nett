@@ -42,5 +42,4 @@ Comparable products:
 ## Consequences
 
 - auth.md sections 2, 3, 4, 10 and 11, hub.md sections 2, 3, 4, 8 and 9, site.md sections 3, 7 and 8, mesh.md section 4.2, protocol.md sections 5 and 6.4 and api-resources.md follow this record;
-- A trust anchor list with signers and a desired state with a trust anchor update are unknown to older releases, so the Hub and every machine run a release that knows signers before the first one is added, which `nett site signer add` checks;
 - A stolen signing computer has full control of the mesh until the recovery key removes it, as the recovery key on the one signing computer has; the recovery key can move offline once the computer that held it has its own key.

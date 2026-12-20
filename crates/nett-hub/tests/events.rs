@@ -42,9 +42,9 @@ async fn events_are_bounded_per_machine_and_in_time() {
 
 #[tokio::test]
 async fn a_connected_machine_has_events_through_the_api() {
-    let (hub, app, token, _site, state, _linked_tmp) =
+    let (hub, app, token, site, state, _linked_tmp) =
         linked("events-api", "https://127.0.0.1").await;
-    assert_eq!(push(&app, &token, &state).await.0, StatusCode::OK);
+    assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
     let url = serve(hub.clone()).await;
     let mac = state
         .machine(&name("mac"))

@@ -198,15 +198,17 @@ pub fn link_body(secret: [u8; 32], state: &State) -> Vec<u8> {
     .expect("json")
 }
 
-pub async fn push(app: &axum::Router, token: &str, state: &State) -> (StatusCode, Vec<u8>) {
-    call(
-        app,
-        "PUT",
-        "/api/v1/site",
-        Some(token),
-        serde_json::to_vec(state).expect("json"),
-    )
-    .await
+/// Pushes `state` as the revision after the Hub's, signed with the recovery key of `site`.
+pub async fn push(
+    app: &axum::Router,
+    token: &str,
+    site: &SiteDir,
+    state: &State,
+) -> (StatusCode, Vec<u8>) {
+    let (_, held) = call(app, "GET", "/api/v1/site", Some(token), vec![]).await;
+    let held: nett_proto::api::SiteResponse = serde_json::from_slice(&held).expect("site");
+    let recovery = site.recovery().expect("recovery");
+    push_signed(app, token, state, held.revision + 1, &recovery).await
 }
 
 /// Pushes `state` as revision `revision`, signed with `key`, as a signing computer does.
@@ -217,20 +219,23 @@ pub async fn push_signed(
     revision: u64,
     key: &impl nett_trust::signing::PayloadSigner,
 ) -> (StatusCode, Vec<u8>) {
+    let body = push_body(state, revision, key);
+    call(app, "PUT", "/api/v1/site", Some(token), body).await
+}
+
+/// The request that pushes `state` as revision `revision`, signed with `key`.
+pub fn push_body(
+    state: &State,
+    revision: u64,
+    key: &impl nett_trust::signing::PayloadSigner,
+) -> Vec<u8> {
     let bytes = nett_site::dir::site_bytes(state).expect("bytes");
     let signature = nett_site::pushed::sign(&bytes, revision, key).expect("signed");
-    let body = nett_proto::api::PushRequest {
+    serde_json::to_vec(&nett_proto::api::PushRequest {
         state: String::from_utf8(bytes).expect("UTF-8"),
         signature: serde_json::to_value(&signature).expect("signature"),
-    };
-    call(
-        app,
-        "PUT",
-        "/api/v1/site",
-        Some(token),
-        serde_json::to_vec(&body).expect("json"),
-    )
-    .await
+    })
+    .expect("json")
 }
 
 /// A linked Hub: returns the Hub, router, owner token and site, and the guard of their directory.

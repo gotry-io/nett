@@ -48,5 +48,4 @@ nett adds an obfuscated UDP transport (design/obfuscation.md):
 
 - One more UDP port per relay that offers it, to open in the security group;
 - The member's daemon copies each packet once more through the loopback port; the measurement decides whether this is small enough to make obfuscation the default, and a tc-eBPF variant is the next step if kernel WireGuard is what misses;
-- A relay offers obfuscated UDP only once the Hub and every machine run a release that knows it;
 - The format will change as censors adapt; the version byte and the key labels let a new one replace it.

@@ -215,14 +215,15 @@ async fn a_link_request_that_does_not_arrive_is_given_up() {
 /// sender it does not know.
 #[tokio::test]
 async fn a_site_request_without_the_token_is_refused_before_its_body_is_read() {
-    let (_hub, app, token, _site, state, _linked_tmp) = linked("token-first", URL).await;
+    let (_hub, app, token, site, state, _linked_tmp) = linked("token-first", URL).await;
+    let recovery = site.recovery().expect("recovery");
     let read = Arc::new(AtomicBool::new(false));
     // The site, in a body that notes when the Hub asks for it
     let body = || {
-        let (read, state) = (read.clone(), serde_json::to_vec(&state).expect("json"));
+        let (read, push) = (read.clone(), push_body(&state, 1, &recovery));
         Body::from_stream(futures_util::stream::once(async move {
             read.store(true, Ordering::Relaxed);
-            std::io::Result::Ok(state)
+            std::io::Result::Ok(push)
         }))
     };
     for t in [None, Some("nett_tok_00_wrong")] {
@@ -320,7 +321,7 @@ fn every_route_is_documented() {
 
 #[tokio::test]
 async fn site_routes_need_the_owner_token() {
-    let (_hub, app, token, _site, state, _linked_tmp) = linked("token", URL).await;
+    let (_hub, app, token, site, state, _linked_tmp) = linked("token", URL).await;
     let body = serde_json::to_vec(&state).expect("json");
     for t in [
         None,
@@ -332,14 +333,25 @@ async fn site_routes_need_the_owner_token() {
         let (status, _) = call(&app, "GET", "/api/v1/site/status", t, vec![]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{t:?}");
     }
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_push_without_a_signature_is_refused() {
+    let (_hub, app, token, _site, state, _linked_tmp) = linked("unsigned", URL).await;
+    let body = serde_json::to_vec(&state).expect("json");
+    let (status, _) = call(&app, "PUT", "/api/v1/site", Some(&token), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, held) = call(&app, "GET", "/api/v1/site", Some(&token), vec![]).await;
+    let held: nett_proto::api::SiteResponse = serde_json::from_slice(&held).expect("site");
+    assert_eq!((held.revision, held.state), (0, None));
 }
 
 #[tokio::test]
 async fn pushes_advance_and_status_lists_the_machines() {
     let (_hub, app, token, site, mut state, _linked_tmp) = linked("push", URL).await;
-    let (status, body) = push(&app, &token, &state).await;
+    let (status, body) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         serde_json::from_slice::<PushResponse>(&body)
@@ -348,7 +360,7 @@ async fn pushes_advance_and_status_lists_the_machines() {
         1
     );
     // Push the same version again: the generation does not change
-    let (_, body) = push(&app, &token, &state).await;
+    let (_, body) = push(&app, &token, &site, &state).await;
     assert_eq!(
         serde_json::from_slice::<PushResponse>(&body)
             .expect("reply")
@@ -360,7 +372,7 @@ async fn pushes_advance_and_status_lists_the_machines() {
         .allow(&["mac".into()], &["nas".into()], vec![tcp(22)], None)
         .expect("allow");
     resign(&site, &mut state);
-    let (status, body) = push(&app, &token, &state).await;
+    let (status, body) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(
         serde_json::from_slice::<PushResponse>(&body)
@@ -386,7 +398,7 @@ async fn pushes_advance_and_status_lists_the_machines() {
 #[tokio::test]
 async fn forged_or_older_artifacts_are_refused_whole() {
     let (_hub, app, token, site, state, _linked_tmp) = linked("forged", URL).await;
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
 
     // Two different modifications each signed as the same version
@@ -402,9 +414,9 @@ async fn forged_or_older_artifacts_are_refused_whole() {
         a.access_rules.as_ref().map(|r| r.version),
         b.access_rules.as_ref().map(|r| r.version)
     );
-    let (status, _) = push(&app, &token, &a).await;
+    let (status, _) = push(&app, &token, &site, &a).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, body) = push(&app, &token, &b).await;
+    let (status, body) = push(&app, &token, &site, &b).await;
     assert_eq!(status, StatusCode::CONFLICT, "same version, other content");
     assert!(String::from_utf8_lossy(&body).contains("access rules"));
 
@@ -413,12 +425,12 @@ async fn forged_or_older_artifacts_are_refused_whole() {
     c.allow(&["edge-vps".into()], &["mac".into()], vec![tcp(443)], None)
         .expect("allow");
     resign(&site, &mut c);
-    let (status, _) = push(&app, &token, &c).await;
+    let (status, _) = push(&app, &token, &site, &c).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, body) = push(&app, &token, &a).await;
+    let (status, body) = push(&app, &token, &site, &a).await;
     assert_eq!(status, StatusCode::CONFLICT, "older version");
     assert!(String::from_utf8_lossy(&body).contains("does not follow"));
-    let (status, body) = push(&app, &token, &state).await;
+    let (status, body) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::CONFLICT, "access rules gone");
     assert!(String::from_utf8_lossy(&body).contains("gone"));
     let a = c;
@@ -434,13 +446,13 @@ async fn forged_or_older_artifacts_are_refused_whole() {
     {
         *byte ^= 1;
     }
-    let (status, _) = push(&app, &token, &forged).await;
+    let (status, _) = push(&app, &token, &site, &forged).await;
     assert_eq!(status, StatusCode::CONFLICT, "bad signature");
 
     // Another site's trust anchor
     let (_other_tmp, other) = temp_dir("forged-other");
     let (_, foreign) = common::site(&other);
-    let (status, body) = push(&app, &token, &foreign).await;
+    let (status, body) = push(&app, &token, &site, &foreign).await;
     assert_eq!(status, StatusCode::CONFLICT, "other trust anchors");
     assert!(String::from_utf8_lossy(&body).contains("trust anchors"));
 }
@@ -448,23 +460,23 @@ async fn forged_or_older_artifacts_are_refused_whole() {
 #[tokio::test]
 async fn removed_machines_stay_removed() {
     let (_hub, app, token, site, state, _linked_tmp) = linked("revoked", URL).await;
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     // Dropping a machine without leaving a revocation
     let mut gone = state.clone();
     gone.machines.remove(&name("nas"));
-    let (status, _) = push(&app, &token, &gone).await;
+    let (status, _) = push(&app, &token, &site, &gone).await;
     assert_eq!(status, StatusCode::CONFLICT);
     // Normal removal
     let mut removed = state.clone();
     removed.remove(&name("nas")).expect("remove");
     resign(&site, &mut removed);
-    let (status, body) = push(&app, &token, &removed).await;
+    let (status, body) = push(&app, &token, &site, &removed).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     // A revocation cannot be removed
     let mut back = removed.clone();
     back.revoked.clear();
-    let (status, _) = push(&app, &token, &back).await;
+    let (status, _) = push(&app, &token, &site, &back).await;
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
@@ -502,29 +514,20 @@ async fn device_credentials_are_verified_and_revocations_kept() {
         .allow(&["phone".into()], &["mac".into()], vec![tcp(22)], None)
         .expect("allow");
     resign(&site, &mut state);
-    let (status, body) = push(&app, &token, &state).await;
+    let (status, body) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
-    // A machine whose release does not know device links would refuse the whole desired state: it
-    // gets the same one without them, and its desired state stays valid (design/devices.md section 9)
+    // Each machine gets the links of devices the site gives it
     let current = hub.site().await.expect("site");
     for machine in ["edge-vps", "mac"] {
-        let documents = &current.desired[&state.machine(&name(machine)).expect("machine").node_id];
-        let doc = |version: &str| -> nett_mesh::config::DesiredMeshDoc {
-            serde_json::from_slice(documents.for_version(version)).expect("desired")
-        };
-        let full = nett_site::compose::desired(&state, &name(machine))
+        let node = &state.machine(&name(machine)).expect("machine").node_id;
+        let doc: nett_mesh::config::DesiredMeshDoc =
+            serde_json::from_slice(&current.desired[node]).expect("desired");
+        let composed = nett_site::compose::desired(&state, &name(machine))
             .expect("composed")
             .expect("signed");
-        for new in ["0.16.0", "1.0.0", env!("CARGO_PKG_VERSION")] {
-            assert_eq!(doc(new), full, "{machine} on {new}");
-        }
-        for old in ["0.14.0", "unknown"] {
-            let plain = doc(old);
-            assert_eq!(Some(&plain), full.without_device_links().as_ref());
-            assert_eq!(plain.devices.len(), 1);
-            nett_mesh::config::DesiredMesh::from_doc(plain).expect("valid");
-        }
+        assert_eq!(doc, composed, "{machine}");
+        nett_mesh::config::DesiredMesh::from_doc(doc).expect("valid");
     }
 
     // A credential whose signed content is not the device's
@@ -532,7 +535,7 @@ async fn device_credentials_are_verified_and_revocations_kept() {
     if let Some(d) = forged.devices.values_mut().next() {
         d.credential.public_key = nett_trust::keys::X25519PublicKey::from_bytes([0x52; 32]);
     }
-    let (status, body) = push(&app, &token, &forged).await;
+    let (status, body) = push(&app, &token, &site, &forged).await;
     assert_eq!(status, StatusCode::CONFLICT, "forged credential");
     assert!(String::from_utf8_lossy(&body).contains("differs"));
 
@@ -541,7 +544,7 @@ async fn device_credentials_are_verified_and_revocations_kept() {
     gone.devices.clear();
     gone.rules.clear();
     resign(&site, &mut gone);
-    let (status, body) = push(&app, &token, &gone).await;
+    let (status, body) = push(&app, &token, &site, &gone).await;
     assert_eq!(status, StatusCode::CONFLICT, "gone without revocation");
     assert!(String::from_utf8_lossy(&body).contains("without a revocation"));
 
@@ -551,11 +554,11 @@ async fn device_credentials_are_verified_and_revocations_kept() {
         .remove_device(&"phone".parse().expect("name"))
         .expect("removed");
     resign(&site, &mut removed);
-    let (status, body) = push(&app, &token, &removed).await;
+    let (status, body) = push(&app, &token, &site, &removed).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let mut back = removed.clone();
     back.revoked_credentials.clear();
-    let (status, body) = push(&app, &token, &back).await;
+    let (status, body) = push(&app, &token, &site, &back).await;
     assert_eq!(status, StatusCode::CONFLICT, "revocation taken back");
     assert!(String::from_utf8_lossy(&body).contains("cannot come back"));
 }
@@ -580,7 +583,7 @@ async fn aliases_point_only_at_machines_and_routes() {
         )
         .expect("alias");
     resign(&site, &mut state);
-    let (status, body) = push(&app, &token, &state).await;
+    let (status, body) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
     let mut outside = state.clone();
@@ -588,7 +591,7 @@ async fn aliases_point_only_at_machines_and_routes() {
         "outside".parse().expect("name"),
         nett_mesh::config::AliasTarget::Address("198.51.100.1".parse().expect("ip")),
     );
-    let (status, body) = push(&app, &token, &outside).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "alias outside every route");
+    let (status, body) = push(&app, &token, &site, &outside).await;
+    assert_eq!(status, StatusCode::CONFLICT, "alias outside every route");
     assert!(String::from_utf8_lossy(&body).contains("outside"));
 }

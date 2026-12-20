@@ -35,7 +35,7 @@ async fn a_machine_keeps_the_backup_and_the_hub_is_rebuilt_from_it() {
             & 0o777,
         0o600
     );
-    let (status, _) = push(&app, &token, &state).await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
     let url = serve(hub.clone()).await;
 

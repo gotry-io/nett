@@ -66,7 +66,6 @@ node                                                     Hub
 | `admission_proof` | Carried only at enrollment: the signature by the enrollment private key over `{node ID, identity public key, mesh public key}`, that is, the JSON of the admission proof in `auth.md` section 10.5 (`auth.md` section 8.2); the identity public key in it must be the one used in the handshake |
 | `boot_id` | Random ID of this process start, used to detect restarts |
 | `applied_generation` | Reserved: 0, since every session starts with a full snapshot (section 6) |
-| `capabilities` | Optional feature flags (section 9) |
 
 | Welcome (Hub → node) | Description |
 |---|---|
@@ -212,7 +211,6 @@ message Task {
 
 - Protocol versions use "major.minor": different major versions are incompatible; minor versions make only incremental changes;
 - The Hub supports nodes of at least the current and the previous minor version; a node can likewise connect to a Hub of the previous minor version;
-- **Optional features**: `Hello` carries `capabilities` flags, which the Hub does not evaluate yet;
 - When the Hub does not hold a program, or sends nothing for 10 seconds after `ProgramFetch`, the node fetches the program from the URL in the manifest (release.md section 7);
 - An **upgrade-only mode** for a node too old to be compatible is not built yet: the Hub would return `UPGRADE_REQUIRED` and deliver only the `release` partition, so that it can complete an approved upgrade.
 

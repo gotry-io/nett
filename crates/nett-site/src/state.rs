@@ -113,31 +113,9 @@ pub struct ChosenPath {
 #[serde(deny_unknown_fields)]
 pub struct Device {
     pub device_id: DeviceId,
-    #[serde(default)]
-    pub limited: Limited,
-    /// The machine whose relay it uses, fixed when the credential is created. Releases up to 0.15
-    /// know the field as `gateway` (design/devices.md section 9).
-    #[serde(rename = "gateway")]
+    /// The machine whose relay it uses, fixed when the credential is created.
     pub relay: NodeId,
     pub credential: Credential,
-}
-
-/// Devices reach only what rules allow. A release up to 0.15 reads this from the field `limited`,
-/// without which it signs a device access to every machine (design/devices.md section 9): always
-/// written as set, whatever was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Limited;
-
-impl Serialize for Limited {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(true)
-    }
-}
-
-impl<'de> Deserialize<'de> for Limited {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        bool::deserialize(deserializer).map(|_| Self)
-    }
 }
 
 /// One WireGuard credential: the public key and addresses, and the signed `device_credential`. The

@@ -74,8 +74,6 @@ pub struct Hello {
     /// Desired state generation already applied locally
     #[prost(uint64, tag = "5")]
     pub applied_generation: u64,
-    #[prost(string, repeated, tag = "6")]
-    pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Only at enrollment: the JSON of the admission proof (auth.md sections 8.2, 10.5); the identity
     /// public key in it is the one used for the handshake
     #[prost(bytes = "vec", tag = "7")]

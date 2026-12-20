@@ -1,10 +1,9 @@
 //! Devices end to end with machines (design/devices.md): h runs the Hub and the site, g is the public
 //! member whose relay the devices use, m a member behind NAT with services. Two namespaces on the
 //! public network act as devices with plain `wg` and the exported configuration. g's namespace has a
-//! `filter FORWARD` chain that drops forwarded traffic, as Docker sets it, holding the rule a release
-//! up to 0.15 added for devices. Checks:
+//! `filter FORWARD` chain that drops forwarded traffic, as Docker sets it. Checks:
 //!
-//! - nett removes that rule from the `FORWARD` chain; nothing is forwarded for devices there;
+//! - nett adds no rule to the `FORWARD` chain: nothing is forwarded for devices there;
 //! - without a rule, work reaches neither m nor g; with one to a port of m, that port and nothing
 //!   else;
 //! - phone, with a rule to every port of m, reaches both of m's services, and not g, though g's
@@ -39,8 +38,6 @@ use crate::topology::Topology;
 const REACH: Duration = Duration::from_secs(45);
 /// How long a connection attempt that should be blocked is given.
 const BLOCKED: Duration = Duration::from_secs(3);
-/// The comment of the rule a release up to 0.15 added to the `FORWARD` chain for devices.
-const OLD_COMMENT: &str = "nett: devices through this mobile gateway";
 /// The services on m: work's rule names the first.
 const M_PORTS: [u16; 2] = [8080, 2222];
 /// The port phone sends its transfer to, on m.
@@ -79,22 +76,14 @@ pub fn devices(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let mut lab = Lab::bring_up(underlay, &topo)?;
 
-    // g drops forwarded traffic, as a Docker host does, and has the rule an older release left there
+    // g drops forwarded traffic, as a Docker host does
     run_in(&ns_g, "nft", ["add", "table", "ip", "filter"])?;
     run_in(
         &ns_g,
         "nft",
         ["add chain ip filter FORWARD { type filter hook forward priority 0 ; policy drop ; }"],
     )?;
-    run_in(
-        &ns_g,
-        "nft",
-        [&format!(
-            "add rule ip filter FORWARD iifname nett0 oifname nett0 accept comment \"{OLD_COMMENT}\""
-        )],
-    )?;
     let chain = || run_in(&ns_g, "nft", ["list", "chain", "ip", "filter", "FORWARD"]);
-    anyhow::ensure!(chain()?.contains(OLD_COMMENT), "the older release's rule");
 
     // The site and the Hub in h; g and m join through the Hub
     let h = HubLab::linked(nett, out, &ns_h, hub_ip, &["g", "m"])?;
@@ -134,13 +123,11 @@ pub fn devices(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
     for port in M_PORTS {
         accept(&mut lab, &ns_m, "m", port)?;
     }
-    let gone = until(REACH, || chain().is_ok_and(|c| !c.contains(OLD_COMMENT)));
+    let forward = chain()?;
     report.check(
-        "forward-chain:the-old-rule-goes",
-        gone,
-        chain()
-            .unwrap_or_else(|e| format!("{e:#}"))
-            .replace('\n', "; "),
+        "forward-chain:nett-adds-no-rule",
+        !forward.contains("nett"),
+        forward,
     );
     let relayed = h.site_cmd(&["relay", "g", "--no-tls", "--yes"]);
     report.check(

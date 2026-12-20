@@ -4,13 +4,12 @@
 //! changes with `~`.
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
 
 use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_mesh::config::{AliasTarget, Reachability};
 use nett_mesh::dns::SUFFIX;
-use nett_trust::payload::{Payload, PortRange, Protocol, Role, ServedPort};
+use nett_trust::payload::{PortRange, Protocol, ServedPort};
 
 use crate::compose::{Pair, connections, pair, relay_paths};
 use crate::state::{Learned, Machine, Part, Rule, Selector, State};
@@ -139,14 +138,6 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
             lines.push(format!("- {name} ({}): every member drops it", o.node_id));
         }
     }
-    for (name, m) in &new.machines {
-        let before = old.machines.get(name);
-        if before.is_some_and(had_gateway_role) && !had_gateway_role(m) {
-            lines.push(format!(
-                "- {name}: the gateway role, with which it sent from the addresses of devices"
-            ));
-        }
-    }
     for (name, d) in &new.devices {
         if old
             .devices
@@ -198,13 +189,6 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
 
     let version = |s: &State| s.access_rules.as_ref().map(|r| r.version);
     let mut rules = Vec::new();
-    if version(old) != version(new) {
-        for (name, address) in devices_allowed_everywhere(old) {
-            rules.push(format!(
-                "  - {name} ({address}) -> every machine and route  all ports"
-            ));
-        }
-    }
     for (id, r) in &new.rules {
         match old.rules.get(id) {
             None => rules.push(format!("  + {id}  {}", rule_text(new, r))),
@@ -254,44 +238,6 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
         }
     }
     lines
-}
-
-/// Whether the machine's signed node policy has the role a release up to 0.15 gave the machine that
-/// carried devices (design/devices.md section 9).
-fn had_gateway_role(m: &Machine) -> bool {
-    m.policy
-        .as_ref()
-        .and_then(|p| Payload::parse(&p.material.policy.payload).ok())
-        .is_some_and(|p| {
-            p.node_policy(&m.node_id)
-                .is_some_and(|(_, policy)| policy.has_role(Role::Gateway))
-        })
-}
-
-/// The devices that the signed access rules of `state` let reach every machine, with their address: a
-/// release up to 0.15 signed that ahead of the site's own rules (design/devices.md section 9).
-fn devices_allowed_everywhere(state: &State) -> Vec<(&NodeName, Ipv4Addr)> {
-    let Some(signed) = state
-        .access_rules
-        .as_ref()
-        .and_then(|r| Payload::parse(&r.signed.payload).ok())
-    else {
-        return Vec::new();
-    };
-    let rules = signed
-        .access_rule_set()
-        .map_or(&[][..], |(_, set)| set.rules.as_slice());
-    let extra = &rules[..rules.len().saturating_sub(state.rules.len())];
-    state
-        .devices
-        .iter()
-        .map(|(name, d)| (name, d.credential.addresses.ipv4))
-        .filter(|(_, ip)| {
-            extra
-                .iter()
-                .any(|r| r.from.iter().any(|p| p.contains((*ip).into())))
-        })
-        .collect()
 }
 
 /// A machine's served ports changed (ADR 0028): what it serves now, and who reaches each port it

@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nett_core::id::NodeId;
-use nett_mesh::config::DesiredMeshDoc;
 use nett_site::state::{Learned, NodeKeys, State};
 use nett_site::updates::{LearnedFor, Updates};
 use nett_trust::admission::{AdmissionMaterial, AdmissionProof, AdmissionProofDoc};
@@ -33,16 +32,11 @@ pub enum PushError {
     Db(#[from] DbError),
 }
 
-/// What a signing computer pushes (design/hub.md section 4).
-pub enum Push {
-    /// The bytes of the site state and the `site_state` signature over them.
-    Signed {
-        bytes: Vec<u8>,
-        signature: SignedPayload,
-    },
-    /// A site state from a release before signatures: taken only while the trust anchors name no
-    /// signer.
-    Unsigned(Box<State>),
+/// What a signing computer pushes (design/hub.md section 4): the bytes of the site state and the
+/// `site_state` signature over them.
+pub struct Push {
+    pub bytes: Vec<u8>,
+    pub signature: SignedPayload,
 }
 
 /// A verified signed push, to store as it arrived.
@@ -58,40 +52,10 @@ struct SignedPush {
 pub struct Site {
     pub generation: u64,
     pub state: State,
-    pub desired: HashMap<NodeId, Desired>,
+    pub desired: HashMap<NodeId, Vec<u8>>,
     /// A machine's identity public key → node ID: used to recognize a node when it connects.
     pub by_identity: HashMap<[u8; 32], NodeId>,
     pub revoked: HashSet<NodeId>,
-}
-
-/// A machine's desired state as the `mesh` partition carries it.
-pub struct Desired {
-    full: Vec<u8>,
-    /// The same without device links, when it has any: a release before [`DEVICE_LINKS_SINCE`]
-    /// refuses a document with a field it does not know (design/devices.md section 9).
-    without_device_links: Option<Vec<u8>>,
-}
-
-/// The first release that knows the links of devices.
-const DEVICE_LINKS_SINCE: Version = Version {
-    major: 0,
-    minor: 16,
-    patch: 0,
-};
-
-impl Desired {
-    /// The document for a node that runs `version`. A development build carries the version of the
-    /// release before it, as the Hub built with it does.
-    pub fn for_version(&self, version: &str) -> &[u8] {
-        let knows_links = version == env!("CARGO_PKG_VERSION")
-            || version
-                .parse::<Version>()
-                .is_ok_and(|v| v >= DEVICE_LINKS_SINCE);
-        match &self.without_device_links {
-            Some(plain) if !knows_links => plain,
-            _ => &self.full,
-        }
-    }
 }
 
 impl Site {
@@ -102,17 +66,8 @@ impl Site {
             if let Some(doc) =
                 nett_site::compose::desired(&state, name).map_err(|e| e.to_string())?
             {
-                let bytes =
-                    |doc: &DesiredMeshDoc| serde_json::to_vec(doc).map_err(|e| e.to_string());
-                let documents = Desired {
-                    full: bytes(&doc)?,
-                    without_device_links: doc
-                        .without_device_links()
-                        .as_ref()
-                        .map(bytes)
-                        .transpose()?,
-                };
-                desired.insert(m.node_id.clone(), documents);
+                let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+                desired.insert(m.node_id.clone(), bytes);
             }
             if let Some(keys) = m.keys {
                 by_identity.insert(*keys.identity.as_bytes(), m.node_id.clone());
@@ -628,51 +583,34 @@ impl Hub {
         let held = self.anchors().await?;
         let mut current = self.site.write().await;
         let row = self.db.site().await?;
-        let (pushed, signed) = match push {
-            Push::Signed { bytes, signature } => {
-                let verified = nett_site::pushed::verify(&bytes, &signature)
-                    .and_then(|v| nett_site::pushed::follows(&held, &v.state).map(|()| v))
-                    .map_err(|e| PushError::Rejected(e.to_string()))?;
-                let revision = row
-                    .as_ref()
-                    .and_then(|r| r.revision)
-                    .map_or(0, |r| u64::try_from(r).unwrap_or(0));
-                // The same push again, after its reply was lost
-                if let (Some(row), Some(site)) = (&row, current.as_ref())
-                    && verified.revision == revision
-                    && row.pushed.as_deref().map(str::as_bytes) == Some(&bytes[..])
-                {
-                    return Ok(site.generation);
-                }
-                let restored = row.as_ref().is_some_and(|r| r.restored);
-                if verified.revision != revision + 1 && !(restored && verified.revision > revision)
-                {
-                    return Err(PushError::Stale { revision });
-                }
-                let text = String::from_utf8(bytes)
-                    .map_err(|_| PushError::Rejected("the site state is not UTF-8".into()))?;
-                let signature = serde_json::to_string(&signature)
-                    .map_err(|e| PushError::Rejected(e.to_string()))?;
-                let signed = SignedPush {
-                    text,
-                    signature,
-                    revision: verified.revision,
-                    signer: verified.signer,
-                };
-                (verified.state, Some(signed))
-            }
-            Push::Unsigned(state) => {
-                let state = *state;
-                if !held.signers.is_empty() {
-                    return Err(PushError::Rejected(
-                        "this site has signing computers, so each push carries its signature: \
-                         upgrade nett on this computer"
-                            .into(),
-                    ));
-                }
-                (state, None)
-            }
+        let Push { bytes, signature } = push;
+        let verified = nett_site::pushed::verify(&bytes, &signature)
+            .and_then(|v| nett_site::pushed::follows(&held, &v.state).map(|()| v))
+            .map_err(|e| PushError::Rejected(e.to_string()))?;
+        let revision = row
+            .as_ref()
+            .and_then(|r| r.revision)
+            .map_or(0, |r| u64::try_from(r).unwrap_or(0));
+        // The same push again, after its reply was lost
+        if let (Some(row), Some(site)) = (&row, current.as_ref())
+            && verified.revision == revision
+            && row.pushed.as_deref().map(str::as_bytes) == Some(&bytes[..])
+        {
+            return Ok(site.generation);
+        }
+        let restored = row.as_ref().is_some_and(|r| r.restored);
+        if verified.revision != revision + 1 && !(restored && verified.revision > revision) {
+            return Err(PushError::Stale { revision });
+        }
+        let signed = SignedPush {
+            text: String::from_utf8(bytes)
+                .map_err(|_| PushError::Rejected("the site state is not UTF-8".into()))?,
+            signature: serde_json::to_string(&signature)
+                .map_err(|e| PushError::Rejected(e.to_string()))?,
+            revision: verified.revision,
+            signer: verified.signer,
         };
+        let pushed = verified.state;
         // Events already contained in the pushed state are no longer kept
         for row in self.db.updates().await? {
             let machine = row
@@ -701,26 +639,13 @@ impl Hub {
             .await?
             .apply(&mut state)
             .map_err(|e| PushError::Rejected(e.to_string()))?;
-        // The same site pushed again by a release before signatures (for example no reply was
-        // received after the last push): the generation does not change and machines do not need
-        // to apply again
-        if signed.is_none()
-            && let Some(site) = current.as_ref()
-            && site.state == state
-        {
-            return Ok(site.generation);
-        }
         verify(&held, current.as_ref().map(|s| &s.state), &state).map_err(PushError::Rejected)?;
         let generation = self
-            .commit_push(&mut current, state, signed.as_ref(), &held, token_id, now)
+            .commit_push(&mut current, state, &signed, &held, token_id, now)
             .await?;
         drop(current);
         // The token issued at link time belongs to the signer whose key signs a push made with it
-        if let Some(SignedPush {
-            signer: Signer::SigningKey(id),
-            ..
-        }) = &signed
-        {
+        if let Signer::SigningKey(id) = &signed.signer {
             self.db.bind_token(token_id, id.as_str()).await?;
         }
         // The push may approve the Hub's upgrade (ADR 0027)
@@ -736,7 +661,7 @@ impl Hub {
         &self,
         current: &mut Option<Arc<Site>>,
         state: State,
-        signed: Option<&SignedPush>,
+        signed: &SignedPush,
         held: &TrustAnchorsDoc,
         token_id: &str,
         now: i64,
@@ -762,14 +687,11 @@ impl Hub {
             .iter()
             .map(|s| s.id.to_string())
             .collect();
-        let revision = signed.map(|s| i64::try_from(s.revision).unwrap_or(i64::MAX));
-        let push = signed
-            .zip(revision)
-            .map(|(s, revision)| crate::db::PushRow {
-                pushed: &s.text,
-                signature: &s.signature,
-                revision,
-            });
+        let push = crate::db::PushRow {
+            pushed: &signed.text,
+            signature: &signed.signature,
+            revision: i64::try_from(signed.revision).unwrap_or(i64::MAX),
+        };
         let site = match unchanged {
             Some(_) => None,
             None => Some(Site::build(generation, state).map_err(PushError::Rejected)?),
@@ -779,7 +701,7 @@ impl Hub {
                 i64::try_from(generation).unwrap_or(i64::MAX),
                 &json,
                 now,
-                push.as_ref(),
+                &push,
                 anchors.as_deref().map(|a| (a, &signers[..])),
                 token_id,
             )

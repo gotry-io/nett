@@ -42,4 +42,3 @@ In all of them the local setting wins and needs no approval from the centre.
 
 - A limit does not cover what reaches the machine in another way, such as SSH from its LAN or its public address;
 - Root on the machine lifts a limit. The limit is against a stolen signing key and a wrong signature, not against a machine already lost;
-- A release before 0.17.1 does not know the file: a machine that goes back to one no longer enforces its limits.

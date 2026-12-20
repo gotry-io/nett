@@ -37,5 +37,4 @@ Where these products choose, "force" is strict and "prefer" falls back.
 
 ## Consequences
 
-- A machine or Hub older than 0.17.1 rejects a desired state that carries a choice, so the first choice waits until all run 0.17.1;
 - A choice that no candidate can satisfy any more, because its relay was removed or stopped offering the transport, is removed with the change that caused it, and the change lists it.

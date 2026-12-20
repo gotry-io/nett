@@ -71,8 +71,8 @@ async fn open_stream(app: &axum::Router, token: Option<&str>) -> axum::response:
 
 #[tokio::test]
 async fn an_open_stream_brings_the_machines_samples() {
-    let (hub, app, token, _site, state, _linked_tmp) = linked("live", "https://127.0.0.1").await;
-    let (status, _) = push(&app, &token, &state).await;
+    let (hub, app, token, site, state, _linked_tmp) = linked("live", "https://127.0.0.1").await;
+    let (status, _) = push(&app, &token, &site, &state).await;
     assert_eq!(status, StatusCode::OK);
 
     assert_eq!(

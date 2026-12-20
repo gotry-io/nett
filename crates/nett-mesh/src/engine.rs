@@ -1902,7 +1902,7 @@ mod tests {
         let mesh = Mesh::new(&[1, 2, 3]);
         let materials = || {
             vec![
-                mesh.gateway_material(1, 1),
+                mesh.material(1, 1),
                 mesh.material(2, 1),
                 mesh.material(3, 1),
             ]

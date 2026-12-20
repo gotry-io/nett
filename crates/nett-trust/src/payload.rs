@@ -127,9 +127,6 @@ pub enum Role {
     Edge,
     /// Smart gateway: advertises routes and forwards (design/mesh.md section 10).
     SubnetRouter,
-    /// In node policies signed by releases up to 0.15, for the machine that carried devices; it
-    /// grants nothing (design/devices.md section 9).
-    Gateway,
 }
 
 /// Where Edge traffic comes from: the container prefixes where Edge runs.
@@ -945,18 +942,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parses_a_device_credential_and_the_gateway_role() {
-        let mut gateway = policy_value();
-        gateway["roles"] = json!(["gateway"]);
-        let p = Payload::parse(&bytes(&payload_value(vec![gateway, credential_value()])))
-            .expect("valid");
-        let node: NodeId = NODE_A.parse().expect("id");
-        assert!(
-            p.node_policy(&node)
-                .expect("policy")
-                .1
-                .has_role(Role::Gateway)
-        );
+    fn parses_a_device_credential() {
+        let p = Payload::parse(&bytes(&payload_value(vec![
+            policy_value(),
+            credential_value(),
+        ])))
+        .expect("valid");
         let (hash, credential) = p.device_credentials().next().expect("credential");
         assert_eq!(*hash, Sha256Digest::of(&bytes(&credential_value())));
         assert_eq!(credential.credential_id.as_str(), CREDENTIAL);

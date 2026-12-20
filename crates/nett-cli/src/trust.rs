@@ -133,12 +133,10 @@ fn roles(a: &Accepted, m: &nett_trust::admission::Member) -> String {
     let mut out: Vec<String> = m
         .roles
         .iter()
-        .filter_map(|r| match r {
-            Role::Relay => Some("relay".to_owned()),
-            Role::Edge => Some("edge".to_owned()),
-            Role::SubnetRouter => Some("routes".to_owned()),
-            // Grants nothing
-            Role::Gateway => None,
+        .map(|r| match r {
+            Role::Relay => "relay".to_owned(),
+            Role::Edge => "edge".to_owned(),
+            Role::SubnetRouter => "routes".to_owned(),
         })
         .collect();
     if !m.serve.is_empty() {
