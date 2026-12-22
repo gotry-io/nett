@@ -4,6 +4,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- The log no longer has a "peers applied" line for every new key, up to several thousand a day on a
+  machine with a few peers. The line stands for a new desired state or a change in who the peers are.
+
 ## [0.18.0] - 2026-12-21
 
 **This release does not connect to any earlier one**, neither machines with each other nor machines

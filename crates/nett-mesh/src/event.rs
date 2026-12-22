@@ -72,7 +72,8 @@ pub enum Event {
         version: u64,
         dropped: Vec<String>,
     },
-    /// WireGuard peers now match the admitted members.
+    /// WireGuard peers now match the admitted members: a desired state was applied, or a first key
+    /// with a member made it a peer.
     PeersApplied {
         peers: usize,
     },

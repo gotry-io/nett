@@ -886,6 +886,7 @@ impl<D: DataPlane> Engine<D> {
         }
         // A pair may start on a transport's loopback port that was idle until now
         self.guard_idle_tls(events);
+        let before = self.configured.clone();
         let mut started = Vec::new();
         let mut sync = false;
         for a in agreed {
@@ -914,7 +915,11 @@ impl<D: DataPlane> Engine<D> {
             }
         }
         if sync {
-            self.sync_peers(events);
+            self.write_peers(&self.peer_specs(), events);
+        }
+        // A pair in use agrees on a new key every 2 minutes, which does not change who the peers are
+        if self.configured != before {
+            self.report_peers(events);
         }
         for (node_id, start) in started {
             let route = self.prober.as_ref().and_then(|p| p.route(&node_id));
@@ -1324,22 +1329,36 @@ impl<D: DataPlane> Engine<D> {
     /// Access control is not in place, or this machine is not admitted: no communication with any peer.
     fn remove_peers(&mut self, events: &mut impl EventSink) {
         self.admits_peers = false;
-        self.write_peers(&[], events);
+        if self.write_peers(&[], events) {
+            self.report_peers(events);
+        }
     }
 
     fn sync_peers(&mut self, events: &mut impl EventSink) {
-        self.write_peers(&self.peer_specs(), events);
+        if self.write_peers(&self.peer_specs(), events) {
+            self.report_peers(events);
+        }
     }
 
-    fn write_peers(&mut self, peers: &[PeerSpec], events: &mut impl EventSink) {
+    fn report_peers(&self, events: &mut impl EventSink) {
+        events.emit(Event::PeersApplied {
+            peers: self.configured.len(),
+        });
+    }
+
+    /// Whether the data plane took them.
+    fn write_peers(&mut self, peers: &[PeerSpec], events: &mut impl EventSink) -> bool {
         match self.dataplane.sync_peers(peers) {
             Ok(()) => {
-                events.emit(Event::PeersApplied { peers: peers.len() });
                 self.configured = peers.iter().map(|p| p.public_key).collect();
+                true
             }
-            Err(e) => events.emit(Event::DataPlaneFailed {
-                reason: e.to_string(),
-            }),
+            Err(e) => {
+                events.emit(Event::DataPlaneFailed {
+                    reason: e.to_string(),
+                });
+                false
+            }
         }
     }
 
@@ -3419,6 +3438,60 @@ mod tests {
         };
         assert_eq!(Some(&peer.preshared_key), agreed.as_ref().map(|a| &a.key));
         assert_eq!(peer.endpoint, Some(Other::at()));
+    }
+
+    /// The peers are reported when a desired state is applied and when the set of them changes, not at
+    /// every new key: a pair in use agrees on one every 2 minutes.
+    #[test]
+    fn a_new_key_for_the_same_peers_is_not_reported_as_peers() {
+        let mut other = Other::new();
+        let (mut e, doc) = other.engine();
+        let start = Instant::now();
+        let mut events = VecSink::default();
+        e.apply(&validated(doc.clone()), &mut events)
+            .expect("accepted");
+        let mut keys = Vec::new();
+        for round in 0..3u32 {
+            let after = Duration::from_secs(200) * round;
+            let (now, now_ms) = (start + after, 1_000 + after.as_millis() as u64);
+            let pair = crate::kex::Pair {
+                path: Other::at(),
+                again: false,
+                active: true,
+                session: round > 0,
+                heard: true,
+            };
+            let request = other.exchange.poll(now, now_ms, &pair).expect("a request");
+            let out = e.on_packet(
+                Incoming::WgPort,
+                Other::at(),
+                &request,
+                now,
+                now_ms,
+                &mut events,
+            );
+            let [Outgoing::WgPort { data, .. }] = &out[..] else {
+                panic!("{out:?}");
+            };
+            let (agreed, _) = other.exchange.on_response(data, now).expect("a key");
+            let peers = e.dataplane.peers.as_ref().expect("peers");
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].preshared_key, agreed.key, "the data plane has it");
+            assert!(!keys.contains(&agreed.key), "a new one");
+            keys.push(agreed.key);
+        }
+        let reported = |events: &VecSink| -> Vec<usize> {
+            let of = |e: &Event| match e {
+                Event::PeersApplied { peers } => Some(*peers),
+                _ => None,
+            };
+            events.0.iter().filter_map(of).collect()
+        };
+        assert_eq!(reported(&events), [0, 1]);
+
+        let mut again = VecSink::default();
+        e.apply(&validated(doc), &mut again).expect("accepted");
+        assert_eq!(reported(&again), [1]);
     }
 
     /// Without the filter in place, a key agreed makes no peer (hard rule 6); it does once the filter

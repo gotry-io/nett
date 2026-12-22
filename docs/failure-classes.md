@@ -403,6 +403,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `sudo nett install` prints the machine's keys only while it has no desired state;
 - A data plane failure stays listed while its retries fail, also after the 5 minutes a single failure is listed, and goes once a retry succeeds (status.md section 6);
 - A TLS relay that keeps failing for one reason is warned about when the reason appears and every 10 minutes while it lasts, with the attempts in between, though the mesh's probes make the transport try as often as once a second (mesh.md section 5.3);
+- The log says that peers were applied when a desired state is applied or the set of peers changes, not at the new key each pair in use agrees on every 2 minutes (mesh.md section 4.3);
 - Logs are plain text: the log formatter is built without color support, so no program writes terminal color codes into the journal or a log file;
 - The change listing says that two `dial-only` machines without a relay connect only over a LAN, and gives the command that adds one (site.md section 6);
 - The change listing names what the Hub learned about a machine that its reachability line does not show (its WireGuard port, LAN addresses, relay certificate), so that a change fetched from the Hub is never an empty report (site.md section 7);
@@ -426,6 +427,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-cli:ufw_that_drops_the_proxy_before_a_relay_is_named`
 - `nett-cli:an_established_connection_is_read_from_the_kernel_table`
 - `nett-mesh:a_data_plane_failure_is_listed_until_a_retry_succeeds`
+- `nett-mesh:a_new_key_for_the_same_peers_is_not_reported_as_peers`
 - `nett-transport:a_relay_failing_the_same_way_is_warned_about_once_per_reason`
 - `lab:relay-proxy` (a certificate for another name, tried every second for 20 s, is warned about once)
 - `nett-hub:logs_carry_no_terminal_color_codes`
