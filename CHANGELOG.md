@@ -4,6 +4,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-23
+
+This release connects to 0.19.0 and 0.18, so the machines, the Hub and the computers that sign the
+site can take it in any order.
+
 - A connection whose path steadily loses 15% of its packets or more moves within seconds to a path
   measured to lose almost none; at 20% that took minutes, and sometimes it stayed. Two machines on
   this release compare how many bytes WireGuard sent at one end and received at the other. With a
