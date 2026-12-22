@@ -1,8 +1,7 @@
 //! A lossy direct path (design/mesh.md section 8.2, design/prototype.md scenario 28): a's packets
-//! to b's public address lose 20% for five minutes while the relays stay clean. a leaves direct,
-//! as a failure when the loss goes over the failure rate or for a relay that scores far better;
-//! direct still answers most probes, so a stays on a relay while the loss lasts and returns once it
-//! ends.
+//! to b's public address lose 20% for five minutes while the relays stay clean. The long-lived
+//! connection's own bytes show the loss within seconds, and a leaves direct for it; direct still
+//! answers most probes, so a stays on a relay while the loss lasts and returns once it ends.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -11,7 +10,7 @@ use anyhow::Context as _;
 use nett_core::time::now_ms;
 
 use super::{
-    Report, count, diagnose, start, start_workload, switches_since, wait_for, write_report,
+    Report, count, diagnose, events, start, start_workload, switches_since, wait_for, write_report,
 };
 use crate::material;
 use crate::measure::{PROBE_INTERVAL, probe_stats, tcp_stats};
@@ -20,6 +19,9 @@ use crate::topology::Topology;
 
 const LOSS: &str = "20%";
 const LOSSY: Duration = Duration::from_secs(300);
+/// Seconds to measure the traffic's loss and two loss checks, and room for a connection that carries
+/// too little to tell while it slows down.
+const LEAVE_LIMIT_MS: u64 = 60_000;
 /// A minute of direct probes with little loss, and room for the probe interval.
 const RETURN_LIMIT: Duration = Duration::from_secs(90);
 
@@ -62,13 +64,17 @@ pub fn lossy_direct(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<
     let clean_at = now_ms();
     crate::fault::clear_eth0("a")?;
     let during = switches_since(a, lossy_at);
+    let left_ms = events(a)
+        .iter()
+        .filter(|e| e["event"] == "path_switched")
+        .find_map(|e| e["at_ms"].as_u64()?.checked_sub(lossy_at));
     report.check(
         "lossy:leaves-direct",
-        during.first().is_some_and(|(to, reason)| {
-            // The loss also makes direct score far worse than the relays
-            to.starts_with("relay") && (reason == "high_loss" || reason == "better_score")
-        }),
-        format!("{during:?}"),
+        during
+            .first()
+            .is_some_and(|(to, reason)| to.starts_with("relay") && reason == "high_loss")
+            && left_ms.is_some_and(|ms| ms <= LEAVE_LIMIT_MS),
+        format!("after {left_ms:?} ms: {during:?}"),
     );
     report.check(
         "lossy:stays-on-relay",

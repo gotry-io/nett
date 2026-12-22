@@ -23,9 +23,11 @@ use crate::path::{
 use crate::probe::{
     self, DIRECT_PROBE, DIRECT_REPLY, KeyId, OuterProbe, OuterReply, PUNCH_ACK, PUNCH_PROPOSAL,
     ProbeKey, PunchMessage, RELAY_PROBE, RelayReport, RestartNotice, SWITCH_ACK, SWITCH_PROPOSAL,
-    SwitchMessage, SwitchTarget, THROUGH_PROBE, THROUGH_REPLY, TUNNEL_PROBE_PORT, Through,
+    SwitchMessage, SwitchTarget, THROUGH_PROBE, THROUGH_REPLY, TRAFFIC_ANSWER, TRAFFIC_QUESTION,
+    TUNNEL_PROBE_PORT, Through,
 };
 use crate::punch::{Observations, Punch, PunchEvent};
+use crate::traffic::{self, Counts};
 
 mod keying;
 
@@ -51,6 +53,9 @@ const BUSY_WINDOW: Duration = Duration::from_secs(10);
 const BYTE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper limit of the byte count samples kept per peer.
 const MAX_BYTE_SAMPLES: usize = 16;
+/// A peer's questions about the traffic's bytes are answered at most this often: each reads the
+/// counts afresh.
+const TRAFFIC_ANSWER_INTERVAL: Duration = Duration::from_millis(200);
 /// Resend interval and count of switch proposals: if no confirmation arrives in about 2 seconds, the
 /// decider switches as usual, and a later outage enters rotation (section 8.4).
 const PROPOSAL_RETRY: Duration = Duration::from_millis(300);
@@ -201,6 +206,10 @@ struct Peer {
     last_activity: Option<Instant>,
     /// WireGuard's byte count for this peer (received and sent), sampled for the traffic rate.
     bytes: VecDeque<(Instant, u64)>,
+    /// The same counts as last read, and when (section 7).
+    counts: Option<(Instant, Counts)>,
+    /// When its latest question about the traffic's bytes was answered.
+    traffic_answered: Option<Instant>,
 }
 
 /// Two-ended switchover (design/mesh.md section 8.4).
@@ -726,6 +735,8 @@ impl Prober {
                     probed_on_request: previous.as_ref().and_then(|p| p.probed_on_request),
                     heard_restart: previous.as_ref().and_then(|p| p.heard_restart),
                     last_activity: previous.as_ref().and_then(|p| p.last_activity),
+                    counts: previous.as_ref().and_then(|p| p.counts),
+                    traffic_answered: previous.as_ref().and_then(|p| p.traffic_answered),
                     bytes: previous.map(|p| p.bytes).unwrap_or_default(),
                 },
             );
@@ -787,11 +798,17 @@ impl Prober {
             .map(|p| p.current().endpoint())
     }
 
-    /// WireGuard's byte count for this peer, received and sent together, read by the engine.
-    pub fn on_bytes(&mut self, peer: &NodeId, now: Instant, total: u64) {
+    /// WireGuard's byte counts for this peer, which the engine has just read.
+    pub(crate) fn on_counts(&mut self, peer: &NodeId, now: Instant, counts: Counts) {
         let Some(p) = self.peers.get_mut(peer) else {
             return;
         };
+        p.counts = Some((now, counts));
+        let total = counts.rx.saturating_add(counts.tx);
+        // Added to WireGuard again, as at a new handshake, the peer counts from zero
+        if p.bytes.back().is_some_and(|(_, last)| total < *last) {
+            p.bytes.clear();
+        }
         if p.bytes
             .back()
             .is_some_and(|(at, _)| now.saturating_duration_since(*at) < BYTE_SAMPLE_INTERVAL)
@@ -806,6 +823,39 @@ impl Prober {
         {
             p.bytes.pop_front();
         }
+    }
+
+    /// The in-tunnel packet needs the sender's byte counts as they are now: a question about the
+    /// traffic from a member, or the answer awaited from it (design/mesh.md section 7). Reading them
+    /// is work for the data plane, so no other packet causes it, however many a member sends.
+    pub(crate) fn needs_counts(&self, from: SocketAddr, data: &[u8], at: Instant) -> bool {
+        let Some(peer) = self
+            .by_mesh_addr
+            .get(&from.ip())
+            .and_then(|id| self.peers.get(id))
+        else {
+            return false;
+        };
+        match data.first() {
+            Some(&TRAFFIC_QUESTION) => {
+                probe::decode_traffic_question(data).is_some()
+                    && peer
+                        .traffic_answered
+                        .is_none_or(|t| at.saturating_duration_since(t) >= TRAFFIC_ANSWER_INTERVAL)
+            }
+            Some(&TRAFFIC_ANSWER) => probe::decode_traffic_answer(data).is_some_and(|(seq, _)| {
+                peer.paths
+                    .as_ref()
+                    .is_some_and(|p| p.awaits_traffic_answer(seq))
+            }),
+            _ => false,
+        }
+    }
+
+    /// The loss measured on the traffic with `peer`.
+    #[cfg(test)]
+    pub(crate) fn traffic_loss(&self, peer: &NodeId, now: Instant) -> Option<f64> {
+        self.peers.get(peer)?.paths.as_ref()?.traffic_loss(now)
     }
 
     /// Records that the peer recently had traffic.
@@ -998,6 +1048,16 @@ impl Prober {
                 paths.set_hold(true);
             }
             actions.extend(paths.tick(now, active));
+            // Asked only with counts read in this very moment: older ones miss the packets sent since
+            if let Some((_, counts)) = peer.counts.filter(|(read, _)| *read == now)
+                && carried(&peer.bytes, now) >= traffic::LEAST_BYTES
+                && let Some(seq) = paths.ask_traffic(now, counts.tx)
+            {
+                out.push(Outgoing::Tunnel {
+                    to: SocketAddr::new(peer.mesh_addrs[0], TUNNEL_PROBE_PORT),
+                    data: probe::encode_traffic_question(seq).to_vec(),
+                });
+            }
             for action in actions {
                 match action {
                     Action::TunnelProbe { seq } => {
@@ -1481,6 +1541,38 @@ impl Prober {
                     && let Some(paths) = self.peers.get_mut(&owner).and_then(|p| p.paths.as_mut())
                 {
                     paths.on_tunnel_reply(local, at);
+                }
+                vec![]
+            }
+            // The engine read the counts for these two just now, or not at all when none are needed
+            (Incoming::Tunnel, Some(TRAFFIC_QUESTION)) => {
+                let (Some(seq), Some(peer)) = (
+                    probe::decode_traffic_question(data),
+                    self.by_mesh_addr
+                        .get(&from.ip())
+                        .and_then(|id| self.peers.get_mut(id)),
+                ) else {
+                    return vec![];
+                };
+                let Some((_, counts)) = peer.counts.filter(|(read, _)| *read == at) else {
+                    return vec![];
+                };
+                peer.traffic_answered = Some(at);
+                vec![Outgoing::Tunnel {
+                    to: from,
+                    data: probe::encode_traffic_answer(seq, counts).to_vec(),
+                }]
+            }
+            (Incoming::Tunnel, Some(TRAFFIC_ANSWER)) => {
+                if let Some((seq, theirs)) = probe::decode_traffic_answer(data)
+                    && let Some(peer) = self
+                        .by_mesh_addr
+                        .get(&from.ip())
+                        .and_then(|id| self.peers.get_mut(id))
+                    && let Some((_, ours)) = peer.counts.filter(|(read, _)| *read == at)
+                    && let Some(paths) = peer.paths.as_mut()
+                {
+                    paths.on_traffic_answer(seq, theirs, ours.rx, at);
                 }
                 vec![]
             }
@@ -2027,6 +2119,15 @@ fn busy(samples: &VecDeque<(Instant, u64)>) -> bool {
         && last.saturating_sub(*first) as f64 / span > BUSY_RATE as f64
 }
 
+/// The bytes the sampled counts show within the last [`traffic::WINDOW`].
+fn carried(samples: &VecDeque<(Instant, u64)>, now: Instant) -> u64 {
+    let recent = |(at, _): &&(Instant, u64)| now.saturating_duration_since(*at) <= traffic::WINDOW;
+    match (samples.iter().find(recent), samples.back()) {
+        (Some((_, first)), Some((_, last))) => last.saturating_sub(*first),
+        _ => 0,
+    }
+}
+
 fn switch_of(peer: &NodeId, public_key: X25519PublicKey, action: Action) -> Option<Switch> {
     match action {
         Action::Switch {
@@ -2177,6 +2278,16 @@ mod tests {
         /// In-tunnel packets from B to A are additionally queued this long (B's uplink is filled, the queue is
         /// deep).
         tunnel_queue: Duration,
+        /// Bytes A sends B each tick, and how many of them the direct path loses; WireGuard's counts of
+        /// them at A and at B.
+        carries: (u64, u64),
+        /// The direct path loses one in five of A's probes to B, inside the tunnel and outside it.
+        probes_lost: bool,
+        probes_sent: u32,
+        counts: (Counts, Counts),
+        /// Questions about the traffic that A asked; B, from before there were any, does not answer.
+        asked: usize,
+        b_answers: bool,
         members: BTreeMap<NodeId, Member>,
         /// In-tunnel replies in the queue: (delivery time, content).
         queued: Vec<(Instant, Vec<u8>)>,
@@ -2271,6 +2382,12 @@ mod tests {
                 b_wg_to_relay: true,
                 relay_forwards_through: true,
                 tunnel_queue: Duration::ZERO,
+                carries: (0, 0),
+                probes_lost: false,
+                probes_sent: 0,
+                counts: (Counts { rx: 0, tx: 0 }, Counts { rx: 0, tx: 0 }),
+                asked: 0,
+                b_answers: true,
                 members,
                 queued: Vec::new(),
                 now: Instant::now(),
@@ -2314,6 +2431,17 @@ mod tests {
             self.a.take_keys();
             self.b.take_keys();
             let up = self.current_up();
+            let direct = match &out {
+                Outgoing::Tunnel { .. } => self.on_direct(),
+                Outgoing::WgPort { to, .. } => *to == self.b.wg,
+                _ => false,
+            };
+            if self.probes_lost && from_a && direct {
+                self.probes_sent += 1;
+                if self.probes_sent.is_multiple_of(5) {
+                    return;
+                }
+            }
             let (src, dst) = if from_a {
                 (&mut self.a, &mut self.b)
             } else {
@@ -2343,6 +2471,9 @@ mod tests {
                     }
                 }
                 Outgoing::Tunnel { data, .. } if up => {
+                    if data[0] == TRAFFIC_QUESTION && !self.b_answers {
+                        return;
+                    }
                     for reply in
                         dst.prober
                             .on_packet(Incoming::Tunnel, src.mesh, &data, now, now_ms)
@@ -2388,6 +2519,24 @@ mod tests {
             }
         }
 
+        fn on_direct(&self) -> bool {
+            self.a.prober.desired_endpoint(&self.b.id) != Some(self.relay)
+        }
+
+        /// The tick's traffic from A to B, and what the two engines read of WireGuard's counts.
+        fn carry(&mut self) {
+            let (sent, lost) = self.carries;
+            self.counts.0.tx += sent;
+            self.counts.1.rx += if self.on_direct() { sent - lost } else { sent };
+            for (node, counts) in [(&mut self.a, self.counts.0), (&mut self.b, self.counts.1)] {
+                let peer = node.peer();
+                node.prober.on_counts(&peer, self.now, counts);
+                if sent > 0 {
+                    node.prober.mark_active(&peer, self.now);
+                }
+            }
+        }
+
         fn run(&mut self, d: Duration) {
             let end = self.now + d;
             while self.now < end {
@@ -2414,9 +2563,16 @@ mod tests {
                     node.prober
                         .on_wireguard(&peer, None, UdpPort::WireGuard, up, now);
                 }
+                self.carry();
                 let (a_out, a_switches) = self.a.prober.tick(self.now, self.now_ms);
                 let (b_out, b_switches) = self.b.prober.tick(self.now, self.now_ms);
                 assert!(b_switches.is_empty(), "the follower never switches");
+                let asks = |out: &[Outgoing]| {
+                    let question = |o: &&Outgoing| matches!(o, Outgoing::Tunnel { data, .. } if data[0] == TRAFFIC_QUESTION);
+                    out.iter().filter(question).count()
+                };
+                self.asked += asks(&a_out);
+                assert_eq!(asks(&b_out), 0, "the follower measures no loss");
                 self.switches
                     .extend(a_switches.into_iter().map(|s| (self.now, s)));
                 for o in a_out {
@@ -2426,6 +2582,119 @@ mod tests {
                     self.deliver(false, o);
                 }
             }
+        }
+    }
+
+    /// The direct path loses a fifth of what it carries. A asks B what WireGuard counted there, and
+    /// leaves for the relay, which loses nothing (design/mesh.md sections 7 and 8.2). When the probes
+    /// lose none, the loss is that of the load and would go with it, and the pair stays.
+    #[test]
+    fn a_path_that_loses_the_traffic_is_left_for_what_the_peer_counted() {
+        let mut net = Net::new();
+        net.carries = (20_000, 0);
+        net.run(Duration::from_secs(20));
+        assert!(net.switches.is_empty(), "{:?}", net.switches);
+        assert!((15..=20).contains(&net.asked), "asked {}", net.asked);
+        net.carries = (20_000, 4_000);
+        net.run(Duration::from_secs(60));
+        assert!(net.switches.is_empty(), "{:?}", net.switches);
+        let lossy = net.now;
+        net.probes_lost = true;
+        net.run(Duration::from_secs(20));
+        let (at, first) = net.switches.first().expect("left");
+        assert_eq!(
+            (first.to.endpoint(), first.reason),
+            (net.relay, SwitchReason::HighLoss)
+        );
+        let took = *at - lossy;
+        assert!(took <= Duration::from_secs(15), "took {took:?}");
+    }
+
+    /// A peer of an earlier version answers no question: nothing is measured, and nothing else changes.
+    /// A pair with little traffic asks none.
+    #[test]
+    fn a_peer_that_does_not_answer_about_the_traffic_changes_nothing() {
+        let mut net = Net::new();
+        net.b_answers = false;
+        net.carries = (20_000, 4_000);
+        net.run(Duration::from_secs(60));
+        assert!(net.asked > 0);
+        assert!(net.switches.is_empty(), "{:?}", net.switches);
+
+        let mut net = Net::new();
+        net.carries = (2_000, 0);
+        net.run(Duration::from_secs(60));
+        assert_eq!(net.asked, 0);
+    }
+
+    /// The question goes out with what this end had sent by then, so only with counts read at that
+    /// moment. A count that goes back, as at a new handshake, starts the traffic's rate afresh too.
+    #[test]
+    fn the_traffic_is_asked_about_with_counts_of_that_moment() {
+        let mut net = Net::new();
+        net.carries = (20_000, 0);
+        net.run(Duration::from_secs(10));
+        let b = net.b.id.clone();
+        let mut asks = |ms: u64, read: Option<u64>| {
+            let at = net.now + Duration::from_millis(ms);
+            if let Some(tx) = read {
+                net.a.prober.on_counts(&b, at, Counts { rx: 0, tx });
+            }
+            net.a.prober.mark_active(&b, at);
+            let (out, _) = net.a.prober.tick(at, net.now_ms + ms);
+            out.iter()
+                .filter(
+                    |o| matches!(o, Outgoing::Tunnel { data, .. } if data[0] == TRAFFIC_QUESTION),
+                )
+                .count()
+        };
+        let sent = 100 * 20_000;
+        assert_eq!(asks(1_100, None), 0);
+        assert_eq!(asks(1_200, Some(sent)), 1);
+        assert_eq!(asks(2_300, Some(0)), 0, "nothing carried since");
+        assert_eq!(asks(3_400, Some(traffic::LEAST_BYTES)), 1);
+    }
+
+    /// Each answer reads WireGuard's counts afresh, so they are bounded, and only members get one.
+    #[test]
+    fn answers_about_the_traffic_are_for_members_and_bounded() {
+        let mut net = Net::new();
+        net.run(Duration::from_secs(1));
+        let (a, member) = (net.a.id.clone(), net.a.mesh);
+        let question = probe::encode_traffic_question(3);
+        let counts = Counts { rx: 7, tx: 9 };
+        let mut ask = |from: SocketAddr, ms: u64, read: bool| {
+            let at = net.now + Duration::from_millis(ms);
+            let needs = net.b.prober.needs_counts(from, &question, at);
+            if needs && read {
+                net.b.prober.on_counts(&a, at, counts);
+            }
+            let out = net
+                .b
+                .prober
+                .on_packet(Incoming::Tunnel, from, &question, at, net.now_ms);
+            (needs, out.len(), out.into_iter().next())
+        };
+        assert_eq!(ask(addr("100.88.0.77:41821"), 1, true), (false, 0, None));
+        // The counts could not be read: no answer rather than an old one
+        assert_eq!(ask(member, 1, false), (true, 0, None));
+        let answer = Outgoing::Tunnel {
+            to: member,
+            data: probe::encode_traffic_answer(3, counts).to_vec(),
+        };
+        assert_eq!(ask(member, 2, true), (true, 1, Some(answer)));
+        assert_eq!(ask(member, 201, true), (false, 0, None));
+        assert!(ask(member, 202, true).0);
+        // Nor is anything read for what is no question, or an answer to none
+        let at = net.now + Duration::from_secs(1);
+        let answer = probe::encode_traffic_answer(3, counts);
+        for (reader, from, data) in [
+            (&net.b, member, &question[..1]),
+            (&net.b, member, &answer[..]),
+            (&net.a, net.b.mesh, &answer[..1]),
+            (&net.a, net.b.mesh, &answer[..]),
+        ] {
+            assert!(!reader.prober.needs_counts(from, data, at), "{data:?}");
         }
     }
 

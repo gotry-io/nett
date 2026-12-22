@@ -24,6 +24,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Whether a LAN path works is found by probing it: every LAN address a peer reports is a candidate whatever the Hub sees of the two, an authenticated probe is answered from any address, the address the peer's probes come from is learned when another NAT sits inside the LAN, and both `dial-only` ends probe their LAN paths (mesh.md sections 6 and 7);
 - A peer's obfuscated port is probed the way the tunnel reaches it, wrapped from the WireGuard port on the userspace data plane and through the obfuscated transport's loopback port on kernel WireGuard, and a reply counts only when it comes back that way; a probe on this machine's obfuscated port is answered through that port, so a peer that probes both of its ports measures each (obfuscation.md section 6);
 - A direct or through probe that comes in from a transport's loopback port the data plane guards gets no answer, as WireGuard gets nothing from there; the prober takes the guarded ports from the engine when the data plane takes them (mesh.md section 5.3);
+- The byte counts two ends compare to find the traffic's loss are read when the question and its answer pass, so they count the same packets (mesh.md section 7);
 - A machine's public address is the one the Hub sees when that is globally reachable, and the machine's own report, its socket's address, only when the Hub sees it from the same network; which addresses are globally reachable follows the IANA special-purpose registries (hub.md section 5).
 
 **Guards**
@@ -45,6 +46,9 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_relay_the_followers_wireguard_port_cannot_reach_is_not_used`
 - `nett-mesh:a_break_beyond_a_relay_moves_to_another_relay`
 - `nett-mesh:a_relay_that_never_answered_is_reported_lost`
+- `nett-mesh:a_question_about_the_traffic_is_answered_with_the_counts_of_that_moment`
+- `nett-mesh:the_answer_about_the_traffic_is_compared_with_the_counts_of_that_moment`
+- `nett-mesh:the_traffic_is_asked_about_with_counts_of_that_moment`
 - `nett-mesh:the_current_candidate_shows_the_tunnels_measurement`
 - `nett-mesh:a_peers_obfuscated_port_is_probed_the_way_the_tunnel_reaches_it`
 - `nett-mesh:a_probe_on_the_obfuscated_port_is_answered_through_it`
@@ -128,12 +132,14 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: a pair leaves a path only for a failure that another path can help, and returns only on evidence that covers the condition it left for. A hold waits on the improvement, not on one candidate. A re-handshake counts as done only when WireGuard confirms it.
 
-**Breaks when** queueing is read as loss (every path shares the bottleneck); a loss at one end of the pair, or on a link every path shares, is read as the current path's, a candidate's few probes look clean by chance, and the pair leaves for it and a better score brings it back; a candidate's sparse probes keep a loss it had by chance, which holds a much faster path back; a peer that restarts makes plain UDP fail twice within the hour while obfuscated UDP fails too, and the plain endpoint is recorded as blocked; a peer that restarts loses its sessions, its paths answer their probes again, and the pair moves between its direct paths with the dead session until WireGuard handshakes again by itself; a peer that restarted has no preshared key, or both ends have a new one and start at the same time, so that their handshakes cancel each other and WireGuard waits 5 seconds, or start on two relays and neither reaches the other, or agree on another key while the handshake with the first is on its way, which undoes it; a lossy path answers a few probes and looks recovered, or a minute of its probes comes back clean by chance, as some minute does over hours when the rule is judged again at every probe; two equal candidates take turns at being the best and each turn starts a hold again; a late packet on the old path or a peer under load makes a re-handshake miss, and the miss is read as a failure; a failover target is chosen on replies from before the failure, so the relay that stopped with the current path is taken again over its other transport; a two-ended switch is proposed through a tunnel that has not answered on the current path, and the decider switches alone; an outage the follower measured on the path it is leaving is acted on after it carried out the decider's proposal, and it waits for another proposal and then rotates away on its own; a path whose probes pass while WireGuard does not is taken back each time it answers, by a rule that does not wait out its failures.
+**Breaks when** queueing is read as loss (every path shares the bottleneck); a loss at one end of the pair, or on a link every path shares, is read as the current path's, a candidate's few probes look clean by chance, and the pair leaves for it and a better score brings it back; a candidate's sparse probes keep a loss it had by chance, which holds a much faster path back; a peer that restarts makes plain UDP fail twice within the hour while obfuscated UDP fails too, and the plain endpoint is recorded as blocked; a peer that restarts loses its sessions, its paths answer their probes again, and the pair moves between its direct paths with the dead session until WireGuard handshakes again by itself; a peer that restarted has no preshared key, or both ends have a new one and start at the same time, so that their handshakes cancel each other and WireGuard waits 5 seconds, or start on two relays and neither reaches the other, or agree on another key while the handshake with the first is on its way, which undoes it; a lossy path answers a few probes and looks recovered, or a minute of its probes comes back clean by chance, as some minute does over hours when the rule is judged again at every probe; a path that steadily loses a fifth of its packets is judged by ten probes, which show it only when a window comes out high by chance, and the pair stays on it for minutes; a check from before the loss began counts as one that found another path clean during it; a loss that only the pair's own load meets, in a queue or at a limit that probes pass, is read as the path's, and the load takes it along from path to path; a loss that comes in bursts moves the pair at each of them; two equal candidates take turns at being the best and each turn starts a hold again; a late packet on the old path or a peer under load makes a re-handshake miss, and the miss is read as a failure; a failover target is chosen on replies from before the failure, so the relay that stopped with the current path is taken again over its other transport; a two-ended switch is proposed through a tunnel that has not answered on the current path, and the decider switches alone; an outage the follower measured on the path it is leaving is acted on after it carried out the decider's proposal, and it waits for another proposal and then rotates away on its own; a path whose probes pass while WireGuard does not is taken back each time it answers, by a rule that does not wait out its failures.
 
 **Where it holds**
 
 - Late replies are queueing, not loss, and a path whose peer's packets still arrive has not failed (mesh.md sections 7 and 8.2);
-- Before a candidate's score decides a switch, a check of 40 probes measures the candidates and the current path alike, and a candidate's score counts the loss it showed there: the pair leaves for loss only for a candidate measured clean, and compares one that loses alike without the loss, so a loss every path shares moves nothing, a much faster path is still taken, and a loss a candidate had by chance does not hold it back (mesh.md section 8.2);
+- Before a candidate's score decides a switch, a check of 40 probes measures the candidates and the current path alike, and a candidate's score counts the loss it showed there: the pair leaves for loss only for a candidate measured clean twice in a row, and compares one that loses alike without the loss, so a loss every path shares moves nothing, a much faster path is still taken, and a loss a candidate had by chance does not hold it back (mesh.md section 8.2);
+- The loss a path is left for is that of the pair's own traffic, hundreds of packets a second counted at both ends, when the path's own probes meet it too in each of two checks in a row, and where there is too little traffic to tell, that of those probes (mesh.md sections 7 and 8.2);
+- A path left for its loss again within 10 minutes shows it low for 5 minutes before it is taken back (mesh.md section 8.2);
 - A path left while losing packets returns, by whichever rule, only once at most 2 of its last 60 probes are lost and a loss check begun since then finds it clean (mesh.md section 8.2);
 - The 30-second holds last while some candidate qualifies, and the switch goes to the best one when they end (mesh.md section 8.2);
 - A path that answers its probes while its tunnel does not has lost its session, not its way: the handshake is redone once on it, as soon as it answers, before any switch, with a new preshared key agreed first (mesh.md section 8.2);
@@ -157,9 +163,27 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:fails_over_when_only_the_peers_packets_arrive`
 - `nett-mesh:late_tunnel_replies_keep_a_congested_path`
 - `nett-mesh:a_loss_every_path_shares_does_not_move_the_pair`
+- `nett-mesh:one_clean_check_does_not_move_the_pair_off_a_shared_loss`
 - `nett-mesh:a_loss_every_path_shares_leaves_the_comparison_to_latency`
 - `nett-mesh:a_chance_loss_on_a_sparsely_probed_relay_does_not_hold_it_back`
 - `nett-mesh:a_faster_relay_that_loses_is_measured_once_a_minute`
+- `nett-mesh:a_direct_path_that_loses_a_fifth_of_the_traffic_is_left_within_seconds`
+- `nett-mesh:without_the_traffics_loss_the_probes_show_a_lossy_path`
+- `nett-mesh:traffic_that_loses_less_keeps_the_path`
+- `nett-mesh:checks_a_minute_apart_are_not_in_a_row`
+- `nett-mesh:checks_in_a_row_begin_close_to_each_other`
+- `nett-mesh:a_new_loss_is_checked_at_once_whatever_an_earlier_check_found`
+- `nett-mesh:a_loss_only_the_tunnel_meets_is_left_too`
+- `nett-mesh:a_loss_only_the_load_meets_does_not_move_the_pair`
+- `nett-mesh:a_loss_that_has_ended_does_not_move_the_pair`
+- `nett-mesh:a_loss_is_left_for_a_clean_path_and_not_for_a_broken_one`
+- `nett-mesh:a_path_left_for_its_loss_again_is_held_longer`
+- `nett-mesh:a_switch_starts_the_measured_loss_afresh`
+- `nett-mesh:what_one_end_sent_and_the_other_did_not_receive_was_lost`
+- `nett-mesh:little_traffic_tells_nothing`
+- `nett-mesh:counts_that_start_again_are_no_loss`
+- `nett-mesh:a_lost_answer_loses_no_traffic`
+- `nett-mesh:a_path_that_loses_the_traffic_is_left_for_what_the_peer_counted`
 - `nett-mesh:a_path_left_for_loss_returns_once_its_loss_is_low`
 - `nett-mesh:a_lossy_path_whose_probes_look_clean_for_a_minute_is_not_taken_back`
 - `nett-mesh:a_relay_left_for_loss_returns_only_once_its_loss_is_low`
@@ -233,6 +257,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `lab:relay-restart` (the pair stays on the restarted relay, and no gap within 3 s of the restart lasts more than 0.5 s)
 - `nett-mesh:a_slow_client_cannot_hold_the_socket_past_the_time_limit`
 - `nett-mesh:handshake_floods_are_capped_per_source_and_in_total`
+- `nett-mesh:answers_about_the_traffic_are_for_members_and_bounded`
+- `nett-mesh:a_loss_no_path_helps_against_is_checked_once_a_minute`
 - `nett-mesh:over_budget_handshakes_get_no_response`
 - `nett-hub:a_connection_that_says_nothing_holds_up_no_other`
 - `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
@@ -625,14 +651,15 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: what a release writes to disk or sends stays readable for the next one, and a change of a format leaves what did not change in the form it had: a Hub, a machine and a signing computer are upgraded one after another, go back to the version before when an upgrade does not settle, and start on what the other version saved.
 
-**Breaks when** a field gets a new type whose text form differs for the values it already had, and the tests read only what the new type wrote: the site's backup key, 32 bytes in unpadded base64url, read as padded base64, would have kept the upgraded Hub and `nett site` from reading any site linked before; or a state with a new kind of value reaches a program that does not know the kind.
+**Breaks when** a field gets a new type whose text form differs for the values it already had, and the tests read only what the new type wrote: the site's backup key, 32 bytes in unpadded base64url, read as padded base64, would have kept the upgraded Hub and `nett site` from reading any site linked before; a state with a new kind of value reaches a program that does not know the kind; or a message between machines grows, and the machine on the earlier release, which checks its length, does not answer it, so a working path looks dead.
 
 **Where it holds**
 
 - The site state of an earlier release is read, and written back unchanged until a command changes it; keys are base64url in it whatever their kind (site.md section 8);
 - A backup key of the earlier kind stays in use, and what was sealed to it opens, until `nett site backup-key` replaces it. The new kind reaches only a Hub that knows it (hub.md section 8.2);
 - A field an earlier release does not know goes beside what it reads: the SLH-DSA signature in a `ProgramPart` of its own, and beside the program on the website rather than in the release manifest, which refuses unknown fields (release.md section 7);
-- The records of an upgrade written by another version are read, by the program that takes over and by the one that takes back (release.md section 7).
+- The records of an upgrade written by another version are read, by the program that takes over and by the one that takes back (release.md section 7);
+- What machines ask each other anew is a message of its own, which an earlier release ignores, and the asker goes on without the answer (mesh.md section 7.2).
 
 **Guards**
 
@@ -642,5 +669,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-hub:replacing_the_backup_key_changes_what_opens_the_next_backup`
 - `nett-node:files_written_by_another_version_are_read`
 - `nett-node:the_installer_reads_existing_pending_and_failed_upgrades`
+- `nett-mesh:in_tunnel_probes_keep_their_length`
+- `nett-mesh:a_peer_that_does_not_answer_about_the_traffic_changes_nothing`
 
 **Not yet guarded**: an upgrade from the release before to this one with both real programs. CI builds each version it upgrades between from the sources under test; the earlier program would have to be built from its tag with this test's keys. Until it is, the upgrade is rehearsed that way before each release that changes a format.

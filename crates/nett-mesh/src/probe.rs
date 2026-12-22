@@ -13,6 +13,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::key::{PrivateKey, same};
+use crate::traffic::Counts;
 
 /// The in-tunnel probe port on the mesh address, listening only on `nett0`.
 pub const TUNNEL_PROBE_PORT: u16 = 41821;
@@ -26,6 +27,8 @@ pub const SWITCH_ACK: u8 = 0x85;
 pub const PUNCH_PROPOSAL: u8 = 0x86;
 pub const PUNCH_ACK: u8 = 0x87;
 pub const RESTART_NOTICE: u8 = 0x88;
+pub const TRAFFIC_QUESTION: u8 = 0x89;
+pub const TRAFFIC_ANSWER: u8 = 0x8a;
 pub use nett_core::transport::{RELAY_PROBE, RELAY_REPLY};
 /// A probe a relay forwards to the peer, and the peer's reply it forwards back (ADR 0029).
 pub const THROUGH_PROBE: u8 = 0x92;
@@ -46,6 +49,7 @@ pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
 /// Maximum number of relay measurements an in-tunnel reply carries.
 pub const MAX_RELAY_REPORTS: usize = 16;
 const TUNNEL_PROBE_LEN: usize = 8;
+const TRAFFIC_ANSWER_LEN: usize = 24;
 const SWITCH_LEN: usize = 16;
 const PUNCH_LEN: usize = 32;
 const RELAY_REPORT_LEN: usize = 12;
@@ -486,6 +490,46 @@ impl PunchMessage {
     }
 }
 
+/// Question about the traffic's bytes (design/mesh.md section 7): `type | 0 | 0 | 0 | sequence number`.
+pub fn encode_traffic_question(seq: u32) -> [u8; TUNNEL_PROBE_LEN] {
+    let mut b = [0u8; TUNNEL_PROBE_LEN];
+    b[0] = TRAFFIC_QUESTION;
+    b[4..8].copy_from_slice(&seq.to_be_bytes());
+    b
+}
+
+pub fn decode_traffic_question(b: &[u8]) -> Option<u32> {
+    (b.len() == TUNNEL_PROBE_LEN && b[0] == TRAFFIC_QUESTION && b[1..4] == [0; 3])
+        .then(|| u32::from_be_bytes([b[4], b[5], b[6], b[7]]))
+}
+
+/// Its answer: `type | 0 | 0 | 0 | sequence number | bytes received from the asker | bytes sent to it`.
+pub(crate) fn encode_traffic_answer(seq: u32, counts: Counts) -> [u8; TRAFFIC_ANSWER_LEN] {
+    let mut b = [0u8; TRAFFIC_ANSWER_LEN];
+    b[0] = TRAFFIC_ANSWER;
+    b[4..8].copy_from_slice(&seq.to_be_bytes());
+    b[8..16].copy_from_slice(&counts.rx.to_be_bytes());
+    b[16..24].copy_from_slice(&counts.tx.to_be_bytes());
+    b
+}
+
+pub(crate) fn decode_traffic_answer(b: &[u8]) -> Option<(u32, Counts)> {
+    let b: &[u8; TRAFFIC_ANSWER_LEN] = b.try_into().ok()?;
+    if b[0] != TRAFFIC_ANSWER || b[1..4] != [0; 3] {
+        return None;
+    }
+    let word = |at: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&b[at..at + 8]);
+        u64::from_be_bytes(w)
+    };
+    let counts = Counts {
+        rx: word(8),
+        tx: word(16),
+    };
+    Some((u32::from_be_bytes([b[4], b[5], b[6], b[7]]), counts))
+}
+
 /// In-tunnel reply: `type | count | 0 | 0 | sequence number | relay measurements of 12 bytes each`.
 pub fn encode_tunnel_reply(seq: u32, reports: &[RelayReport]) -> Vec<u8> {
     let reports = &reports[..reports.len().min(MAX_RELAY_REPORTS)];
@@ -875,5 +919,25 @@ mod tests {
         let wire = encode_tunnel_reply(9, &reports);
         assert_eq!(decode_tunnel_reply(&wire), Some((9, reports)));
         assert_eq!(decode_tunnel_reply(&wire[..wire.len() - 1]), None);
+
+        let question = encode_traffic_question(7);
+        assert_eq!(decode_traffic_question(&question), Some(7));
+        assert_eq!(decode_tunnel_probe(&question), None);
+        let counts = Counts {
+            rx: 1 << 40,
+            tx: u64::MAX,
+        };
+        let answer = encode_traffic_answer(7, counts);
+        assert_eq!(decode_traffic_answer(&answer), Some((7, counts)));
+        assert_eq!(decode_traffic_answer(&answer[..23]), None);
+        assert_eq!(decode_traffic_question(&answer[..8]), None);
+    }
+
+    /// What 0.19 takes as an in-tunnel probe and reply is exactly these bytes, and it answers nothing
+    /// else: a longer probe would look to it like a path that lost everything.
+    #[test]
+    fn in_tunnel_probes_keep_their_length() {
+        assert_eq!(encode_tunnel_probe(1), [0x80, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(encode_tunnel_reply(1, &[]), [0x81, 0, 0, 0, 0, 0, 0, 1]);
     }
 }

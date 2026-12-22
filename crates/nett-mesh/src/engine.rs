@@ -24,6 +24,7 @@ use crate::access::{AccessRules, EdgeSpec, FilterSpec, IngressSpec};
 use crate::config::{Candidate, DesiredMesh, DeviceRelayDoc, Reachability};
 use crate::dataplane::{
     DataPlane, INTERFACE_NAME, InterfaceAddress, InterfaceSpec, MESH_MTU, ObfsSpec, PeerSpec,
+    PeerStat,
 };
 use crate::devices::{Device, Devices};
 use crate::event::{Event, EventSink};
@@ -42,6 +43,7 @@ use crate::status::{
     NodeStatus, PathKindDoc, PathStatus, PeerRole, PeerState, PeerStatus, RelayStatus, StatusDoc,
 };
 use crate::store::{Saved, TrustStore};
+use crate::traffic::Counts;
 use nett_core::prefix::IpPrefix;
 
 /// Persistent keepalive interval (seconds) of `dial-only` members for each peer, keeping the NAT mapping
@@ -1560,7 +1562,7 @@ impl<D: DataPlane> Engine<D> {
                     .map_or(true, |age| age < SESSION_LIFE)
             });
             prober.on_wireguard(id, stat.endpoint, stat.port, session, now);
-            prober.on_bytes(id, now, stat.rx_bytes.saturating_add(stat.tx_bytes));
+            prober.on_counts(id, now, counts_of(&stat));
             if before != Some(bytes) {
                 prober.mark_active(id, now);
             }
@@ -1896,9 +1898,32 @@ impl<D: DataPlane> Engine<D> {
         let Some(prober) = self.prober.as_mut() else {
             return Vec::new();
         };
+        // Both ends compare what they had counted when the packet passed, so they are read now. A
+        // failed read shows at the next regular one
+        if kind == Incoming::Tunnel
+            && prober.needs_counts(from, data, at)
+            && let Ok(stats) = self.dataplane.peer_stats()
+        {
+            let ids: Vec<(NodeId, X25519PublicKey)> = prober
+                .peer_ids()
+                .map(|(id, key)| (id.clone(), *key))
+                .collect();
+            for (id, key) in ids {
+                if let Some(stat) = stats.iter().find(|s| s.public_key == key) {
+                    prober.on_counts(&id, at, counts_of(stat));
+                }
+            }
+        }
         let out = prober.on_packet(kind, from, data, at, now_ms);
         self.install_keys(now_ms, events);
         out
+    }
+}
+
+fn counts_of(stat: &PeerStat) -> Counts {
+    Counts {
+        rx: stat.rx_bytes,
+        tx: stat.tx_bytes,
     }
 }
 
@@ -3804,6 +3829,106 @@ mod tests {
             (PathKindDoc::Direct, Some(roamed))
         );
         assert!(st.node.nat.is_none());
+    }
+
+    /// The peer compares its counts with this machine's as they were when its question passed
+    /// (design/mesh.md section 7): they are read then, not taken from the latest tick.
+    #[test]
+    fn a_question_about_the_traffic_is_answered_with_the_counts_of_that_moment() {
+        use crate::config::PathDoc;
+        use crate::probe;
+        let mesh = Mesh::new(&[1, 2]);
+        let mut e = engine(1);
+        let mut events = VecSink::default();
+        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
+        doc.reachability = Reachability::Public;
+        doc.paths = vec![PathDoc {
+            peer: node_id(2),
+            peer_reachability: Reachability::DialOnly,
+            candidates: vec![],
+            choice: None,
+        }];
+        e.apply(&validated(doc), &mut events).expect("accepted");
+        e.dataplane.traffic.insert(mesh_key(2), (100, 200));
+        let now = Instant::now();
+        e.tick(now, 0, &mut events);
+        e.dataplane.traffic.insert(mesh_key(2), (150, 260));
+        let from: SocketAddr = "100.88.0.2:41821".parse().expect("addr");
+        let question = probe::encode_traffic_question(5);
+        let at = now + Duration::from_millis(30);
+        let out = e.on_packet(Incoming::Tunnel, from, &question, at, 30, &mut events);
+        let counts = Counts { rx: 150, tx: 260 };
+        assert_eq!(
+            out,
+            [Outgoing::Tunnel {
+                to: from,
+                data: probe::encode_traffic_answer(5, counts).to_vec()
+            }]
+        );
+    }
+
+    /// So are this machine's own counts when the answer to its question comes, or nothing would be
+    /// measured: here the peer sent a fifth more than arrived.
+    #[test]
+    fn the_answer_about_the_traffic_is_compared_with_the_counts_of_that_moment() {
+        use crate::config::{Candidate, PathDoc};
+        use crate::probe;
+        let mesh = Mesh::new(&[1, 2]);
+        let mut e = engine(1);
+        let mut events = VecSink::default();
+        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
+        doc.paths = vec![PathDoc {
+            peer: node_id(2),
+            peer_reachability: Reachability::Public,
+            candidates: vec![Candidate::Direct {
+                endpoint: "192.0.2.2:41820".parse().expect("addr"),
+            }],
+            choice: None,
+        }];
+        e.apply(&validated(doc), &mut events).expect("accepted");
+        let from: SocketAddr = "100.88.0.2:41821".parse().expect("addr");
+        let start = Instant::now();
+        let mut asked = 0;
+        for second in 1..=4u64 {
+            let now = start + Duration::from_secs(second);
+            e.dataplane
+                .traffic
+                .insert(mesh_key(2), (second * 800_000, 0));
+            let question = e
+                .tick(now, second * 1_000, &mut events)
+                .into_iter()
+                .find_map(|out| match out {
+                    Outgoing::Tunnel { data, .. } => probe::decode_traffic_question(&data),
+                    _ => None,
+                });
+            let Some(seq) = question else { continue };
+            asked += 1;
+            // While the question was on its way, another 160 kB came of 200 kB sent
+            e.dataplane
+                .traffic
+                .insert(mesh_key(2), (second * 800_000 + 160_000, 0));
+            let theirs = Counts {
+                rx: 0,
+                tx: second * 1_000_000 + 200_000,
+            };
+            let answer = probe::encode_traffic_answer(seq, theirs);
+            let at = now + Duration::from_millis(200);
+            e.on_packet(
+                Incoming::Tunnel,
+                from,
+                &answer,
+                at,
+                second * 1_000 + 200,
+                &mut events,
+            );
+        }
+        assert!(asked >= 2, "asked {asked}");
+        let at = start + Duration::from_secs(5);
+        let measured = e
+            .prober
+            .as_ref()
+            .and_then(|p| p.traffic_loss(&node_id(2), at));
+        assert_eq!(measured, Some(0.2));
     }
 
     /// A peer that reaches this machine's obfuscated port sends from its WireGuard port, the address

@@ -4,6 +4,12 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A connection whose path steadily loses 15% of its packets or more moves within seconds to a path
+  measured to lose almost none; at 20% that took minutes, and sometimes it stayed. Two machines on
+  this release compare how many bytes WireGuard sent at one end and received at the other. With a
+  machine on an earlier release, or with little traffic, probes measure the loss, which takes about
+  15 seconds at 20%.
+
 ## [0.19.0] - 2026-12-22
 
 This release connects to 0.18, so the machines, the Hub and the computers that sign the site can take
