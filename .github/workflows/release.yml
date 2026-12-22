@@ -1,9 +1,9 @@
 # Releases when a v* tag is pushed (design/release.md section 3, ADR 0020): builds nett for each
 # platform and nett-hub for Linux, signs the macOS program with the Developer ID in the apple
-# environment and has Apple notarize it, signs everything with the primary key in the release
-# environment, publishes the GitHub Release and the container images, and deploys the project
-# website. v* tags are
-# protected by a ruleset, and the primary private key is visible only to them.
+# environment and has Apple notarize it, signs everything with the two primary keys, Ed25519 and
+# SLH-DSA, in the release environment, publishes the GitHub Release and the container images, and
+# deploys the project website. v* tags are protected by a ruleset, and the primary private keys are
+# visible only to them.
 # Third-party actions are pinned to commit hashes; downloaded tools are pinned to versions and
 # hash-verified.
 
@@ -17,10 +17,11 @@ permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
-  # minisign 0.12, checked against the author's public key
-  # (RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3)
-  MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
-  MINISIGN_SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+  # minisign 2.0.1, checked against both of the author's public keys, Ed25519
+  # (RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3) and SLH-DSA
+  # (U0ydTozIP3s57PgrY/1q9ZDA1h28+6Yg2Omth5KCXI18cSA/YcLZe3ks)
+  MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz
+  MINISIGN_SHA256: a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d
 
 jobs:
   build:
@@ -196,17 +197,25 @@ jobs:
       - name: Sign
         env:
           NETT_RELEASE_PRIMARY_KEY: ${{ secrets.NETT_RELEASE_PRIMARY_KEY }}
+          NETT_RELEASE_PRIMARY_KEY_SLH_DSA: ${{ secrets.NETT_RELEASE_PRIMARY_KEY_SLH_DSA }}
         run: |
           umask 077
-          key="$RUNNER_TEMP/release.key"
-          printf '%s\n' "$NETT_RELEASE_PRIMARY_KEY" > "$key"
+          keys="$RUNNER_TEMP/release-keys"
+          trap 'rm -rf "$keys"' EXIT
+          mkdir "$keys"
+          printf '%s\n' "$NETT_RELEASE_PRIMARY_KEY" > "$keys/ed25519.key"
+          printf '%s\n' "$NETT_RELEASE_PRIMARY_KEY_SLH_DSA" > "$keys/slh-dsa.key"
           minisign="$PWD/minisign-linux/x86_64/minisign"
           cd dist
           sha256sum -- nett-* > SHA256SUMS
+          # Each file gets both signatures: <file>.minisig (Ed25519) and <file>.minisig2 (SLH-DSA)
           for f in nett-* SHA256SUMS; do
-            "$minisign" -S -s "$key" -m "$f" -t "nett $GITHUB_REF_NAME $f"
+            for key in ed25519 slh-dsa; do
+              "$minisign" -S -s "$keys/$key.key" -m "$f" -t "nett $GITHUB_REF_NAME $f"
+            done
+            test -s "$f.minisig"
+            test -s "$f.minisig2"
           done
-          rm -f "$key"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed
@@ -227,14 +236,16 @@ jobs:
         with:
           name: signed
           path: dist
-      - name: Verify the signature with the public key in the repository
+      - name: Verify both signatures with the public keys in the repository
         run: |
           curl -fsSL -o minisign.tar.gz "$MINISIGN_URL"
           echo "$MINISIGN_SHA256  minisign.tar.gz" | sha256sum -c -
           tar -xzf minisign.tar.gz minisign-linux/x86_64/minisign
           for f in dist/nett-* dist/SHA256SUMS; do
-            case "$f" in *.minisig) continue ;; esac
-            minisign-linux/x86_64/minisign -V -p keys/nett-release-primary.pub -m "$f"
+            case "$f" in *.minisig | *.minisig2) continue ;; esac
+            for key in nett-release-primary nett-release-primary-slh-dsa; do
+              minisign-linux/x86_64/minisign -V -p "keys/$key.pub" -m "$f"
+            done
           done
           (cd dist && sha256sum -c SHA256SUMS)
       - name: Release notes come from this version's section in CHANGELOG.md
@@ -323,8 +334,10 @@ jobs:
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin \
             hub-x86_64-unknown-linux-musl hub-aarch64-unknown-linux-musl; do
             program="nett-$version-$target"
-            test -n "$(sha "$target")" && test -n "$(sum "$program")"
-            cp "dist/$program.tar.gz" "dist/$program" site/dl/
+            test -n "$(sha "$target")"
+            test -n "$(sum "$program")"
+            # The SLH-DSA signature lies beside the program, the Ed25519 one is in the manifest
+            cp "dist/$program.tar.gz" "dist/$program" "dist/$program.minisig2" site/dl/
             programs=$(jq --arg t "$target" --arg url "https://nett.gotry.io/dl/$program" \
               --arg sha "$(sum "$program")" --rawfile sig "dist/$program.minisig" \
               '. + {($t): {url: $url, sha256: $sha, minisig: $sig}}' <<< "$programs")

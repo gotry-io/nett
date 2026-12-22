@@ -159,7 +159,10 @@ Checked items are met; the others say what verifies them.
   - [x] The userspace data plane under a handshake flood: the pair leaves a path for its loss only for one measured to lose less, and compares paths that lose alike on latency (mesh.md section 8.2); the loss is the socket's buffer filling while the kernel processes the flood (design/userspace.md section 9)
 - [x] A Mac as a smart gateway, forwarding connections as on DSM ([design/mesh.md](design/mesh.md) section 10.2; CI, through a utun; on the site, the reverse proxy on an entry node reaches a web service on a virtual machine through the Mac that runs it, and its other ports stay closed)
 - [x] Post-quantum key exchange (ADR 0039): between members, with the Hub, and a preshared key for devices. It comes with 0.18, to which no earlier release connects
-- [ ] Post-quantum signatures and identities: what ADR 0039 leaves open. Whoever breaks the elliptic curves could sign for the site or stand in for a machine; Hub backups belong to it. It needs a trust root that can move to another algorithm, so research and an ADR come first
+- Post-quantum signatures, identities and Hub backups (ADR 0040), each step a release of its own:
+  - [x] Release signatures of two kinds, both required, and Hub backups sealed with X25519 and ML-KEM-768 together, with `nett site backup-key` to move a site to such a key. It comes with 0.19
+  - [ ] Site signatures of two kinds, a trust root that moves to a new recovery key signed by the old and the new, and a member's keys in its signed node policy
+  - [ ] A secret derived from the relay key in the key exchange between members and in the channel to the Hub, so that breaking X25519 is not enough to stand in for a machine
 - Then QUIC transport
 - Hole punching when both sides are behind symmetric NAT (port guessing)
 - A Mac laptop changing networks and waking from sleep, measured when one joins a site (the mesh's handling of network changes is in [design/userspace.md](design/userspace.md) section 6.4)

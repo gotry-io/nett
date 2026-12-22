@@ -49,4 +49,4 @@ Comparable products, read in source unless noted:
 - A fault in the exchange disconnects a pair instead of weakening it. The lab covers loss, restarts, relays and an exchange that is dropped entirely (prototype.md section 7);
 - New dependency `ml-kem` (RustCrypto, MIT or Apache-2.0, pure Rust): 65 KiB in a minimal program built with nett's release settings. It has not been audited independently; X25519 still protects the traffic if it fails;
 - Devices import their configuration again. Their preshared keys do not change by themselves, and the Hub can compute them;
-- **Identities and signatures stay classical**: who can break X25519 or the signature algorithms while a connection is made can still impersonate a machine. That cannot be done to the past, and a site's recovery key never changes (auth.md section 11.2), so it takes a decision of its own. Hub backups, encrypted with X25519, belong to it.
+- **Identities, signatures and Hub backups** are not part of this decision: who can break X25519 or the signature algorithms while a connection is made can still impersonate a machine. ADR 0040 covers them.

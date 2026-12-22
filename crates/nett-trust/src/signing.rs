@@ -297,11 +297,12 @@ impl EnrollmentKeyPair {
     }
 }
 
-/// A release key generated on the spot, for tests and lab builds that sign their own programs.
-/// Official releases are signed with minisign in the release workflow (ADR 0020); this signs the
-/// same way, the prehashed form over the program's BLAKE2b-512.
+/// A pair of release keys, one of each kind, generated on the spot for tests and lab builds that
+/// sign their own programs. Official releases are signed with minisign in the release workflow
+/// (ADR 0020); this signs the same way.
 pub struct ReleaseKeyPair {
     key: Ed25519KeyPair,
+    slh_dsa: slh_dsa::SigningKey<slh_dsa::Sha2_128s>,
     id: [u8; 8],
 }
 
@@ -311,40 +312,68 @@ impl ReleaseKeyPair {
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)?;
         let key =
             Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| SigningError::KeyFormat)?;
+        let mut seeds = [[0u8; 16]; 3];
+        for seed in &mut seeds {
+            rng.fill(seed)?;
+        }
+        let slh_dsa = slh_dsa::SigningKey::slh_keygen_internal(&seeds[0], &seeds[1], &seeds[2]);
         let mut id = [0u8; 8];
         rng.fill(&mut id)?;
-        Ok(Self { key, id })
+        Ok(Self { key, slh_dsa, id })
     }
 
-    /// The public key in minisign's form, as `NETT_RELEASE_PUBLIC_KEYS` takes it.
-    pub fn public_key(&self) -> String {
+    /// The public keys in minisign's form, one line each, as `NETT_RELEASE_PUBLIC_KEYS` takes them.
+    pub fn public_keys(&self) -> String {
         use base64::Engine as _;
-        let mut bytes = b"Ed".to_vec();
-        bytes.extend_from_slice(&self.id);
-        bytes.extend_from_slice(self.key.public_key().as_ref());
-        base64::engine::general_purpose::STANDARD.encode(bytes)
+        let line = |alg: &[u8; 2], key: &[u8]| {
+            base64::engine::general_purpose::STANDARD.encode([&alg[..], &self.id, key].concat())
+        };
+        format!(
+            "{}\n{}\n",
+            line(b"Ed", self.key.public_key().as_ref()),
+            line(b"SL", &self.slh_dsa.as_ref().to_bytes())
+        )
     }
 
-    /// The minisign signature of `program` as the release of `version` for `target`.
+    /// The signatures of `program` as the release of `version` for `target`.
     pub fn sign_program(
         &self,
         version: crate::release::Version,
         target: &str,
         program: &[u8],
-    ) -> String {
+    ) -> crate::release::Signatures {
+        self.sign(program, &crate::release::trusted_comment(version, target))
+    }
+
+    /// The signatures of `data`, with `comment` as the trusted comment of both.
+    pub fn sign(&self, data: &[u8], comment: &str) -> crate::release::Signatures {
         let mut digest = crate::release::ProgramDigest::new();
-        digest.update(program);
-        self.sign_prehashed(
-            &digest.finish().blake2b,
-            &crate::release::trusted_comment(version, target),
+        digest.update(data);
+        let digests = digest.finish();
+        crate::release::Signatures {
+            minisig: self.minisig(&digests, comment),
+            minisig2: self.minisig2(&digests, comment),
+        }
+    }
+
+    fn minisig2(&self, digests: &crate::release::Digests, comment: &str) -> String {
+        use base64::Engine as _;
+        let message = [&digests.sha256[..], comment.as_bytes()].concat();
+        let signature = self
+            .slh_dsa
+            .try_sign_with_context(&message, crate::release::MINISIGN_CONTEXT, None)
+            .expect("the context is shorter than 256 bytes");
+        format!(
+            "untrusted comment: signature\n{}\ntrusted comment: {comment}\n",
+            base64::engine::general_purpose::STANDARD
+                .encode([&b"SL"[..], &self.id, &signature.to_bytes()].concat())
         )
     }
 
-    /// A minisign signature over a BLAKE2b-512 digest, with `comment` as the trusted comment.
-    pub fn sign_prehashed(&self, blake2b: &[u8; 64], comment: &str) -> String {
+    fn minisig(&self, digests: &crate::release::Digests, comment: &str) -> String {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
-        let signature = self.key.sign(blake2b);
+        let signature = self.key.sign(&digests.blake2b);
         let mut sig = b"ED".to_vec();
         sig.extend_from_slice(&self.id);
         sig.extend_from_slice(signature.as_ref());
@@ -375,7 +404,7 @@ impl ReleaseKeyPair {
             "programs": { target: {
                 "url": url,
                 "sha256": sha256,
-                "minisig": self.sign_program(version, target, program),
+                "minisig": self.sign_program(version, target, program).minisig,
             }}
         })
         .to_string()

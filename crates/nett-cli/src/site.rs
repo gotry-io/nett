@@ -60,6 +60,8 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
   signer link <name>                   a new link code for a signing computer that has not
                                        linked yet
   signers [--json]                     list the signing computers
+  backup-key                           replace the key the Hub's backups are sealed to, for
+                                       example when it leaked; keep the new one offline
   add <name> [--keys \"<mesh key> <identity key>\"] [--public] [--ipv4 <address>]
              [--ipv6 <address>] [--port <port>]
                                        add a machine. With a Hub it prints the one line that
@@ -222,6 +224,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         }
         ["signer", "link", name] => return signer::link(&dir, &machine(name)?),
         ["signers"] => return signer::list(&dir, json),
+        ["backup-key"] => return backup_key(&dir, yes),
         ["status"] => return status(&dir, None, json),
         ["status", name] => return status(&dir, Some(&machine(name)?), json),
         ["top"] => return crate::top::site(&dir),
@@ -640,6 +643,53 @@ fn upgrade(dir: &Path, names: Vec<NodeName>, hub_only: bool, yes: bool) -> anyho
         );
     }
     Ok(())
+}
+
+/// `nett site backup-key` (design/hub.md section 8.2): the new key is on disk before the push and
+/// takes its place once the Hub has accepted it, so a command that failed in between is run again
+/// and goes on with the same key.
+fn backup_key(dir: &Path, yes: bool) -> anyhow::Result<()> {
+    let Some(hub) = SiteHub::load(dir)? else {
+        bail!("only the Hub makes backups, and this site is not linked to one");
+    };
+    crate::hub::require_backup_kind(&hub, "upgrade it first with `nett site upgrade --hub`")?;
+    let (key, accepted) = {
+        let site = SiteDir::open(dir)?;
+        let key = site.next_backup_key()?;
+        let accepted = site.load()?.backup_key.as_ref() == Some(&key);
+        (key, accepted)
+    };
+    let replaced = |_: &State| {
+        let kept = nett_site::dir::replace_backup_key(dir)?;
+        outln!(
+            "The new key is in {}: put a copy where you keep the old one offline. Keep the old one \
+             too for now: a machine's copy of the backup opens only with it until the machine has \
+             fetched the next one, within 6 hours while it is connected.",
+            dir.join(nett_site::dir::BACKUP_FILE).display()
+        );
+        if kept {
+            outln!(
+                "Keys replaced on this computer are in {}.",
+                dir.join(nett_site::dir::PREVIOUS_BACKUP_FILE).display()
+            );
+        }
+        Ok(())
+    };
+    if accepted {
+        return replaced(&SiteDir::open(dir)?.load()?);
+    }
+    modify(
+        dir,
+        yes,
+        Box::new(move |s| {
+            s.backup_key = Some(key.clone());
+            Ok(())
+        }),
+        Steps {
+            saved: Some(&replaced),
+            ..Steps::default()
+        },
+    )
 }
 
 /// `nett site device add` (design/devices.md section 3): the key pair is generated here, the

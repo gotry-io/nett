@@ -312,23 +312,24 @@ jobs:
 
   # Linux with real systemd (design/hub.md section 7, design/release.md sections 7 and 8): a new
   # machine joins through the Hub with `sudo nett install <token>`, waits for approval, then upgrades
-  # itself to newer releases that a local website serves (signed with keys generated for this test
-  # and built into each version) and the Hub mirrors, and leaves again
+  # itself to newer releases that a local website serves (signed with keys of both kinds generated
+  # for this test and built into each version) and the Hub mirrors, and leaves again
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       # The same pinned minisign as the release workflow
-      MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
-      MINISIGN_SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+      MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz
+      MINISIGN_SHA256: a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the toolchain specified by rust-toolchain.toml
         run: rustup toolchain install
-      # Release key rotation (design/auth.md section 11.3): this version trusts an old primary and
-      # backup key; 99.0.0, signed by the old backup key, carries a new pair
+      # Release key rotation (design/auth.md section 11.3): this version trusts the old primary and
+      # backup keys; 99.0.0, signed by the old backup keys, carries the new ones. Each of them is
+      # two: Ed25519 and SLH-DSA
       # The dependency cache, as in the rust job
       - name: Dependency key
         id: deps
@@ -353,13 +354,14 @@ jobs:
           echo "$MINISIGN_SHA256  minisign.tar.gz" | sha256sum -c -
           tar -xzf minisign.tar.gz minisign-linux/x86_64/minisign
           for key in old-primary old-backup new-primary new-backup; do
-            minisign-linux/x86_64/minisign -G -W -p "$RUNNER_TEMP/$key.pub" -s "$RUNNER_TEMP/$key.key"
+            minisign-linux/x86_64/minisign -G -E -W -p "$RUNNER_TEMP/$key.pub" -s "$RUNNER_TEMP/$key.key"
+            minisign-linux/x86_64/minisign -G -W -p "$RUNNER_TEMP/$key-slh-dsa.pub" -s "$RUNNER_TEMP/$key-slh-dsa.key"
           done
       - name: Build this version with the old keys, and 99.0.0, 99.2.0 and the Hub with the new ones
         run: |
-          NETT_RELEASE_PUBLIC_KEYS="$(cat "$RUNNER_TEMP/old-primary.pub" "$RUNNER_TEMP/old-backup.pub")" \
+          NETT_RELEASE_PUBLIC_KEYS="$(cat "$RUNNER_TEMP"/old-*.pub)" \
             cargo build --locked -p nett-cli
-          NETT_RELEASE_PUBLIC_KEYS="$(cat "$RUNNER_TEMP/new-primary.pub" "$RUNNER_TEMP/new-backup.pub")"
+          NETT_RELEASE_PUBLIC_KEYS="$(cat "$RUNNER_TEMP"/new-*.pub)"
           export NETT_RELEASE_PUBLIC_KEYS
           # The Hub trusts the keys of 99.x, as one upgraded to a release that carries them: it
           # mirrors what they signed (ADR 0025) and does not serve the rest
@@ -376,11 +378,13 @@ jobs:
           # 99.1.0 is only ever rejected: the 99.0.0 program under its name is enough
           cp "$RUNNER_TEMP/site/dl/nett-99.0.0-x86_64-unknown-linux-musl" "$RUNNER_TEMP/site/dl/nett-99.1.0-x86_64-unknown-linux-musl"
           cat > "$RUNNER_TEMP/offer.sh" <<'SH'
-          # offer.sh <version> <key>: sign that program with that key and make it the release the Hub relays
+          # offer.sh <version> <key> [<SLH-DSA key>]: sign that program with both kinds of that key, or with the SLH-DSA
+          # one of another, and make it the release the Hub relays
           set -eu
           site="$RUNNER_TEMP/site" program="nett-$1-x86_64-unknown-linux-musl"
-          rm -f "$site/dl/$program.minisig"
-          minisign-linux/x86_64/minisign -S -s "$RUNNER_TEMP/$2.key" -m "$site/dl/$program" -t "nett v$1 $program"
+          for key in "$2" "${3:-$2}-slh-dsa"; do
+            minisign-linux/x86_64/minisign -S -s "$RUNNER_TEMP/$key.key" -m "$site/dl/$program" -t "nett v$1 $program"
+          done
           jq -n --arg v "$1" --arg sha "$(sha256sum "$site/dl/$program" | cut -d' ' -f1)" --rawfile sig "$site/dl/$program.minisig" \
             '{version: $v, programs: {"x86_64-unknown-linux-musl": {url: ("https://127.0.0.1:8444/dl/nett-" + $v + "-x86_64-unknown-linux-musl"), sha256: $sha, minisig: $sig}}}' \
             > "$site/release.json"
@@ -459,7 +463,7 @@ jobs:
           # The relay's unit exists only while the desired state needs it (design/release.md section 8)
           units=/usr/local/lib/systemd/system
           test ! -e "$units/nett-relay.service"
-          # The Hub holds 99.0.0, signed by the old backup key, and relays it once it is approved
+          # The Hub holds 99.0.0, signed by the old backup keys, and relays it once it is approved
           # (ADR 0027): the nett service verifies it, installs it and exits, and systemd starts the
           # new program
           wait_for() {
@@ -496,21 +500,29 @@ jobs:
           test "$(sudo stat -c '%a %U' /etc/nett/state)" = "700 root"
           sudo test -f /etc/nett/state/trust.json
           wait_for '.online and .result == "applied"'
-          # 99.0.0 trusts only the new keys: 99.1.0 signed by the old primary key is refused
+          # 99.0.0 trusts only the new keys: 99.1.0 signed by the old primary keys is refused
           sh "$RUNNER_TEMP/offer.sh" 99.1.0 old-primary
           kill "$hub_pid"; wait "$hub_pid" || true
           serve_hub
           approve 99.1.0
           wait_for '.upgrade_result == "rejected" and (.upgrade_reason | contains("does not trust"))'
           wait_for '.online and .nett_version == "99.0.0"'
-          # The Hub did not serve it either: the node fetched it from the website
+          # The Hub does not serve it either
           grep -F 'the program of the release does not verify' hub.log | grep -F 99.1.0
-          # ... and 99.2.0 signed by the new primary key is installed, fetched through the Hub,
+          # 99.2.0 with the Ed25519 signature of the new primary key and an SLH-DSA one of the old
+          # is not installed, and not given up either: that signature may still be replaced
+          sh "$RUNNER_TEMP/offer.sh" 99.2.0 new-primary old-primary
+          kill "$hub_pid"; wait "$hub_pid" || true
+          serve_hub
+          approve 99.2.0
+          wait_for '.upgrade_result == "pending" and (.upgrade_reason | contains("the SLH-DSA release signature"))'
+          wait_for '.online and .nett_version == "99.0.0"'
+          grep -F 'the program of the release does not verify' hub.log | grep -F 99.2.0
+          # ... and with both by the new primary keys it is installed, fetched through the Hub,
           # which holds it before it relays the manifest
           sh "$RUNNER_TEMP/offer.sh" 99.2.0 new-primary
           kill "$hub_pid"; wait "$hub_pid" || true
           serve_hub
-          approve 99.2.0
           wait_for '.online and .nett_version == "99.2.0"'
           grep -F 'holding the program of the release' hub.log | grep -F 99.2.0
           sudo journalctl -u nett --no-pager | grep -F 'fetched and verified the new version' \
@@ -572,7 +584,7 @@ jobs:
   # The container and the Hub upgrade themselves (design/container.md, ADR 0026): nett's image joins
   # through a Hub with NETT_TOKEN, two dial-only containers on one network with the Hub and no relay
   # reach each other over that network (design/mesh.md section 6), a service in its network sees each
-  # caller's mesh address, the Hub and the containers move in place to 99.0.0, signed with a key
+  # caller's mesh address, the Hub and the containers move in place to 99.0.0, signed with keys
   # generated for this test and built into each version, and a signed release that does not start is
   # rolled back
   container:
@@ -580,8 +592,8 @@ jobs:
     timeout-minutes: 45
     env:
       # The same pinned minisign as the release workflow
-      MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
-      MINISIGN_SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+      MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz
+      MINISIGN_SHA256: a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -610,15 +622,16 @@ jobs:
             target/
           key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.key }}
           restore-keys: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-      - name: A release key for this test
+      - name: Release keys of both kinds for this test
         run: |
           curl -fsSL -o minisign.tar.gz "$MINISIGN_URL"
           echo "$MINISIGN_SHA256  minisign.tar.gz" | sha256sum -c -
           tar -xzf minisign.tar.gz minisign-linux/x86_64/minisign
-          minisign-linux/x86_64/minisign -G -W -p "$RUNNER_TEMP/test.pub" -s "$RUNNER_TEMP/test.key"
+          minisign-linux/x86_64/minisign -G -E -W -p "$RUNNER_TEMP/test.pub" -s "$RUNNER_TEMP/test.key"
+          minisign-linux/x86_64/minisign -G -W -p "$RUNNER_TEMP/test-slh-dsa.pub" -s "$RUNNER_TEMP/test-slh-dsa.key"
       - name: Build this version and 99.0.0 of nett and nett-hub, statically linked
         run: |
-          NETT_RELEASE_PUBLIC_KEYS="$(cat "$RUNNER_TEMP/test.pub")"
+          NETT_RELEASE_PUBLIC_KEYS="$(cat "$RUNNER_TEMP/test.pub" "$RUNNER_TEMP/test-slh-dsa.pub")"
           export NETT_RELEASE_PUBLIC_KEYS
           out="$RUNNER_TEMP/out"
           mkdir -p "$out"
@@ -671,10 +684,11 @@ jobs:
               [ -n "$src" ] || continue
               name="nett-$1-$target"
               cp "$src" "$RUNNER_TEMP/$name"
-              rm -f "$RUNNER_TEMP/$name.minisig"
-              minisign-linux/x86_64/minisign -S -s "$RUNNER_TEMP/test.key" -m "$RUNNER_TEMP/$name" -t "nett v$1 $name" < /dev/null
+              for key in test test-slh-dsa; do
+                minisign-linux/x86_64/minisign -S -s "$RUNNER_TEMP/$key.key" -m "$RUNNER_TEMP/$name" -t "nett v$1 $name" < /dev/null
+              done
               sudo mkdir -p "$data/releases"
-              sudo cp "$RUNNER_TEMP/$name" "$data/releases/$name"
+              sudo cp "$RUNNER_TEMP/$name" "$RUNNER_TEMP/$name.minisig2" "$data/releases/"
               programs=$(jq --arg t "$target" --arg url "https://nett.example.com/dl/$name" \
                 --arg sha "$(sha256sum "$RUNNER_TEMP/$name" | cut -d' ' -f1)" --rawfile sig "$RUNNER_TEMP/$name.minisig" \
                 '. + {($t): {url: $url, sha256: $sha, minisig: $sig}}' <<< "$programs")

@@ -45,6 +45,7 @@ One record per decision with a long-term architectural impact: context, decision
 | [0037](0037-limits-set-on-the-machine.md) | Limits set on the machine | Accepted |
 | [0038](0038-chosen-paths.md) | Paths the user chooses | Accepted |
 | [0039](0039-post-quantum-key-exchange.md) | Post-quantum key exchange | Accepted |
+| [0040](0040-post-quantum-signatures.md) | Post-quantum signatures, identities and Hub backups | Accepted |
 
 Template:
 

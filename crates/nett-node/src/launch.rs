@@ -1,19 +1,25 @@
 //! The installed program's check (ADR 0026, design/release.md section 7). The Hub and the container
 //! cannot replace the program they are started from: the version they upgrade to waits in their
-//! state directory with its release signature, and the installed program runs it once it has
-//! verified it. The check counts the starts of a new version and goes back to the previous one when
-//! it does not settle. Nothing here trusts the state directory: the signature decides.
+//! state directory with its release signatures, and the installed program runs it once it has
+//! verified them. The check counts the starts of a new version and goes back to the previous one
+//! when it does not settle. Nothing here trusts the state directory: the signatures decide.
 
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use nett_trust::release::{MAX_PROGRAM_BYTES, ProgramDigest, ReleaseKeys, Version, verify_signed};
+use nett_trust::release::{
+    MAX_MINISIG2_BYTES, MAX_PROGRAM_BYTES, ProgramDigest, ReleaseKeys, Signatures, Version,
+    verify_signed,
+};
 
 use crate::upgrade_state::{MAX_STARTS, clear_marker, mark_pending, read_marker, record_failure};
 
-/// Largest signature file read.
-const MAX_SIGNATURE_BYTES: u64 = 4096;
+/// The endings of the signature files beside a program, as minisign names them.
+const MINISIG: &str = "minisig";
+const MINISIG2: &str = "minisig2";
+/// Largest `.minisig` read.
+const MAX_MINISIG_BYTES: u64 = 4096;
 const READ_CHUNK: usize = 64 * 1024;
 
 /// A program that upgrades from its state directory.
@@ -53,25 +59,27 @@ impl Staged {
         self.dir.join(format!("{}.previous", self.name))
     }
 
-    /// Moves the verified program waiting in [`Staged::incoming`] into place with its signature,
+    /// Moves the verified program waiting in [`Staged::incoming`] into place with its signatures,
     /// keeps the one it replaces as the previous version, and records the upgrade marker.
-    pub fn place(&self, version: Version, minisig: &str) -> Result<(), String> {
+    pub fn place(&self, version: Version, signatures: &Signatures) -> Result<(), String> {
         let (incoming, program, previous) = (self.incoming(), self.program(), self.previous());
-        nett_core::file::write_private(&signature(&incoming), minisig.as_bytes())?;
-        let rename = |from: &Path, to: &Path| {
-            std::fs::rename(from, to)
-                .map_err(|e| format!("moving {} to {}: {e}", from.display(), to.display()))
-        };
-        // A program moves away before its signature and into place after it, so whoever reads the
-        // directory meanwhile finds no program, or a program with its own signature
-        if program.exists() {
-            rename(&program, &previous)?;
-            if signature(&program).exists() {
-                rename(&signature(&program), &signature(&previous))?;
-            }
+        for (ending, text) in [
+            (MINISIG, &signatures.minisig),
+            (MINISIG2, &signatures.minisig2),
+        ] {
+            nett_core::file::write_private(&signature(&incoming, ending), text.as_bytes())?;
         }
-        rename(&signature(&incoming), &signature(&program))?;
-        rename(&incoming, &program)?;
+        let moving = |from: &Path, to: &Path, moved: std::io::Result<()>| {
+            moved.map_err(|e| format!("moving {} to {}: {e}", from.display(), to.display()))
+        };
+        // A program moves away before its signatures and into place after them, so whoever reads the
+        // directory meanwhile finds no program, or a program with its own signatures
+        if program.exists() {
+            moving(&program, &previous, std::fs::rename(&program, &previous))?;
+            moving(&program, &previous, move_signatures(&program, &previous))?;
+        }
+        moving(&incoming, &program, move_signatures(&incoming, &program))?;
+        moving(&incoming, &program, std::fs::rename(&incoming, &program))?;
         mark_pending(&self.dir, version, self.current)?;
         tracing::info!(%version, path = %program.display(), "placed the new version");
         Ok(())
@@ -159,7 +167,7 @@ impl Staged {
         rollback();
     }
 
-    /// The release version of the program at `path`, from its signature next to it.
+    /// The release version of the program at `path`, from its signatures next to it.
     fn verify(&self, path: &Path, file: &File) -> Result<Version, String> {
         let mut digest = ProgramDigest::new();
         let mut reader = file.take(MAX_PROGRAM_BYTES as u64 + 1);
@@ -176,12 +184,19 @@ impl Staged {
         if digest.len() > MAX_PROGRAM_BYTES as u64 {
             return Err(format!("{} is too large", path.display()));
         }
-        let sig = signature(path);
-        let mut minisig = String::new();
-        File::open(&sig)
-            .and_then(|f| f.take(MAX_SIGNATURE_BYTES).read_to_string(&mut minisig))
-            .map_err(|e| format!("reading {}: {e}", sig.display()))?;
-        verify_signed(&self.keys, &self.target, &digest.finish().blake2b, &minisig)
+        let read = |ending: &str, limit: u64| {
+            let path = signature(path, ending);
+            let mut text = String::new();
+            File::open(&path)
+                .and_then(|f| f.take(limit).read_to_string(&mut text))
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            Ok::<_, String>(text)
+        };
+        let signatures = Signatures {
+            minisig: read(MINISIG, MAX_MINISIG_BYTES)?,
+            minisig2: read(MINISIG2, MAX_MINISIG2_BYTES as u64)?,
+        };
+        verify_signed(&self.keys, &self.target, &digest.finish(), &signatures)
             .map_err(|e| e.to_string())
     }
 
@@ -191,9 +206,9 @@ impl Staged {
         clear_marker(&self.dir);
         let (program, previous) = (self.program(), self.previous());
         std::fs::remove_file(&program).ok();
-        std::fs::remove_file(signature(&program)).ok();
+        remove_signatures(&program);
         if previous.exists() {
-            let moved = std::fs::rename(signature(&previous), signature(&program))
+            let moved = move_signatures(&previous, &program)
                 .and_then(|()| std::fs::rename(&previous, &program));
             if let Err(e) = moved {
                 tracing::warn!(error = %e, "restoring the previous version");
@@ -205,7 +220,7 @@ impl Staged {
     /// Deletes the programs in the state directory: the installed program supersedes them.
     fn remove_all(&self) {
         for path in [self.program(), self.previous(), self.incoming()] {
-            std::fs::remove_file(signature(&path)).ok();
+            remove_signatures(&path);
             if std::fs::remove_file(&path).is_ok() {
                 tracing::info!(path = %path.display(), "removed a program older than the installed one");
             }
@@ -220,11 +235,33 @@ impl Staged {
     }
 }
 
-/// The signature file of a program.
-fn signature(program: &Path) -> PathBuf {
+/// The signature file of a program with this ending.
+fn signature(program: &Path, ending: &str) -> PathBuf {
     let mut name = program.as_os_str().to_owned();
-    name.push(".minisig");
+    name.push(".");
+    name.push(ending);
     PathBuf::from(name)
+}
+
+/// Moves the signature files of `from` beside `to`. One that `from` lacks is deleted there, so that
+/// `to` never has another program's.
+fn move_signatures(from: &Path, to: &Path) -> std::io::Result<()> {
+    for ending in [MINISIG, MINISIG2] {
+        let to = signature(to, ending);
+        match std::fs::rename(signature(from, ending), &to) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::remove_file(&to).ok();
+            }
+            moved => moved?,
+        }
+    }
+    Ok(())
+}
+
+fn remove_signatures(program: &Path) {
+    for ending in [MINISIG, MINISIG2] {
+        std::fs::remove_file(signature(program, ending)).ok();
+    }
 }
 
 /// Whether this process runs `file`.
@@ -342,7 +379,7 @@ mod tests {
             .expect("temp dir");
         let pair = ReleaseKeyPair::generate().expect("key");
         let staged = Staged {
-            keys: ReleaseKeys::parse(&pair.public_key()).expect("keys"),
+            keys: ReleaseKeys::parse(&pair.public_keys()).expect("keys"),
             target: TARGET.into(),
             current: current.parse().expect("version"),
             dir: tmp.path().to_path_buf(),
@@ -360,8 +397,8 @@ mod tests {
         fn offer(&self, version: &str, target: &str, bytes: &[u8]) {
             let version: Version = version.parse().expect("version");
             std::fs::write(self.staged.incoming(), bytes).expect("write");
-            let minisig = self.pair.sign_program(version, target, bytes);
-            self.staged.place(version, &minisig).expect("place");
+            let signatures = self.pair.sign_program(version, target, bytes);
+            self.staged.place(version, &signatures).expect("place");
         }
 
         fn check(&self, start: bool) -> Option<Version> {
@@ -387,8 +424,16 @@ mod tests {
         d.offer("0.5.1", TARGET, b"program 0.5.1");
         assert_eq!(d.check(false), v("0.5.1"));
         assert_eq!(d.check(true), v("0.5.1"));
-        assert!(d.has("nett-hub") && d.has("nett-hub.minisig"));
-        assert!(!d.has("nett-hub.new") && !d.has("nett-hub.new.minisig"));
+        for name in ["nett-hub", "nett-hub.minisig", "nett-hub.minisig2"] {
+            assert!(d.has(name), "{name}");
+        }
+        for name in [
+            "nett-hub.new",
+            "nett-hub.new.minisig",
+            "nett-hub.new.minisig2",
+        ] {
+            assert!(!d.has(name), "{name}");
+        }
     }
 
     #[test]
@@ -424,6 +469,36 @@ mod tests {
         assert!(!d.has("nett-hub"));
     }
 
+    /// Both signatures decide, each on its own: with one of them gone or of another program, the
+    /// one before runs. A program placed by a release that knew one kind has no second one, and
+    /// none of another program is left beside it.
+    #[test]
+    fn a_program_runs_only_with_both_its_signatures() {
+        for ending in [MINISIG, MINISIG2] {
+            let d = dir("0.5.0");
+            d.offer("0.5.1", TARGET, b"program 0.5.1");
+            d.offer("0.5.2", TARGET, b"program 0.5.2");
+            std::fs::remove_file(signature(&d.staged.program(), ending)).expect("remove");
+            assert_eq!(d.check(true), v("0.5.1"), "without .{ending}");
+
+            d.offer("0.5.2", TARGET, b"program 0.5.2");
+            std::fs::copy(
+                signature(&d.staged.previous(), ending),
+                signature(&d.staged.program(), ending),
+            )
+            .expect("copy");
+            assert_eq!(d.check(true), v("0.5.1"), "with another .{ending}");
+        }
+
+        let d = dir("0.5.0");
+        d.offer("0.5.1", TARGET, b"program 0.5.1");
+        d.offer("0.5.2", TARGET, b"program 0.5.2");
+        std::fs::remove_file(signature(&d.staged.program(), MINISIG2)).expect("remove");
+        d.offer("0.5.3", TARGET, b"program 0.5.3");
+        assert!(d.has("nett-hub.previous.minisig"));
+        assert!(!d.has("nett-hub.previous.minisig2"));
+    }
+
     #[test]
     fn an_installed_program_as_new_or_newer_wins() {
         let d = dir("0.5.0");
@@ -442,8 +517,10 @@ mod tests {
         for name in [
             "nett-hub",
             "nett-hub.minisig",
+            "nett-hub.minisig2",
             "nett-hub.previous",
             "nett-hub.previous.minisig",
+            "nett-hub.previous.minisig2",
         ] {
             assert!(!d.has(name), "{name}");
         }

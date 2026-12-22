@@ -17,6 +17,8 @@ use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
 use nett_trust::signed::SignedPayload;
 use nett_trust::signing::{RecoveryKeyPair, SignerKey, SignerKeyPair};
 
+use nett_trust::backup::{BackupKey, BackupPublicKey};
+
 use crate::SiteError;
 use crate::signers::{SiteKey, find_by_key};
 use crate::state::State;
@@ -29,6 +31,12 @@ pub const RECOVERY_FILE: &str = "recovery.pk8";
 pub const SIGNER_FILE: &str = "signer.pk8";
 /// The private key the Hub's backups are sealed to (design/hub.md section 8.2).
 pub const BACKUP_FILE: &str = "backup.key";
+/// The key that is to replace it, until the Hub has accepted its public key, and the ones replaced
+/// so far, a line each, the latest last.
+const NEXT_BACKUP_FILE: &str = "backup.key.new";
+pub const PREVIOUS_BACKUP_FILE: &str = "backup.key.previous";
+/// Room for a thousand replaced keys.
+const MAX_BACKUP_KEYS_FILE: u64 = 64 * 1024;
 pub const NODES_DIR: &str = "nodes";
 const LOCK_FILE: &str = ".lock";
 /// How long a command waits for the site directory's lock.
@@ -296,6 +304,42 @@ impl SiteDir {
     }
 }
 
+/// Puts the key from [`SiteDir::next_backup_key`] in place of the backup key of the site directory
+/// `path`, once the Hub has accepted it, and adds the one that was there to the previous ones: it
+/// may open the backups machines hold until they fetch the next one. Returns whether the directory
+/// keeps previous keys.
+pub fn replace_backup_key(path: &Path) -> Result<bool, SiteError> {
+    let read = |name: &str| {
+        let file = path.join(name);
+        read_bounded(&file, MAX_BACKUP_KEYS_FILE)
+            .map(|bytes| bytes.map(zeroize::Zeroizing::new))
+            .map_err(|e| SiteError::io(format!("reading {}", file.display()), e))
+    };
+    let previous = read(PREVIOUS_BACKUP_FILE)?;
+    let mut keep = previous.is_some();
+    if let Some(replaced) = read(BACKUP_FILE)? {
+        let mut keys = previous.unwrap_or_default();
+        let line = replaced.trim_ascii();
+        // A replacement that stopped halfway has added it already
+        if !keys.split(|b| *b == b'\n').any(|known| known == line) {
+            keys.extend_from_slice(line);
+            keys.push(b'\n');
+            let mode = WriteMode::Replace(0o600);
+            write_file(path, PREVIOUS_BACKUP_FILE, &keys, mode)?;
+        }
+        keep = true;
+    }
+    let (next, current) = (path.join(NEXT_BACKUP_FILE), path.join(BACKUP_FILE));
+    std::fs::rename(&next, &current).map_err(|e| {
+        SiteError::io(
+            format!("moving {} to {}", next.display(), current.display()),
+            e,
+        )
+    })?;
+    sync_dir(path)?;
+    Ok(keep)
+}
+
 /// The recovery key in `path`: `recovery.pk8` of a site directory or an offline copy of it.
 pub fn recovery_at(path: &Path) -> Result<RecoveryKeyPair, SiteError> {
     let pkcs8 = zeroize::Zeroizing::new(
@@ -308,35 +352,48 @@ pub fn recovery_at(path: &Path) -> Result<RecoveryKeyPair, SiteError> {
 }
 
 impl SiteDir {
-    /// Makes sure the site has a backup key (design/hub.md section 8.2): creates `backup.key` when there
-    /// is none, and records its public key in the site state. Returns whether it was created.
+    /// Makes sure the site has a backup key (design/hub.md section 8.2): when its state names none,
+    /// records the public key of `backup.key`, creating it when there is none. A key the state names
+    /// stays, whichever computer holds its private half: only `nett site backup-key` replaces it.
+    /// Returns whether it was created.
     pub fn ensure_backup_key(&self, state: &mut State) -> Result<bool, SiteError> {
-        use nett_trust::backup::BackupKey;
-        let path = self.path.join(BACKUP_FILE);
+        if state.backup_key.is_some() {
+            return Ok(false);
+        }
+        let (public, created) = self.backup_key_in(BACKUP_FILE)?;
+        state.backup_key = Some(public);
+        Ok(created)
+    }
+
+    /// Whether `backup.key` here is the key the site's state names.
+    pub fn holds_backup_key(&self, state: &State) -> Result<bool, SiteError> {
+        Ok(self.path.join(BACKUP_FILE).exists()
+            && Some(self.backup_key_in(BACKUP_FILE)?.0) == state.backup_key)
+    }
+
+    /// The public key of the backup key in `name`, and whether it was created for this.
+    fn backup_key_in(&self, name: &str) -> Result<(BackupPublicKey, bool), SiteError> {
+        let path = self.path.join(name);
         let existing = read_bounded(&path, 1024)
             .map_err(|e| SiteError::io(format!("reading {}", path.display()), e))?;
-        let (key, created) = match existing {
-            Some(bytes) => {
-                let line = zeroize::Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
-                let key = BackupKey::from_line(&line)
-                    .map_err(|e| SiteError::invalid(format!("{}: {e}", path.display())))?;
-                (key, false)
-            }
-            None => {
-                let key = BackupKey::generate().map_err(|e| SiteError::invalid(e.to_string()))?;
-                let mut line = key.to_line();
-                line.push('\n');
-                write_file(
-                    &self.path,
-                    BACKUP_FILE,
-                    line.as_bytes(),
-                    WriteMode::CreatePrivate,
-                )?;
-                (key, true)
-            }
-        };
-        state.backup_key = Some(key.public_key());
-        Ok(created)
+        if let Some(bytes) = existing {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            let line = zeroize::Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+            let key = BackupKey::from_line(&line)
+                .map_err(|e| SiteError::invalid(format!("{}: {e}", path.display())))?;
+            return Ok((key.public_key(), false));
+        }
+        let key = BackupKey::generate().map_err(|e| SiteError::invalid(e.to_string()))?;
+        let mut line = key.to_line();
+        line.push('\n');
+        write_file(&self.path, name, line.as_bytes(), WriteMode::CreatePrivate)?;
+        Ok((key.public_key(), true))
+    }
+
+    /// The public key of the key that is to replace the backup key: created once and kept as
+    /// `backup.key.new`, so that a replacement started again goes on with the same key.
+    pub fn next_backup_key(&self) -> Result<BackupPublicKey, SiteError> {
+        Ok(self.backup_key_in(NEXT_BACKUP_FILE)?.0)
     }
 
     pub fn desired_path(&self, name: &NodeName) -> PathBuf {
@@ -392,7 +449,19 @@ pub fn site_bytes(state: &State) -> Result<Vec<u8>, SiteError> {
 fn write_file(dir: &Path, name: &str, bytes: &[u8], mode: WriteMode) -> Result<(), SiteError> {
     let target = dir.join(name);
     write_atomic(&target, bytes, mode)
-        .map_err(|e| SiteError::io(format!("writing {}", target.display()), e))
+        .map_err(|e| SiteError::io(format!("writing {}", target.display()), e))?;
+    match mode {
+        // A new key: the site and the Hub name it next, so it is to outlast a power cut from here on
+        WriteMode::CreatePrivate => sync_dir(dir),
+        WriteMode::Replace(_) => Ok(()),
+    }
+}
+
+/// Makes the names created and replaced in `dir` so far outlast a power cut.
+fn sync_dir(dir: &Path) -> Result<(), SiteError> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| SiteError::io(format!("syncing {}", dir.display()), e))
 }
 
 fn random_ula() -> Result<IpPrefix, SiteError> {

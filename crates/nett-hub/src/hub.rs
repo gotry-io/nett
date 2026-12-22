@@ -134,8 +134,8 @@ pub struct Release {
 #[derive(Debug, Clone)]
 pub struct SelfUpgrade {
     pub version: Version,
-    /// The release signature of the Hub's program, kept next to it.
-    pub minisig: String,
+    /// The release signatures of the Hub's program, kept next to it.
+    pub signatures: nett_trust::release::Signatures,
 }
 
 /// A sealed backup of the Hub (design/hub.md section 8.2).
@@ -145,7 +145,7 @@ pub struct Backup {
     pub sealed: Arc<Vec<u8>>,
     /// The site's generation and backup key when it was made, and when.
     generation: u64,
-    recipient: nett_trust::keys::X25519PublicKey,
+    recipient: nett_trust::backup::BackupPublicKey,
     pub made_at: i64,
 }
 
@@ -252,7 +252,7 @@ impl Hub {
         let (Some(site), Some(dir)) = (self.site().await, self.data.as_ref()) else {
             return Ok(None);
         };
-        let Some(recipient) = site.state.backup_key else {
+        let Some(recipient) = site.state.backup_key.clone() else {
             return Ok(None);
         };
         let now = crate::now();
@@ -408,6 +408,10 @@ impl Hub {
             return Err(format!("{version}: the Hub's program is not fetched yet"));
         };
         let incoming = staged.incoming();
+        let signatures = nett_trust::release::Signatures {
+            minisig: program.minisig.clone(),
+            minisig2: held.minisig2.to_string(),
+        };
         let copied = tokio::task::spawn_blocking(move || {
             std::fs::remove_file(&incoming).ok();
             std::fs::copy(&held.path, &incoming).map_err(|e| {
@@ -428,7 +432,7 @@ impl Hub {
         tracing::info!(%version, "the Hub upgrades itself, as approved, before the machines");
         Ok(Some(SelfUpgrade {
             version,
-            minisig: program.minisig.clone(),
+            signatures,
         }))
     }
 

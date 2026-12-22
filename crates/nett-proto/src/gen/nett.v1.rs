@@ -249,7 +249,8 @@ pub struct ProgramFetch {
     pub target: ::prost::alloc::string::String,
 }
 /// Hub → node: the next part of a program, in order; offset is where data starts, data is at most
-/// 48 KiB, size is the whole program's
+/// 48 KiB, size is the whole program's. The first part carries the program's SLH-DSA signature and no
+/// data
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ProgramPart {
     #[prost(string, tag = "1")]
@@ -262,6 +263,9 @@ pub struct ProgramPart {
     pub size: u64,
     #[prost(bytes = "vec", tag = "5")]
     pub data: ::prost::alloc::vec::Vec<u8>,
+    /// The text of its .minisig2 (design/release.md section 2), at most 16 KiB
+    #[prost(string, tag = "6")]
+    pub minisig2: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Chunk {

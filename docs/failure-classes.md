@@ -341,7 +341,6 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:a_new_version_that_does_not_settle_goes_back_to_the_one_before`
 - `nett-node:failure_history_keeps_the_latest_attempt_and_the_highest_other_versions`
 - `nett-node:recording_a_failure_replaces_unreadable_history`
-- `nett-node:files_written_by_another_version_are_read`
 - `nett-node:only_higher_versions_for_this_target_are_planned`
 - `nett-hub:the_hub_relays_and_upgrades_only_as_approved`
 - `ci:Join, reach a service beside a container over the LAN, upgrade in place, roll back (needs Docker)`
@@ -621,3 +620,27 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:the_listen_queue_holds_as_many_handshakes_as_the_bound`
 - `lab:gateway-forwarding` (1100 connections at once through the gateway, each forwarded)
 - `ci:Full flow of sudo nett install (needs root)` (the service launchd starts raises its limit)
+
+## 16. What one release writes, the others read
+
+**Holds**: what a release writes to disk or sends stays readable for the next one, and a change of a format leaves what did not change in the form it had: a Hub, a machine and a signing computer are upgraded one after another, go back to the version before when an upgrade does not settle, and start on what the other version saved.
+
+**Breaks when** a field gets a new type whose text form differs for the values it already had, and the tests read only what the new type wrote: the site's backup key, 32 bytes in unpadded base64url, read as padded base64, would have kept the upgraded Hub and `nett site` from reading any site linked before; or a state with a new kind of value reaches a program that does not know the kind.
+
+**Where it holds**
+
+- The site state of an earlier release is read, and written back unchanged until a command changes it; keys are base64url in it whatever their kind (site.md section 8);
+- A backup key of the earlier kind stays in use, and what was sealed to it opens, until `nett site backup-key` replaces it. The new kind reaches only a Hub that knows it (hub.md section 8.2);
+- A field an earlier release does not know goes beside what it reads: the SLH-DSA signature in a `ProgramPart` of its own, and beside the program on the website rather than in the release manifest, which refuses unknown fields (release.md section 7);
+- The records of an upgrade written by another version are read, by the program that takes over and by the one that takes back (release.md section 7).
+
+**Guards**
+
+- `nett-site:a_site_of_an_earlier_release_is_read_and_written_back_the_same` (a file 0.18.0 wrote)
+- `nett-trust:a_backup_of_an_earlier_release_still_opens` (a backup 0.18.0 sealed)
+- `nett-trust:the_public_key_round_trips_in_the_site_state`
+- `nett-hub:replacing_the_backup_key_changes_what_opens_the_next_backup`
+- `nett-node:files_written_by_another_version_are_read`
+- `nett-node:the_installer_reads_existing_pending_and_failed_upgrades`
+
+**Not yet guarded**: an upgrade from the release before to this one with both real programs. CI builds each version it upgrades between from the sources under test; the earlier program would have to be built from its tag with this test's keys. Until it is, the upgrade is rehearsed that way before each release that changes a format.

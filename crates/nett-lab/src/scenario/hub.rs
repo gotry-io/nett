@@ -555,6 +555,19 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
         report.record("memory:nett-hub", memory(hub.id()));
     }
 
+    // The backup key is replaced (design/hub.md section 8.2): the members fetch the next backup when
+    // they connect again after the Hub stops below, and the rebuild opens it with the new key
+    let key = |file: &str| std::fs::read(site.join(file));
+    let first = key(nett_site::dir::BACKUP_FILE)?;
+    let replaced = h.site_cmd(&["backup-key", "--yes"]);
+    report.check(
+        "backup-key:replaced",
+        replaced.is_ok()
+            && key(nett_site::dir::BACKUP_FILE)? != first
+            && key(nett_site::dir::PREVIOUS_BACKUP_FILE).is_ok_and(|k| k == first),
+        replaced.unwrap_or_else(|e| format!("{e:#}")),
+    );
+
     // Hub stops: the mesh keeps working, and a change waits for the Hub: the site lives there
     // (design/hub.md section 4), so nothing changes on the computer either
     h.stop_hub();
@@ -635,7 +648,7 @@ pub fn hub(topology: &Path, nett: &Path, out: &Path, soak: Option<u64>) -> anyho
     for file in ["tls-cert.pem", "tls-key.pem"] {
         std::fs::copy(lost.join(file), h.hub_dir.join(file))?;
     }
-    let key_line = std::fs::read(site.join("backup.key"))?;
+    let key_line = std::fs::read(site.join(nett_site::dir::BACKUP_FILE))?;
     let restored = crate::cmd::run_with_input(
         &h.hub_bin.display().to_string(),
         [

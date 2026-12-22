@@ -654,6 +654,7 @@ async fn serve(
                             offset,
                             size: s.size,
                             data,
+                            minisig2: String::new(),
                         });
                         if s.offset >= s.size {
                             tracing::debug!(node_id = %node, version = %s.version, target = %s.target, "program sent");
@@ -858,7 +859,7 @@ async fn handle(
                 .and_then(|m| m.get(&fetch.version, &fetch.target));
             let opened = match held {
                 Some(held) => match tokio::fs::File::open(&held.path).await {
-                    Ok(file) => Some((file.into_std().await, held.size)),
+                    Ok(file) => Some((file.into_std().await, held)),
                     Err(e) => {
                         tracing::warn!(path = %held.path.display(), error = %e, "opening a program to send");
                         None
@@ -867,15 +868,23 @@ async fn handle(
                 None => None,
             };
             match opened {
-                Some((file, size)) => {
+                Some((file, held)) => {
                     tracing::info!(node_id = %node, version = %fetch.version, target = %fetch.target, "sending the program of the release");
+                    out.push(Body::ProgramPart(ProgramPart {
+                        version: fetch.version.clone(),
+                        target: fetch.target.clone(),
+                        offset: 0,
+                        size: held.size,
+                        data: Vec::new(),
+                        minisig2: held.minisig2.to_string(),
+                    }))?;
                     asked.program = Some(Sending {
                         request: env.id,
                         version: fetch.version,
                         target: fetch.target,
                         file: Arc::new(file),
                         offset: 0,
-                        size,
+                        size: held.size,
                     });
                 }
                 None => {

@@ -1,14 +1,15 @@
 //! Fetching the program of a release (design/release.md section 7, ADR 0025): from the Hub over
 //! the session, then from the URL in the manifest. The program is written to disk as it arrives and
-//! hashed on the way, so it is never held whole; what decides whether it is installed is the
-//! release signature over those digests, not where it came from.
+//! hashed on the way, so it is never held whole; what decides whether it is installed are the
+//! release signatures over those digests, not where it came from. The SLH-DSA signature comes with
+//! the program, from the same source.
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nett_trust::release::{Digests, MAX_PROGRAM_BYTES, ProgramDigest};
+use nett_trust::release::{Digests, MAX_MINISIG2_BYTES, MAX_PROGRAM_BYTES, Program, ProgramDigest};
 use tokio::sync::mpsc;
 
 /// The Hub has this long to send the first part of a program; a Hub that does not know
@@ -118,6 +119,8 @@ fn progress(received: u64, size: Option<u64>) -> String {
 /// One part of a program from the Hub, as the session hands it on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Part {
+    /// The program's `.minisig2`, before its data.
+    Signature(String),
     Data {
         offset: u64,
         size: u64,
@@ -159,13 +162,14 @@ impl HubLink {
     }
 }
 
-/// Fetches the program of `version` for `target` from the Hub into `file`.
+/// Fetches the program of `version` for `target` from the Hub into `file`, and returns its
+/// `.minisig2`; `None` from a Hub on a release that knows one kind of signature.
 pub async fn from_hub(
     link: &HubLink,
     version: &str,
     target: &str,
     file: &mut ProgramFile,
-) -> Result<(), FetchError> {
+) -> Result<Option<String>, FetchError> {
     let (parts, mut arrived) = mpsc::channel(PART_QUEUE);
     let request = FetchRequest {
         version: version.to_owned(),
@@ -180,6 +184,7 @@ pub async fn from_hub(
         let _ = link.requests.try_send(request);
     }
     let mut size = None;
+    let mut minisig2 = None;
     loop {
         let wait = if file.is_empty() {
             HUB_FIRST_PART
@@ -206,6 +211,10 @@ pub async fn from_hub(
                     "the Hub does not hold this program yet".into(),
                 ));
             }
+            Part::Signature(text) => {
+                minisig2 = Some(text);
+                continue;
+            }
             Part::Data { offset, size, data } => (offset, size, data),
         };
         if offset != file.len() || size.is_some_and(|s| s != whole) {
@@ -218,7 +227,7 @@ pub async fn from_hub(
         file.write(&data)?;
         if file.len() >= whole {
             return if file.len() == whole {
-                Ok(())
+                Ok(minisig2)
             } else {
                 Err(FetchError::Refused(format!(
                     "from the Hub: {} bytes for a program of {whole}",
@@ -227,6 +236,15 @@ pub async fn from_hub(
             };
         }
     }
+}
+
+/// Fetches the program's `.minisig2` from beside it at its `https://` URL.
+pub async fn minisig2_from_url(program: &Program) -> Result<String, FetchError> {
+    let url = program.minisig2_url();
+    let bytes = crate::http::get(&url, MAX_MINISIG2_BYTES, NO_PROGRESS)
+        .await
+        .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+    String::from_utf8(bytes).map_err(|_| FetchError::Refused(format!("{url}: not text")))
 }
 
 /// Fetches the program from its `https://` URL into `file`, from the start.

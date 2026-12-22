@@ -75,7 +75,7 @@ pub struct State {
     /// Public key the Hub seals its backups to; the private key is `backup.key` in the site
     /// directory (design/hub.md section 8.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup_key: Option<X25519PublicKey>,
+    pub backup_key: Option<nett_trust::backup::BackupPublicKey>,
     /// Devices, by name (design/devices.md section 3); devices and machines share one namespace.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub devices: BTreeMap<NodeName, Device>,

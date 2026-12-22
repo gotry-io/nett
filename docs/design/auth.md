@@ -20,7 +20,7 @@ Trust anchor list (recovery key, signing computers' keys; passkeys added later) 
    ▼                                         ▼
 Node policies, mesh admission material, access rules, the site state ── relayed by the Hub ──► nodes
 
-The project's release signing keys (primary and backup) ──► public keys embedded in nett at build time ──► nodes verify release packages (section 11.3)
+The project's release signing keys (primary and backup, each a pair) ──► public keys embedded in nett at build time ──► nodes verify release packages (section 11.3)
 ```
 
 | Principal | Keys held | Trusted by | Consequence of compromise |
@@ -63,7 +63,7 @@ Principle: **the Hub is a middleman, not a root of trust**. Every operation that
 
 Another signing computer links with a code from `nett site signer add` instead (site.md section 3.1): it names the trust anchor list that holds the computer's key, and its token belongs to that signer (hub.md section 3.1).
 
-The **backup key** (an X25519 key pair used to encrypt Hub backups, see section 12) is created by `nett site link` and kept in the site directory (hub.md section 8.2); the Hub stores only the public key. Passkey registration is added with the Web console (ADR 0024).
+The **backup key** (X25519 and ML-KEM-768, used to encrypt Hub backups, see section 12) is created by `nett site link`, replaced by `nett site backup-key`, and kept in the site directory (hub.md section 8.2); the Hub stores only the public key. Passkey registration is added with the Web console (ADR 0024).
 
 ### 4.2 Recovery
 
@@ -76,7 +76,7 @@ The **backup key** (an X25519 key pair used to encrypt Hub backups, see section 
 
 The recovery key can sign all authorizations, so a leak hands over full control: it is kept in the site directory (`0600`) of the computer that created the site, with an offline copy, and once that computer has a signing key of its own it is needed only to add or remove a signing computer, so it can live offline (section 11.2). **Signing is done on the user's computer by the signing tool, and the private key is never sent to the Hub.** Once the Web console is added, the recovery key can also log in to the console: the browser signs a challenge issued by the Hub, again without sending the private key.
 
-**Presentation**: the recovery key is the file `recovery.pk8` (PKCS#8). The backup private key is the one line in `backup.key`: `nett-backup-` followed by the key in base64url. Neither has a checksum, so copy them as files or by pasting.
+**Presentation**: the recovery key is the file `recovery.pk8` (PKCS#8). The backup private key is the one line in `backup.key`: `nett-backup2-` followed by 32 bytes in base64url, from which its two private keys are derived (hub.md section 8.2). Neither has a checksum, so copy them as files or by pasting.
 
 ## 5. Login and sessions
 
@@ -386,11 +386,11 @@ The byte-level format of signed payloads, admission proofs, and trust anchor lis
 
 The trust anchors for release packages are independent of the user's trust anchors and also independent of the Hub (ADR 0012, 0020):
 
-- The release signing keys belong to the project and are held by the maintainers, and the release workflow signs automatically in CI; Ed25519, minisign format. Every build embeds two public keys, primary and backup (a build parameter: official builds use the project's, and people compiling themselves use their own); a node accepts a package signed by either key and uses it to verify every release package;
-- When the primary key is leaked or lost, the backup key signs a version embedding new primary and backup public keys; once a node has installed it, the node no longer accepts signatures from the old primary key;
-- At first installation, the install script checks the program against the hash written in the script, and the first installation trusts the project website (release.md section 6, ADR 0020). The user can also check the release signature by hand (`keys/`);
+- The release signing keys belong to the project and are held by the maintainers, and the release workflow signs automatically in CI, in minisign's format. The primary key and the backup key are each a pair, Ed25519 and SLH-DSA-SHA2-128s, and a release package needs a valid signature of each kind (ADR 0040). Every build embeds the public keys of both pairs (a build parameter: official builds use the project's, and people compiling themselves use their own); a node accepts either key of a kind;
+- When the primary pair is leaked or lost, the backup pair signs a version embedding new primary and backup public keys; once a node has installed it, the node no longer accepts signatures from the old primary pair;
+- At first installation, the install script checks the program against the hash written in the script, and the first installation trusts the project website (release.md section 6, ADR 0020). The user can also check the release signatures by hand (`keys/`);
 - A node automatically accepts only release packages with a higher version number; rollback is possible only to the version last installed on this machine; any other lower version is not installed; the `release_override` artifact, with which the user's signature allows one, is not built yet;
-- Upgrades have a single path: the `release` partition of the desired state (protocol.md section 6). An upgrade that satisfies the rules above is low risk, and the Hub relays it once the user approves that version with `nett site upgrade` (ADR 0027); the node fetches the program from the Hub's copy or from the URL in the manifest, and the signature, not the Hub or the download location, decides whether it is installed (release.md section 7, ADR 0025).
+- Upgrades have a single path: the `release` partition of the desired state (protocol.md section 6). An upgrade that satisfies the rules above is low risk, and the Hub relays it once the user approves that version with `nett site upgrade` (ADR 0027); the node fetches the program from the Hub's copy or from the URL in the manifest, and the signatures, not the Hub or the download location, decide whether it is installed (release.md section 7, ADR 0025).
 
 ## 12. Safeguards
 

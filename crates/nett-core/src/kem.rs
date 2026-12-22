@@ -23,17 +23,25 @@ pub enum KemError {
     Key,
 }
 
-/// The private half of a fresh key pair, kept as its 64-byte seed and wiped when dropped.
+/// The private half of a key pair, kept as its 64-byte seed and wiped when dropped.
 pub struct DecapsulationKey(Zeroizing<[u8; 64]>);
 
 /// A fresh key pair: the private half, and the encapsulation key to send.
 pub fn generate() -> Result<(DecapsulationKey, [u8; ENCAPSULATION_KEY_LEN]), KemError> {
     let seed = Zeroizing::new(Seed::try_generate().map_err(|_| KemError::Random)?);
-    let (_, public) = MlKem768::from_seed(&seed);
-    Ok((
-        DecapsulationKey(Zeroizing::new((*seed).into())),
-        public.to_bytes().into(),
-    ))
+    Ok(from_seed(Zeroizing::new((*seed).into())))
+}
+
+/// The key pair of a seed (FIPS 203 `d || z`), which has to be secret and random.
+pub fn from_seed(seed: Zeroizing<[u8; 64]>) -> (DecapsulationKey, [u8; ENCAPSULATION_KEY_LEN]) {
+    let (_, public) = MlKem768::from_seed(&Zeroizing::new(Seed::from(*seed)));
+    (DecapsulationKey(seed), public.to_bytes().into())
+}
+
+/// Whether `key` is an encapsulation key (FIPS 203 section 7.2): one from outside is checked before
+/// it is kept for later.
+pub fn is_encapsulation_key(key: &[u8; ENCAPSULATION_KEY_LEN]) -> bool {
+    EncapsulationKey::<MlKem768>::new(&(*key).into()).is_ok()
 }
 
 /// Draws a secret and encapsulates it for the holder of `key`'s private half.

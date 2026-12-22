@@ -152,3 +152,58 @@ async fn a_machine_keeps_the_backup_and_the_hub_is_rebuilt_from_it() {
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("already holds a Hub"));
 }
+
+/// A site whose backup key is of the kind before ADR 0040 keeps its backups until the key is
+/// replaced; from the push that replaces it on, the Hub seals to the new key and no longer to the
+/// old one.
+#[tokio::test]
+async fn replacing_the_backup_key_changes_what_opens_the_next_backup() {
+    let (hub, app, token, site, mut state, _linked_tmp) =
+        linked("backup-key", "https://127.0.0.1").await;
+    let earlier = BackupKey::from_line("nett-backup-BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc")
+        .expect("a key of the earlier kind");
+    std::fs::write(site.path().join(BACKUP_FILE), &**earlier.to_line()).expect("key file");
+    state.backup_key = Some(earlier.public_key());
+    assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
+    let before = hub.backup().await.expect("made").expect("a backup");
+    assert!(nett_trust::backup::open(&earlier, &before.sealed).is_ok());
+
+    let next = site.next_backup_key().expect("the next key");
+    assert!(next.is_post_quantum());
+    // A command that failed before the Hub took the push goes on with the same key
+    assert_eq!(site.next_backup_key().expect("again"), next);
+    state.backup_key = Some(next.clone());
+    assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
+    let after = hub.backup().await.expect("made").expect("a backup");
+    assert!(nett_trust::backup::open(&earlier, &after.sealed).is_err());
+
+    // Once the Hub has it, the new key takes the old one's place, which stays beside it for the
+    // backups machines still hold
+    assert!(nett_site::dir::replace_backup_key(site.path()).expect("replaced"));
+    let read = |name: &str| {
+        let line = std::fs::read_to_string(site.path().join(name)).expect("key file");
+        BackupKey::from_line(&line).expect("key")
+    };
+    let new = read(BACKUP_FILE);
+    assert_eq!(new.public_key(), next);
+    assert!(nett_trust::backup::open(&new, &after.sealed).is_ok());
+    let previous = read(nett_site::dir::PREVIOUS_BACKUP_FILE);
+    assert!(nett_trust::backup::open(&previous, &before.sealed).is_ok());
+    // The next replacement makes another key, and the keys before it all stay: a machine that was
+    // away may hold a backup only the oldest opens
+    assert_ne!(site.next_backup_key().expect("another key"), next);
+    assert!(nett_site::dir::replace_backup_key(site.path()).expect("replaced"));
+    let kept = std::fs::read_to_string(site.path().join(nett_site::dir::PREVIOUS_BACKUP_FILE))
+        .expect("previous keys");
+    let kept: Vec<_> = kept
+        .lines()
+        .map(|line| BackupKey::from_line(line).expect("key").public_key())
+        .collect();
+    assert_eq!(kept, [earlier.public_key(), next.clone()]);
+
+    // Linking a rebuilt Hub from this computer, which holds another key than the one the site
+    // names, leaves the site's as it is
+    assert!(!site.ensure_backup_key(&mut state).expect("backup key"));
+    assert_eq!(state.backup_key, Some(next));
+    assert!(!site.holds_backup_key(&state).expect("read"));
+}

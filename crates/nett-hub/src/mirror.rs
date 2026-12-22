@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use nett_node::fetch::{FetchError, ProgramFile};
 use nett_trust::release::{
-    Digests, MAX_PROGRAM_BYTES, Manifest, Program, ProgramDigest, ReleaseError, ReleaseKeys,
-    Version, verify_program_digests,
+    Digests, MAX_MINISIG2_BYTES, MAX_PROGRAM_BYTES, Manifest, Program, ProgramDigest, ReleaseError,
+    ReleaseKeys, SignatureKind, Version, verify_minisig_ahead, verify_minisig2, verify_program,
 };
 
 /// The directory under the Hub's data directory.
@@ -24,6 +24,8 @@ const READ_CHUNK: usize = 64 * 1024;
 pub struct Held {
     pub path: PathBuf,
     pub size: u64,
+    /// Its verified SLH-DSA signature, sent to nodes with it.
+    pub minisig2: Arc<str>,
     /// The manifest's SHA-256 it was verified against.
     sha256: String,
 }
@@ -33,17 +35,18 @@ pub struct Held {
 struct Current {
     version: Option<Version>,
     programs: HashMap<String, Held>,
-    /// Programs that match the manifest but whose signature does not hold for the Hub's keys, by
-    /// target and SHA-256: fetching them again gives the same bytes.
-    refused: HashMap<String, String>,
+    /// Programs one of whose signatures does not hold for the Hub's keys, by target. With the
+    /// SHA-256 when it is the manifest's own signature, which holds for these bytes nowhere; the
+    /// other lies beside the program and is fetched again with the next manifest.
+    refused: HashMap<String, Option<String>>,
 }
 
 /// Why a program is not held.
 enum NotHeld {
     /// Not fetched, or the bytes differ from the manifest: fetched again later.
     Unavailable(String),
-    /// The bytes the manifest names, with a signature that does not hold.
-    Refused(String),
+    /// A signature of the program the manifest names does not hold.
+    Refused { kind: SignatureKind, reason: String },
 }
 
 pub struct Mirror {
@@ -78,8 +81,8 @@ impl Mirror {
         current.programs.get(target).cloned()
     }
 
-    /// Whether the program of `version` for `target` matches its manifest but its signature does
-    /// not hold for the Hub's keys: the Hub cannot run it.
+    /// Whether the program of `version` for `target` matches its manifest but one of its
+    /// signatures does not hold for the Hub's keys: the Hub cannot run it.
     pub fn refused(&self, version: &str, target: &str) -> bool {
         let current = self.current();
         current.version.is_some_and(|v| v.to_string() == version)
@@ -103,6 +106,7 @@ impl Mirror {
         let mut programs = HashMap::new();
         let mut refused = HashMap::new();
         let mut missing = Vec::new();
+        let mut keep: Vec<PathBuf> = Vec::new();
         for (target, program) in &manifest.programs {
             if same
                 && let Some(held) = before.programs.get(target)
@@ -111,8 +115,11 @@ impl Mirror {
                 programs.insert(target.clone(), held.clone());
                 continue;
             }
-            if same && before.refused.get(target) == Some(&program.sha256) {
-                refused.insert(target.clone(), program.sha256.clone());
+            if same
+                && let Some(Some(sha256)) = before.refused.get(target)
+                && *sha256 == program.sha256
+            {
+                refused.insert(target.clone(), Some(sha256.clone()));
                 continue;
             }
             match self.hold(version, target, program).await {
@@ -120,17 +127,24 @@ impl Mirror {
                     tracing::info!(%version, %target, bytes = held.size, "holding the program of the release");
                     programs.insert(target.clone(), held);
                 }
-                Err(NotHeld::Refused(reason)) => {
+                Err(NotHeld::Refused { kind, reason }) => {
                     tracing::warn!(%version, %target, %reason, "the program of the release does not verify; the Hub does not serve it");
-                    refused.insert(target.clone(), program.sha256.clone());
+                    let lasting = kind == SignatureKind::Ed25519;
+                    refused.insert(target.clone(), lasting.then(|| program.sha256.clone()));
                 }
                 Err(NotHeld::Unavailable(reason)) => {
                     tracing::warn!(%version, %target, %reason, "fetching the program of the release");
                     missing.push(format!("{target}: {reason}"));
+                    // It may lie there already and lack only its signature
+                    keep.push(self.path(version, target));
                 }
             }
         }
-        let keep: Vec<PathBuf> = programs.values().map(|h| h.path.clone()).collect();
+        keep.extend(
+            programs
+                .values()
+                .flat_map(|h| [h.path.clone(), minisig2_path(&h.path)]),
+        );
         *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(Current {
             version: Some(version),
             programs,
@@ -141,6 +155,10 @@ impl Mirror {
         missing
     }
 
+    fn path(&self, version: Version, target: &str) -> PathBuf {
+        self.dir.join(format!("nett-{version}-{target}"))
+    }
+
     /// The verified program of `version` for `target`, from disk or from its URL.
     async fn hold(
         &self,
@@ -148,48 +166,118 @@ impl Mirror {
         target: &str,
         program: &Program,
     ) -> Result<Held, NotHeld> {
-        let path = self.dir.join(format!("nett-{version}-{target}"));
-        let held = |path: PathBuf, size: u64| Held {
-            path,
+        let path = self.path(version, target);
+        let beside = minisig2_path(&path);
+        let held = |size: u64, minisig2: String| Held {
+            path: path.clone(),
             size,
+            minisig2: minisig2.into(),
             sha256: program.sha256.clone(),
         };
-        let verify = |digests: &Digests| match verify_program_digests(
-            &self.keys, version, target, program, digests,
-        ) {
-            Ok(()) => Ok(()),
-            Err(e @ ReleaseError::Digest) => Err(NotHeld::Unavailable(e.to_string())),
-            Err(e) => Err(NotHeld::Refused(e.to_string())),
+        let verify = |digests: &Digests, minisig2: &str| {
+            verify_program(&self.keys, version, target, program, minisig2, digests)
         };
+        let fetch_minisig2 = async || {
+            nett_node::fetch::minisig2_from_url(program)
+                .await
+                .map_err(unavailable)
+        };
+
         if let Some(on_disk) = digest_file(&path).await.map_err(NotHeld::Unavailable)? {
-            let verified = verify(&on_disk.digests);
-            if verified.is_ok() {
-                return Ok(held(path, on_disk.size));
+            // Without its signature when a release that knew one kind mirrored it. One on disk that
+            // does not hold is fetched again, once
+            let mut kept = read_minisig2(&beside).await;
+            loop {
+                let (minisig2, fetched) = match kept.take() {
+                    Some(minisig2) => (minisig2, false),
+                    None => (fetch_minisig2().await?, true),
+                };
+                match verify(&on_disk.digests, &minisig2) {
+                    Ok(()) => {
+                        if fetched {
+                            write_minisig2(&beside, &minisig2).await?;
+                        }
+                        return Ok(held(on_disk.size, minisig2));
+                    }
+                    // Fetching the program gives other bytes
+                    Err(ReleaseError::Digest) => break,
+                    Err(e) if e.signature() == Some(SignatureKind::SlhDsa) && !fetched => {}
+                    Err(e) => {
+                        tokio::fs::remove_file(&path).await.ok();
+                        return Err(not_verified(&e));
+                    }
+                }
             }
             tokio::fs::remove_file(&path).await.ok();
-            if let Err(refused @ NotHeld::Refused(_)) = verified {
-                return Err(refused);
-            }
         }
+
+        // The signatures first, the manifest's as far as it can be checked: a program without both
+        // would be fetched for nothing
+        verify_minisig_ahead(&self.keys, version, target, program).map_err(|e| not_verified(&e))?;
+        let minisig2 = fetch_minisig2().await?;
+        verify_minisig2(&self.keys, version, target, program, &minisig2)
+            .map_err(|e| not_verified(&e))?;
         let part = self.dir.join(format!("nett-{version}-{target}.part"));
         let mut file = ProgramFile::create(&part).map_err(NotHeld::Unavailable)?;
         let fetched = nett_node::fetch::from_url(&program.url, &mut file).await;
         let size = file.len();
         let verified = fetched
-            .map_err(|e| match e {
-                FetchError::Unavailable(r) | FetchError::Refused(r) => NotHeld::Unavailable(r),
-            })
+            .map_err(unavailable)
             .and_then(|()| file.finish().map_err(NotHeld::Unavailable))
-            .and_then(|digests| verify(&digests));
+            .and_then(|digests| verify(&digests, &minisig2).map_err(|e| not_verified(&e)));
         if let Err(e) = verified {
             tokio::fs::remove_file(&part).await.ok();
             return Err(e);
         }
+        write_minisig2(&beside, &minisig2).await?;
         tokio::fs::rename(&part, &path)
             .await
             .map_err(|e| NotHeld::Unavailable(format!("renaming {}: {e}", part.display())))?;
-        Ok(held(path, size))
+        Ok(held(size, minisig2))
     }
+}
+
+fn not_verified(e: &ReleaseError) -> NotHeld {
+    let reason = e.to_string();
+    match e.signature() {
+        Some(kind) => NotHeld::Refused { kind, reason },
+        None => NotHeld::Unavailable(reason),
+    }
+}
+
+fn unavailable(e: FetchError) -> NotHeld {
+    match e {
+        FetchError::Unavailable(reason) | FetchError::Refused(reason) => {
+            NotHeld::Unavailable(reason)
+        }
+    }
+}
+
+/// Where the SLH-DSA signature of the program at `path` is kept.
+fn minisig2_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".minisig2");
+    PathBuf::from(name)
+}
+
+/// The signature kept at `path`; `None` when there is none that can be read.
+async fn read_minisig2(path: &Path) -> Option<String> {
+    let path = path.to_path_buf();
+    let bytes = tokio::task::spawn_blocking(move || {
+        nett_core::file::read_bounded(&path, MAX_MINISIG2_BYTES as u64)
+    })
+    .await
+    .ok()?
+    .ok()??;
+    String::from_utf8(bytes).ok()
+}
+
+async fn write_minisig2(path: &Path, text: &str) -> Result<(), NotHeld> {
+    let (path, text) = (path.to_path_buf(), text.to_owned());
+    tokio::task::spawn_blocking(move || nett_core::file::write_private(&path, text.as_bytes()))
+        .await
+        .map_err(|e| NotHeld::Unavailable(e.to_string()))?
+        .map_err(|e| NotHeld::Unavailable(e.to_string()))
 }
 
 struct FileDigests {
@@ -272,7 +360,7 @@ mod tests {
             .tempdir()
             .expect("temp dir");
         let pair = ReleaseKeyPair::generate().expect("key");
-        let keys = ReleaseKeys::parse(&pair.public_key()).expect("keys");
+        let keys = ReleaseKeys::parse(&pair.public_keys()).expect("keys");
         let mirror = Mirror::new(tmp.path(), keys);
         (tmp, pair, mirror)
     }
@@ -282,21 +370,29 @@ mod tests {
         Manifest::parse(&pair.manifest(version, TARGET, NOWHERE, program)).expect("manifest")
     }
 
+    /// Puts the program and its `.minisig2`, signed by `pair`, where the mirror keeps them.
+    fn keep(dir: &Path, pair: &ReleaseKeyPair, version: &str, program: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("dir");
+        let path = dir.join(format!("nett-{version}-{TARGET}"));
+        std::fs::write(&path, program).expect("write");
+        let signed = pair.sign_program(version.parse().expect("version"), TARGET, program);
+        std::fs::write(minisig2_path(&path), signed.minisig2).expect("write");
+        path
+    }
+
     /// A program on disk is served only when it verifies against the manifest; one that does not is
     /// deleted and, with its URL unreachable, reported as not held, to be fetched again later
     #[tokio::test]
     async fn only_verified_programs_are_served() {
         let (tmp, pair, mirror) = setup();
         let dir = tmp.path().join(DIR);
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join(format!("nett-0.2.0-{TARGET}"));
-        std::fs::write(&path, b"tampered").expect("write");
+        let path = keep(&dir, &pair, "0.2.0", b"tampered");
         let missing = mirror.update(&manifest(&pair, "0.2.0", b"program")).await;
         assert_eq!(missing.len(), 1, "{missing:?}");
         assert!(!path.exists(), "a program that does not verify is deleted");
         assert_eq!(mirror.get("0.2.0", TARGET), None);
 
-        std::fs::write(&path, b"program").expect("write");
+        keep(&dir, &pair, "0.2.0", b"program");
         assert!(
             mirror
                 .update(&manifest(&pair, "0.2.0", b"program"))
@@ -305,6 +401,10 @@ mod tests {
         );
         let held = mirror.get("0.2.0", TARGET).expect("held");
         assert_eq!((held.path.as_path(), held.size), (path.as_path(), 7));
+        assert_eq!(
+            *held.minisig2,
+            *std::fs::read_to_string(minisig2_path(&path)).expect("signature")
+        );
         // Only by its exact version and target
         assert_eq!(mirror.get("0.2.1", TARGET), None);
         assert_eq!(mirror.get("0.2.0", "aarch64-apple-darwin"), None);
@@ -312,8 +412,35 @@ mod tests {
         // A newer release replaces it: the older program is deleted, the newer one not held yet
         let missing = mirror.update(&manifest(&pair, "0.3.0", b"newer")).await;
         assert_eq!(missing.len(), 1, "{missing:?}");
-        assert!(!path.exists());
+        assert!(!path.exists() && !minisig2_path(&path).exists());
         assert_eq!(mirror.get("0.2.0", TARGET), None);
+    }
+
+    /// The program the manifest names, without an SLH-DSA signature that holds, is not served. The
+    /// signature is missing beside one a release that knew one kind mirrored; one that does not
+    /// hold on disk is fetched again. Both wait for the website here, and the program stays: only
+    /// the signature is fetched.
+    #[tokio::test]
+    async fn a_program_without_its_second_signature_is_not_served() {
+        let (tmp, pair, mirror) = setup();
+        let dir = tmp.path().join(DIR);
+        let manifest = manifest(&pair, "0.2.0", b"program");
+        let path = keep(&dir, &pair, "0.2.0", b"program");
+        std::fs::remove_file(minisig2_path(&path)).expect("remove");
+        assert_eq!(mirror.update(&manifest).await.len(), 1);
+        assert_eq!(mirror.get("0.2.0", TARGET), None);
+        assert_eq!(std::fs::read(&path).expect("kept"), b"program");
+
+        let stranger = ReleaseKeyPair::generate().expect("key");
+        keep(&dir, &stranger, "0.2.0", b"program");
+        assert_eq!(mirror.update(&manifest).await.len(), 1);
+        assert_eq!(mirror.get("0.2.0", TARGET), None);
+        assert!(!mirror.refused("0.2.0", TARGET));
+        assert_eq!(std::fs::read(&path).expect("kept"), b"program");
+
+        keep(&dir, &pair, "0.2.0", b"program");
+        assert!(mirror.update(&manifest).await.is_empty());
+        assert!(mirror.get("0.2.0", TARGET).is_some());
     }
 
     /// A program signed by a key the Hub does not trust is not served, even with the right SHA-256
@@ -321,9 +448,7 @@ mod tests {
     async fn a_program_signed_by_another_key_is_not_served() {
         let (tmp, _pair, mirror) = setup();
         let other = ReleaseKeyPair::generate().expect("key");
-        let dir = tmp.path().join(DIR);
-        std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::write(dir.join(format!("nett-0.2.0-{TARGET}")), b"program").expect("write");
+        keep(&tmp.path().join(DIR), &other, "0.2.0", b"program");
         // Not fetched again: the same bytes would not verify either
         let manifest = manifest(&other, "0.2.0", b"program");
         for _ in 0..2 {

@@ -42,6 +42,8 @@ lexopt = { version = "0.3.2", default-features = false }
 prost = { version = "0.14.4", default-features = false, features = ["std", "derive"] }
 prost-types = { version = "0.14.4", default-features = false, features = ["std"] }
 libc = { version = "0.2.191", default-features = false }
+# SLH-DSA-SHA2-128s, the post-quantum one of the two release signatures (ADR 0040)
+slh-dsa = { version = "0.2.0", default-features = false }
 # QR code of a device's WireGuard configuration, printed by `nett site device add`
 qrcodegen = { version = "1.8.0", default-features = false }
 # The live views `nett top` and `nett site top` (design/top.md section 8): raw input, resizing
@@ -86,6 +88,20 @@ dbg_macro = "deny"
 # nett_core::output instead
 print_stdout = "deny"
 print_stderr = "deny"
+
+# An SLH-DSA signature hashes about two million times: seconds in an unoptimized build, and the tests
+# sign programs. Its generic code is compiled in nett-trust, so that is optimized too
+[profile.dev.package]
+nett-trust.opt-level = 1
+slh-dsa.opt-level = 1
+sha2.opt-level = 1
+digest.opt-level = 1
+block-buffer.opt-level = 1
+hybrid-array.opt-level = 1
+crypto-common.opt-level = 1
+typenum.opt-level = 1
+# Asked before every block which SHA-256 instructions the CPU has
+cpufeatures.opt-level = 1
 
 [profile.release]
 lto = "fat"

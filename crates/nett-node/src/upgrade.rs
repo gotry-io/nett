@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nett_trust::release::{
-    Manifest, Program, ReleaseError, ReleaseKeys, Version, verify_program_digests,
+    Manifest, Program, ReleaseError, ReleaseKeys, SignatureKind, Signatures, Version,
+    verify_minisig_ahead, verify_minisig2, verify_program,
 };
 
 use crate::fetch::{FetchBackoff, FetchError, HubLink, ProgramFile};
@@ -164,9 +165,9 @@ impl Upgrader {
         progress: &tokio::sync::watch::Sender<Progress>,
     ) -> Result<(), String> {
         let mut retry = FetchBackoff::default();
-        loop {
+        let signatures = loop {
             match self.fetch(version, program, link).await {
-                Fetched::Verified => break,
+                Fetched::Verified(signatures) => break signatures,
                 Fetched::Unavailable(reason) => {
                     let wait = retry.next_delay();
                     let reason = format!(
@@ -179,19 +180,18 @@ impl Upgrader {
                 }
                 Fetched::Rejected(reason) => return Err(self.failed(version, reason)),
             }
-        }
+        };
         // From here the upgrade finishes even when a newer release arrives: the install runs on its
         // own thread and replaces files
         progress.send_replace(Progress::Installing);
         let this = self.clone_paths();
         let current = self.current;
-        let minisig = program.minisig.clone();
         let installed = match self.install.clone() {
             Install::Replace { .. } => {
                 tokio::task::spawn_blocking(move || this.install(version, current))
             }
             Install::Stage(staged) => {
-                tokio::task::spawn_blocking(move || staged.place(version, &minisig))
+                tokio::task::spawn_blocking(move || staged.place(version, &signatures))
             }
         };
         installed
@@ -210,6 +210,9 @@ impl Upgrader {
     /// Fetches the program into `nett.new` next to the installed one, from the Hub and then from its
     /// URL, until one source delivers a program that verifies.
     async fn fetch(&self, version: Version, program: &Program, link: Option<&HubLink>) -> Fetched {
+        if let Err(e) = verify_minisig_ahead(&self.keys, version, &self.target, program) {
+            return Fetched::Rejected(e.to_string());
+        }
         let path = self.program.with_file_name("nett.new");
         let mut unavailable = Vec::new();
         let mut rejected = Vec::new();
@@ -230,12 +233,15 @@ impl Upgrader {
                     crate::fetch::from_hub(link, &version.to_string(), &self.target, &mut file)
                         .await
                 }
-                None => crate::fetch::from_url(&program.url, &mut file).await,
+                None => self
+                    .fetch_from_website(version, program, &mut file)
+                    .await
+                    .map(Some),
             };
             let received = file.len();
-            let digests = match fetched.map(|()| file.finish()) {
-                Ok(Ok(digests)) => digests,
-                Ok(Err(e)) => {
+            let (minisig2, digests) = match fetched.map(|minisig2| (minisig2, file.finish())) {
+                Ok((minisig2, Ok(digests))) => (minisig2, digests),
+                Ok((_, Err(e))) => {
                     unavailable.push(e);
                     continue;
                 }
@@ -254,10 +260,35 @@ impl Upgrader {
                     continue;
                 }
             };
-            match verify_program_digests(&self.keys, version, &self.target, program, &digests) {
+            // From a Hub that knows one kind of signature the program comes without the other
+            let minisig2 = match minisig2 {
+                Some(minisig2) => minisig2,
+                None => match crate::fetch::minisig2_from_url(program).await {
+                    Ok(minisig2) => minisig2,
+                    Err(FetchError::Unavailable(e)) => {
+                        unavailable.push(e);
+                        continue;
+                    }
+                    Err(FetchError::Refused(e)) => {
+                        rejected.push(e);
+                        continue;
+                    }
+                },
+            };
+            match verify_program(
+                &self.keys,
+                version,
+                &self.target,
+                program,
+                &minisig2,
+                &digests,
+            ) {
                 Ok(()) => {
                     tracing::info!(%version, from = source, "fetched and verified the new version");
-                    return Fetched::Verified;
+                    return Fetched::Verified(Signatures {
+                        minisig: program.minisig.clone(),
+                        minisig2,
+                    });
                 }
                 Err(ReleaseError::Digest) => {
                     rejected.push(format!(
@@ -265,8 +296,12 @@ impl Upgrader {
                         ReleaseError::Digest
                     ));
                 }
+                // Each source delivers this signature itself: the other one's may hold
+                Err(e) if e.signature() == Some(SignatureKind::SlhDsa) => {
+                    rejected.push(format!("the program from {source}: {e}"));
+                }
                 // These are the bytes the manifest names, and every source delivers the same:
-                // their signature does not hold anywhere
+                // the manifest's signature does not hold for them anywhere
                 Err(e) => {
                     std::fs::remove_file(&path).ok();
                     return Fetched::Rejected(format!("the program from {source}: {e}"));
@@ -280,6 +315,21 @@ impl Upgrader {
             unavailable.extend(rejected);
             Fetched::Unavailable(unavailable.join("; "))
         }
+    }
+
+    /// Fetches the program from its URL, after its SLH-DSA signature beside it: without one that
+    /// holds, only the signature is fetched at every try, not the program.
+    async fn fetch_from_website(
+        &self,
+        version: Version,
+        program: &Program,
+        file: &mut ProgramFile,
+    ) -> Result<String, FetchError> {
+        let minisig2 = crate::fetch::minisig2_from_url(program).await?;
+        verify_minisig2(&self.keys, version, &self.target, program, &minisig2)
+            .map_err(|e| FetchError::Unavailable(format!("{}: {e}", program.minisig2_url())))?;
+        crate::fetch::from_url(&program.url, file).await?;
+        Ok(minisig2)
     }
 
     /// The paths, for the blocking part.
@@ -408,8 +458,8 @@ pub enum Progress {
 /// What fetching the program of a release came to.
 #[derive(Debug, PartialEq, Eq)]
 enum Fetched {
-    /// `nett.new` holds the verified program.
-    Verified,
+    /// `nett.new` holds the program these signatures were verified for.
+    Verified(Signatures),
     /// No source delivered it; it is fetched again later.
     Unavailable(String),
     /// Every source delivered something that is not this release's program.
@@ -528,11 +578,21 @@ mod tests {
 
     /// A release key and a manifest for `version` whose program is `bytes`.
     fn release(version: &str, target: &str, bytes: &[u8]) -> (ReleaseKeys, Vec<u8>) {
+        let (keys, manifest, _) = signed_release(version, target, bytes);
+        (keys, manifest)
+    }
+
+    /// [`release`] with the program's `.minisig2`.
+    fn signed_release(version: &str, target: &str, bytes: &[u8]) -> (ReleaseKeys, Vec<u8>, String) {
         let pair = nett_trust::signing::ReleaseKeyPair::generate().expect("key");
-        let keys = ReleaseKeys::parse(&pair.public_key()).expect("keys");
+        let keys = ReleaseKeys::parse(&pair.public_keys()).expect("keys");
         let version: Version = version.parse().expect("version");
         let url = format!("https://nett.example.com/dl/nett-{version}-{target}");
-        (keys, pair.manifest(version, target, &url, bytes))
+        (
+            keys,
+            pair.manifest(version, target, &url, bytes),
+            pair.sign_program(version, target, bytes).minisig2,
+        )
     }
 
     fn upgrader(dir: &Path, keys: ReleaseKeys, healthy: bool) -> (Upgrader, Arc<FakeServices>) {
@@ -661,9 +721,17 @@ mod tests {
         }
     }
 
-    /// Answers the next fetch on `link` with `bytes`, as a session passes the Hub's parts on.
-    async fn serve(link: &HubLink, bytes: &[u8]) {
+    /// Answers the next fetch on `link` with `bytes` and their `.minisig2`, as a session passes the
+    /// Hub's parts on; without one, as from a Hub on a release that knows one kind of signature.
+    async fn serve(link: &HubLink, bytes: &[u8], minisig2: Option<&str>) {
         let request = link.pending.lock().await.recv().await.expect("request");
+        if let Some(minisig2) = minisig2 {
+            request
+                .parts
+                .send(crate::fetch::Part::Signature(minisig2.to_owned()))
+                .await
+                .expect("send");
+        }
         request
             .parts
             .send(crate::fetch::Part::Data {
@@ -679,18 +747,53 @@ mod tests {
     #[tokio::test]
     async fn the_program_from_the_hub_is_verified_and_installed() {
         let (_dir_tmp, dir) = temp("hub");
-        let (keys, manifest) = release("0.2.0", "x86_64-unknown-linux-musl", b"new program");
+        let (keys, manifest, minisig2) =
+            signed_release("0.2.0", "x86_64-unknown-linux-musl", b"new program");
         let (up, _) = upgrader(&dir, keys, true);
         let (version, program) = entry(&manifest);
         let link = HubLink::new();
         let (progress, _) = tokio::sync::watch::channel(Progress::default());
         let (installed, ()) = tokio::join!(
             up.upgrade(version, &program, Some(&link), &progress),
-            serve(&link, b"new program")
+            serve(&link, b"new program", Some(&minisig2))
         );
         installed.expect("installed");
         assert_eq!(std::fs::read(&up.program).expect("program"), b"new program");
         assert!(read_marker(&up.dir).is_some());
+    }
+
+    /// The SLH-DSA signature comes from the source of the program. Without one that holds nothing
+    /// is installed, and the version is not marked failed while another source may still have it.
+    #[tokio::test(start_paused = true)]
+    async fn a_program_without_its_second_signature_is_not_installed() {
+        let (_dir_tmp, dir) = temp("second");
+        let (keys, manifest, _) =
+            signed_release("0.2.0", "x86_64-unknown-linux-musl", b"new program");
+        let (_, _, foreign) = signed_release("0.2.0", "x86_64-unknown-linux-musl", b"new program");
+        let (up, _services) = upgrader(&dir, keys, true);
+        let (version, mut program) = entry(&manifest);
+        // Nothing listens there: the website is unreachable
+        program.url = "https://127.0.0.1:9/nett".into();
+        let link = HubLink::new();
+        let (progress, mut waiting) = tokio::sync::watch::channel(Progress::default());
+        let upgrade = up.upgrade(version, &program, Some(&link), &progress);
+        tokio::pin!(upgrade);
+        for (minisig2, said) in [
+            (None, "127.0.0.1:9"),
+            (Some(foreign.as_str()), "the SLH-DSA release signature"),
+        ] {
+            let hub = async {
+                serve(&link, b"new program", minisig2).await;
+                waiting.changed().await.expect("waiting");
+                reason(&waiting.borrow_and_update())
+            };
+            tokio::select! {
+                done = &mut upgrade => panic!("the upgrade ended: {done:?}"),
+                reason = hub => assert!(reason.contains(said), "{reason}"),
+            }
+        }
+        assert_eq!(std::fs::read(&up.program).expect("program"), b"old program");
+        assert!(crate::upgrade_state::last_failure(&up.dir).is_none());
     }
 
     /// An unavailable program is retried after one minute, then twice as long up to an hour.
@@ -714,7 +817,7 @@ mod tests {
         for attempt in 0..expected.len() {
             let hub = async {
                 if attempt == 0 {
-                    serve(&link, b"tampered").await;
+                    serve(&link, b"tampered", Some("")).await;
                 }
                 waiting.changed().await.expect("waiting");
                 seen.push(reason(&waiting.borrow_and_update()));
@@ -741,7 +844,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_transfer_from_the_hub_that_breaks_off_is_fetched_from_the_hub_again() {
         let (_dir_tmp, dir) = temp("cut");
-        let (keys, manifest) = release("0.2.0", "x86_64-unknown-linux-musl", b"new program");
+        let (keys, manifest, minisig2) =
+            signed_release("0.2.0", "x86_64-unknown-linux-musl", b"new program");
         let (up, _) = upgrader(&dir, keys, true);
         let (version, mut program) = entry(&manifest);
         // A URL the upgrade must not use: it would fail and say so
@@ -775,32 +879,60 @@ mod tests {
             !reason.contains("127.0.0.1:9"),
             "the website was not tried: {reason}"
         );
-        let (installed, ()) = tokio::join!(upgrade, serve(&link, b"new program"));
+        let (installed, ()) = tokio::join!(upgrade, serve(&link, b"new program", Some(&minisig2)));
         installed.expect("installed");
         assert_eq!(std::fs::read(&up.program).expect("program"), b"new program");
     }
 
-    /// A program that matches the manifest but whose signature does not hold is the same from every
-    /// source: the version is marked failed at once, without waiting for the website
+    /// The manifest's signature belongs to the program every source delivers, so a version it does
+    /// not hold for is marked failed at once: by an unknown key before anything is fetched, for
+    /// another program once the Hub delivered this one, without waiting for the website
     #[tokio::test(start_paused = true)]
     async fn a_program_whose_signature_does_not_hold_is_marked_failed() {
-        let (_dir_tmp, dir) = temp("untrusted");
-        let (_, manifest) = release("0.2.0", "x86_64-unknown-linux-musl", b"new program");
-        let (other, _) = release("0.2.0", "x86_64-unknown-linux-musl", b"x");
-        let (up, _) = upgrader(&dir, other, true);
-        let (version, mut program) = entry(&manifest);
-        program.url = "https://127.0.0.1:9/nett".into();
-        let link = HubLink::new();
-        let (progress, _) = tokio::sync::watch::channel(Progress::default());
-        let (result, ()) = tokio::join!(
-            up.upgrade(version, &program, Some(&link), &progress),
-            serve(&link, b"new program")
+        const TARGET: &str = "x86_64-unknown-linux-musl";
+        let version: Version = "0.2.0".parse().expect("version");
+        let (pair, stranger) = (
+            nett_trust::signing::ReleaseKeyPair::generate().expect("key"),
+            nett_trust::signing::ReleaseKeyPair::generate().expect("key"),
         );
-        let reason = result.expect_err("refused");
-        assert!(reason.contains("does not trust"), "{reason}");
-        assert!(failure(&up.dir, "0.2.0".parse().expect("version")).is_some());
-        assert_eq!(std::fs::read(&up.program).expect("program"), b"old program");
-        assert!(!dir.join("nett.new").exists());
+        let good = pair.sign_program(version, TARGET, b"new program");
+        for (what, minisig, fetched, said) in [
+            (
+                "untrusted",
+                stranger.sign_program(version, TARGET, b"new program"),
+                false,
+                "does not trust",
+            ),
+            (
+                "another-program",
+                pair.sign_program(version, TARGET, b"another program"),
+                true,
+                "the Ed25519 release signature",
+            ),
+        ] {
+            let (_dir_tmp, dir) = temp(what);
+            let keys = ReleaseKeys::parse(&pair.public_keys()).expect("keys");
+            let (up, _) = upgrader(&dir, keys, true);
+            let url = "https://127.0.0.1:9/nett";
+            let (_, mut program) = entry(&pair.manifest(version, TARGET, url, b"new program"));
+            program.minisig = minisig.minisig;
+            let link = HubLink::new();
+            let (progress, _) = tokio::sync::watch::channel(Progress::default());
+            let upgrade = up.upgrade(version, &program, Some(&link), &progress);
+            let result = if fetched {
+                let hub = serve(&link, b"new program", Some(&good.minisig2));
+                tokio::join!(upgrade, hub).0
+            } else {
+                tokio::time::timeout(Duration::from_secs(1), upgrade)
+                    .await
+                    .expect("refused without asking a source")
+            };
+            let reason = result.expect_err("refused");
+            assert!(reason.contains(said), "{reason}");
+            assert!(failure(&up.dir, version).is_some());
+            assert_eq!(std::fs::read(&up.program).expect("program"), b"old program");
+            assert!(!dir.join("nett.new").exists());
+        }
     }
 
     /// A new version that keeps exiting before it settles, its mesh included, goes back to the

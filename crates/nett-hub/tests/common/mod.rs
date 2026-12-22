@@ -112,7 +112,27 @@ pub fn release_key() -> &'static nett_trust::signing::ReleaseKeyPair {
 }
 
 pub fn release_keys() -> nett_trust::release::ReleaseKeys {
-    nett_trust::release::ReleaseKeys::parse(&release_key().public_key()).expect("release keys")
+    nett_trust::release::ReleaseKeys::parse(&release_key().public_keys()).expect("release keys")
+}
+
+/// Puts a program signed by [`release_key`], with its `.minisig2`, where the mirror of the Hub at
+/// `data` keeps it, as after a restart of the Hub: checked again, not fetched. Returns the
+/// signature.
+pub fn mirrored(
+    data: &Path,
+    version: nett_trust::release::Version,
+    target: &str,
+    program: &[u8],
+) -> String {
+    let releases = data.join(nett_hub::mirror::DIR);
+    std::fs::create_dir_all(&releases).expect("releases");
+    let name = format!("nett-{version}-{target}");
+    std::fs::write(releases.join(&name), program).expect("program");
+    let minisig2 = release_key()
+        .sign_program(version, target, program)
+        .minisig2;
+    std::fs::write(releases.join(format!("{name}.minisig2")), &minisig2).expect("signature");
+    minisig2
 }
 
 /// An initialized Hub waiting to be linked (the random secret in the link code is `SECRET`).

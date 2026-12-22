@@ -663,6 +663,10 @@ impl Node {
                                 && request.target == part.target
                             {
                                 let done = part.offset + part.data.len() as u64 >= part.size;
+                                if !part.minisig2.is_empty() {
+                                    // A closed channel shows when the data is handed over
+                                    let _ = request.parts.send(crate::fetch::Part::Signature(part.minisig2)).await;
+                                }
                                 let handed = request.parts.send(crate::fetch::Part::Data {
                                     offset: part.offset,
                                     size: part.size,
@@ -1521,7 +1525,7 @@ mod apply_tests {
             desired: dir.join("desired.json"),
             mesh: Arc::new(NoMesh),
             upgrader: Some(Arc::new(Upgrader {
-                keys: nett_trust::release::ReleaseKeys::parse(&pair.public_key()).expect("keys"),
+                keys: nett_trust::release::ReleaseKeys::parse(&pair.public_keys()).expect("keys"),
                 target: target.into(),
                 current: "0.1.0".parse().expect("version"),
                 program: dir.join("nett"),

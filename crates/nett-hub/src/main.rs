@@ -201,7 +201,7 @@ async fn upgrade(hub: &hub::Hub, data: &Path, upgrade: hub::SelfUpgrade) -> anyh
         .context("copying the database before the upgrade")?;
     hub.db.close().await;
     staged
-        .place(upgrade.version, &upgrade.minisig)
+        .place(upgrade.version, &upgrade.signatures)
         .map_err(anyhow::Error::msg)?;
     tracing::info!(version = %upgrade.version, "Hub upgrading");
     let error = nett_node::launch::relaunch();
@@ -226,7 +226,7 @@ async fn restore(data: &Path, file: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("reading {}", file.display()))?
         .with_context(|| format!("{} does not exist", file.display()))?;
     if std::io::stdin().is_terminal() {
-        err!("Backup key (the nett-backup-… line in backup.key of the site directory): ");
+        err!("Backup key (the line in backup.key of the site directory): ");
         std::io::stderr().flush().ok();
     }
     let mut line = zeroize::Zeroizing::new(String::new());

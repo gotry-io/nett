@@ -1,0 +1,106 @@
+{
+  "v": 1,
+  "trust_anchors": {
+    "v": 1,
+    "version": 1,
+    "rp_id": "nett.invalid",
+    "origin": "https://nett.invalid",
+    "passkeys": [],
+    "recovery_key": {
+      "alg": "ES256",
+      "public_key": "BE5RxUDUOPGlyfBrnfBpAxtMR7zw_KDaA0EU56PKRibyZGo0bJ224t808-cVCWfQZsEiFqWiLHbEQ37B-_FZrZM"
+    }
+  },
+  "prefixes": {
+    "ipv4": "100.88.0.0/16",
+    "ipv6": "fd0d:b4d5:8d4b::/48"
+  },
+  "listen_port": 41820,
+  "next_host": 3,
+  "next_rule": 2,
+  "machines": {
+    "gateway": {
+      "node_id": "node_01MADYHE9XB9FENF867JACNMBZ",
+      "reachability": "public",
+      "ipv4": "198.51.100.7",
+      "enrollment": {
+        "public_key": "vJKdzn7Izz7ixJzfgYS4ea4sy-eCPATKufLfcE6qkOI",
+        "expires_at": 1797913849,
+        "policy": {
+          "version": 1,
+          "input": "sha256:09baf24cfc8352201366a7a3f206d2202b51dfbe21add882a73184a93fcdc3d1",
+          "signed": {
+            "payload": "eyJhcnRpZmFjdHMiOlt7ImFkZHJlc3NlcyI6eyJtZXNoIjp7ImlwdjQiOiIxMDAuODguMC4xIiwiaXB2NiI6ImZkMGQ6YjRkNTo4ZDRiOjoxIn19LCJlbnJvbGxtZW50X3B1YmxpY19rZXkiOiJ2Sktkem43SXp6N2l4SnpmZ1lTNGVhNHN5LWVDUEFUS3VmTGZjRTZxa09JIiwia2luZCI6Im5vZGVfcG9saWN5IiwibW9kdWxlcyI6WyJtZXNoIl0sIm5vZGVfaWQiOiJub2RlXzAxTUFEWUhFOVhCOUZFTkY4NjdKQUNOTUJaIiwicG9saWN5X3ZlcnNpb24iOjEsInJvbGVzIjpbXX1dLCJleHBpcmVzX2F0IjoiMjAyNy0wMS0yMVQwNDowMDo0OVoiLCJraW5kIjoiZW5yb2xsbWVudF9wb2xpY3kiLCJ2IjoxfQ",
+            "signature": {
+              "type": "recovery",
+              "signature": "sLhfY2POLl4tBNnHEJLZWSSpQodOPIjo3Q94J0qEkadVXJ0aIRxcajF3dCizCvMPVof_JZm3LXTZYZkqnrlZzw"
+            }
+          }
+        }
+      },
+      "mesh": {
+        "ipv4": "100.88.0.1",
+        "ipv6": "fd0d:b4d5:8d4b::1"
+      }
+    },
+    "laptop": {
+      "node_id": "node_01MADYHEA53G64NPRCBPYAWW3Z",
+      "reachability": "dial-only",
+      "enrollment": {
+        "public_key": "wAlDjVXi5TvBu667odTmPeyzRcXIqwVw0d44vGPthiM",
+        "expires_at": 1797913849,
+        "policy": {
+          "version": 1,
+          "input": "sha256:269c83666d1c4215df991ff4eba0693d344c5c86541d7763aca780875bb45adb",
+          "signed": {
+            "payload": "eyJhcnRpZmFjdHMiOlt7ImFkZHJlc3NlcyI6eyJtZXNoIjp7ImlwdjQiOiIxMDAuODguMC4yIiwiaXB2NiI6ImZkMGQ6YjRkNTo4ZDRiOjoyIn19LCJlbnJvbGxtZW50X3B1YmxpY19rZXkiOiJ3QWxEalZYaTVUdkJ1NjY3b2RUbVBleXpSY1hJcXdWdzBkNDR2R1B0aGlNIiwia2luZCI6Im5vZGVfcG9saWN5IiwibW9kdWxlcyI6WyJtZXNoIl0sIm5vZGVfaWQiOiJub2RlXzAxTUFEWUhFQTUzRzY0TlBSQ0JQWUFXVzNaIiwicG9saWN5X3ZlcnNpb24iOjEsInJvbGVzIjpbXX1dLCJleHBpcmVzX2F0IjoiMjAyNy0wMS0yMVQwNDowMDo0OVoiLCJraW5kIjoiZW5yb2xsbWVudF9wb2xpY3kiLCJ2IjoxfQ",
+            "signature": {
+              "type": "recovery",
+              "signature": "YKgT0CTyGaHxlEwsimFFPXsE4wufjlSvGRTGdayGZ1ULUVeyxr57RD6DYb5edaSuV7CXfani80ASsqk7LyZqmw"
+            }
+          }
+        }
+      },
+      "mesh": {
+        "ipv4": "100.88.0.2",
+        "ipv6": "fd0d:b4d5:8d4b::2"
+      }
+    }
+  },
+  "rules": {
+    "r1": {
+      "from": [
+        {
+          "node": "node_01MADYHEA53G64NPRCBPYAWW3Z",
+          "part": "mesh"
+        }
+      ],
+      "to": [
+        {
+          "node": "node_01MADYHE9XB9FENF867JACNMBZ",
+          "part": "mesh"
+        }
+      ],
+      "ports": [
+        {
+          "protocol": "tcp",
+          "first": 443,
+          "last": 443
+        }
+      ]
+    }
+  },
+  "revoked": [],
+  "access_rules": {
+    "version": 1,
+    "input": "sha256:74de3a24fe64bf3b3cfd413e8b589bbe7e907dbd22763a14cfb407f6ebce593a",
+    "signed": {
+      "payload": "eyJhcnRpZmFjdHMiOlt7ImtpbmQiOiJhY2Nlc3NfcnVsZV9zZXQiLCJydWxlcyI6W3siYWN0aW9uIjoiYWxsb3ciLCJmcm9tIjpbIjEwMC44OC4wLjIvMzIiLCJmZDBkOmI0ZDU6OGQ0Yjo6Mi8xMjgiXSwicG9ydHMiOlt7ImZpcnN0Ijo0NDMsImxhc3QiOjQ0MywicHJvdG9jb2wiOiJ0Y3AifV0sInRvIjpbIjEwMC44OC4wLjEvMzIiLCJmZDBkOmI0ZDU6OGQ0Yjo6MS8xMjgiXX1dLCJ2ZXJzaW9uIjoxfV0sImV4cGlyZXNfYXQiOiIyMDI3LTAxLTIxVDA0OjAwOjUwWiIsImtpbmQiOiJlbnJvbGxtZW50X3BvbGljeSIsInYiOjF9",
+      "signature": {
+        "type": "recovery",
+        "signature": "zY3p7SKH8nBz_giq2cmGWC9T3qqSLpZqEGzKdaCJDGM4ZlooGW34JqcMxS1RXD8yKy4lxWqXTjYSnoEicr0_8w"
+      }
+    }
+  },
+  "backup_key": "aht8z_oMaDCuaA-5JJlfEV0Ai9dnOOFUMnZZcFP0YTk"
+}

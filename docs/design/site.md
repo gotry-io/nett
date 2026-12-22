@@ -48,6 +48,7 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site status` | List all machines; with a Hub, adds each one's online status and the path between each pair of machines (hub.md section 3.4) |
 | `nett site top` | All machines and the links between them, live through the Hub: state, path, traffic rates, round-trip time and loss, every 2 seconds (top.md) |
 | `nett site link` | Link with the Hub (hub.md section 3.1) |
+| `nett site backup-key` | Replace the key the Hub's backups are sealed to (hub.md section 8.2) |
 | `nett site signer key` | On a computer that is to sign: create its signing key and print the line that adds it (section 3.1) |
 | `nett site signer add <name> [<key>]` | Add a signing computer, this one when no key is given; needs the recovery key (section 3.1) |
 | `nett site signer remove <name>` | Remove a signing computer; needs the recovery key (section 3.1) |
@@ -55,7 +56,7 @@ All site content is stored by the tool in the site directory (section 8), and th
 | `nett site signers` | List the signing computers |
 
 - Run only on a computer that signs the site, as an ordinary user, without `sudo`; the site directory defaults to `$XDG_CONFIG_HOME/nett` (`~/.config/nett` when unset), and `--dir` can place it elsewhere;
-- Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `alias`, `path`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`, `signer add`, `signer remove`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
+- Modifying commands (`add`, `set`, `relay`, `remove`, `edge`, `routes`, `serve`, `alias`, `path`, `device add`, `device remove`, `allow`, `rules remove`, `upgrade`, `signer add`, `signer remove`, `backup-key`) list the changes, confirm, sign and deliver according to section 7; when not on a terminal, `--yes` is required;
 - Viewing commands (`rules`, `status`, `aliases`, `paths`, `devices`, `signers`) output the full content with `--json`.
 
 ### 3.1 Signing computers
@@ -275,7 +276,7 @@ Next, for each machine:
 ```
 
 - When `init` creates the directory, its mode is set to `0700`. The mesh prefixes are fixed at creation and cannot be changed later: IPv4 is `100.88.0.0/16`, and IPv6 is a randomly generated ULA `/48` (mesh.md section 3);
-- The directory contains: the recovery key `recovery.pk8` (`0600`, read only when signing) on the computer that created the site, until the user moves it offline; this computer's signing key `signer.pk8` (`0600`, section 3.1) once it has one; with a Hub, `hub.json` (the Hub's address and this computer's token, `0600`); the site state `state.json`: the trust anchor list, mesh prefixes, the machines (node ID, name, reachability, address and port, public keys, Edge, routes, signed artifacts and versions), access rules (number, selectors, ports, note, plus the expanded signed rule set and version), revocations, assigned addresses, the relay key (32 random bytes, created with the first relay, from which the probe tokens and the obfuscation keys are derived, section 4.1), and the padding range of obfuscated UDP (design/obfuscation.md section 4); without a Hub there are also the generated desired states `nodes/<machine>/desired.json`;
+- The directory contains: the recovery key `recovery.pk8` (`0600`, read only when signing) on the computer that created the site, until the user moves it offline; this computer's signing key `signer.pk8` (`0600`, section 3.1) once it has one; with a Hub, `hub.json` (the Hub's address and this computer's token, `0600`) and, on the computer that linked the site or last replaced the key, `backup.key` (`0600`, hub.md section 8.2; `backup.key.previous` after a replacement); the site state `state.json`: the trust anchor list, mesh prefixes, the machines (node ID, name, reachability, address and port, public keys, Edge, routes, signed artifacts and versions), access rules (number, selectors, ports, note, plus the expanded signed rule set and version), revocations, assigned addresses, the relay key (32 random bytes, created with the first relay, from which the probe tokens and the obfuscation keys are derived, section 4.1), and the padding range of obfuscated UDP (design/obfuscation.md section 4); without a Hub there are also the generated desired states `nodes/<machine>/desired.json`;
 - Without a Hub the site state is whatever this directory holds; with one, the site state lives on the Hub and `state.json` is this computer's copy of the last site it pushed or fetched, with its revision and signature (hub.md section 4). The admission proofs of machines that enrolled through the Hub are recorded in it;
 - Backing up this directory is enough to restore this computer, and the recovery key gets a separate offline backup (local-signing.md section 3).
 

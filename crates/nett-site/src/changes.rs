@@ -22,6 +22,15 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
     {
         lines.push(format!("~ the Hub: upgrade to {v} approved"));
     }
+    if old.backup_key != new.backup_key {
+        lines.push(
+            match old.backup_key {
+                Some(_) => "~ the Hub: seals its backups to a new backup key",
+                None => "+ the Hub: makes backups, sealed to the site's backup key",
+            }
+            .to_owned(),
+        );
+    }
     for (name, m) in &new.machines {
         match old.machines.get(name) {
             None => lines.push(format!("+ {name} ({}), {}", reach(new, m), m.mesh.ipv4)),

@@ -154,6 +154,17 @@ pub fn link(dir: &Path, code: &str) -> anyhow::Result<()> {
         tls_fingerprint: code.tls_fingerprint,
         token: reply.token,
     };
+    if state
+        .backup_key
+        .as_ref()
+        .is_some_and(nett_trust::backup::BackupPublicKey::is_post_quantum)
+    {
+        require_backup_kind(
+            &hub,
+            "install the nett-hub of this command's release on its host, then link with a new \
+             code: `nett-hub reset`, then `nett-hub init`",
+        )?;
+    }
     hub.save(dir)?;
     // A newly linked Hub holds no site: this one is its first revision
     let key = site.key(&state.trust_anchors)?;
@@ -164,6 +175,13 @@ pub fn link(dir: &Path, code: &str) -> anyhow::Result<()> {
         state.machines.len(),
         rules_text(&state)
     );
+    if !site.holds_backup_key(&state)? {
+        outln!(
+            "The Hub's backups open with a key that is not in this directory: another computer \
+             that signs the site has it, or your offline copy. If it is lost, `nett site \
+             backup-key` replaces it."
+        );
+    }
     Ok(())
 }
 
@@ -385,6 +403,28 @@ pub fn fetch_updates(hub: &SiteHub) -> anyhow::Result<Updates> {
 
 pub(crate) fn fetch_status(hub: &SiteHub) -> anyhow::Result<StatusResponse> {
     request(&hub.target(), "GET", STATUS_PATH, Some(&hub.token), None)
+}
+
+/// Refuses when the Hub runs a release that cannot read a site with a post-quantum backup key, as
+/// those before 0.19 cannot (ADR 0040); `remedy` says what to do then.
+pub fn require_backup_kind(hub: &SiteHub, remedy: &str) -> anyhow::Result<()> {
+    use nett_trust::release::Version;
+    const SINCE: Version = Version {
+        major: 0,
+        minor: 19,
+        patch: 0,
+    };
+    let running = fetch_status(hub)
+        .context("reading the Hub's version; a change needs the Hub")?
+        .hub_version;
+    // A build of the sources before that release carries the version before it
+    let needed = SINCE.min(env!("CARGO_PKG_VERSION").parse()?);
+    ensure!(
+        running.parse::<Version>().is_ok_and(|v| v >= needed),
+        "the Hub runs nett-hub {running}, which cannot read a site with a post-quantum backup key; \
+         {remedy}"
+    );
+    Ok(())
 }
 
 /// The release the Hub holds, when the Hub or a machine runs an older one, and the command that
@@ -692,8 +732,17 @@ pub fn status(
         outln!("{}", serde_json::to_string_pretty(&reply)?);
         return Ok(());
     }
-    let backup = match (&reply.backup, state.backup_key) {
-        (Some(b), _) => backup_text(b, &reply.machines, Timestamp::now()),
+    let backup = match (&reply.backup, &state.backup_key) {
+        (Some(b), key) => {
+            let mut text = backup_text(b, &reply.machines, Timestamp::now());
+            if key.as_ref().is_some_and(|k| !k.is_post_quantum()) {
+                text.push_str(
+                    "; its key is X25519 alone, `nett site backup-key` replaces it with a \
+                     post-quantum one",
+                );
+            }
+            text
+        }
         (None, Some(_)) => "none yet: machines ask for it when they connect".to_owned(),
         (None, None) => "no backup key: the Hub makes backups after `nett site link`".to_owned(),
     };

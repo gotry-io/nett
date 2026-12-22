@@ -211,13 +211,16 @@ message ProgramFetch {
 }
 
 // Hub → node: the next part of a program, in order; offset is where data starts, data is at most
-// 48 KiB, size is the whole program's
+// 48 KiB, size is the whole program's. The first part carries the program's SLH-DSA signature and no
+// data
 message ProgramPart {
   string version = 1;
   string target = 2;
   uint64 offset = 3;
   uint64 size = 4;
   bytes data = 5;
+  // The text of its .minisig2 (design/release.md section 2), at most 16 KiB
+  string minisig2 = 6;
 }
 
 message Chunk {

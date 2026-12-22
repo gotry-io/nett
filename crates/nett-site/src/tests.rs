@@ -2956,3 +2956,17 @@ mod signing_computers {
         assert!(computer.key(&state.trust_anchors).is_err());
     }
 }
+
+/// The state of a linked site with two machines and a rule, as nett 0.18.0 wrote it, is read, and
+/// written back unchanged: signing computers and a Hub still on that release go on reading it.
+#[test]
+fn a_site_of_an_earlier_release_is_read_and_written_back_the_same() {
+    let written = include_str!("../tests/data/state-0.18.0.json");
+    let state = State::from_json(written.as_bytes()).expect("a site of 0.18.0");
+    let key = state.backup_key.as_ref().expect("a backup key");
+    assert!(!key.is_post_quantum());
+    assert_eq!(
+        serde_json::to_string_pretty(&state).expect("json").trim(),
+        written.trim()
+    );
+}

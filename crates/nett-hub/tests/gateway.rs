@@ -206,18 +206,13 @@ async fn release_manifests_reach_connected_nodes_and_their_answers_are_kept() {
     // A new release reaches a connected node once the user approved its upgrade (ADR 0027); this
     // one does not upgrade itself. Nothing serves its program, so the Hub does not hold it and
     // relays the manifest all the same
-    let manifest = serde_json::json!({
-        "version": "9.9.9",
-        "programs": { "x86_64-unknown-linux-musl": {
-            "url": "https://127.0.0.1:9/dl/nett-9.9.9-x86_64-unknown-linux-musl",
-            "sha256": "ab".repeat(32),
-            "minisig": include_str!("../../nett-trust/tests/data/SHA256SUMS.minisig"),
-        }}
-    });
-    let missing = hub
-        .take_release(manifest.to_string().into_bytes())
-        .await
-        .expect("manifest");
+    let manifest = common::release_key().manifest(
+        "9.9.9".parse().expect("version"),
+        "x86_64-unknown-linux-musl",
+        "https://127.0.0.1:9/dl/nett-9.9.9-x86_64-unknown-linux-musl",
+        b"program",
+    );
+    let missing = hub.take_release(manifest).await.expect("manifest");
     assert_eq!(missing.len(), 1, "{missing:?}");
     let answered = async || {
         hub.db
@@ -280,10 +275,8 @@ async fn nodes_fetch_the_program_of_a_release_from_the_hub() {
     let version: nett_trust::release::Version = "9.9.9".parse().expect("version");
     // Several parts, the last one shorter
     let program: Vec<u8> = (0..150_000u32).map(|i| (i % 253) as u8).collect();
-    // Already on disk, as after a restart of the Hub: checked again, not fetched
+    let minisig2 = common::mirrored(linked_tmp.path(), version, target, &program);
     let releases = linked_tmp.path().join(nett_hub::mirror::DIR);
-    std::fs::create_dir_all(&releases).expect("releases");
-    std::fs::write(releases.join(format!("nett-{version}-{target}")), &program).expect("program");
     std::fs::write(
         releases.join("nett-9.9.8-x86_64-unknown-linux-musl"),
         b"older",
@@ -316,10 +309,11 @@ async fn nodes_fetch_the_program_of_a_release_from_the_hub() {
 
     let path = dir.join("nett.new");
     let mut file = nett_node::fetch::ProgramFile::create(&path).expect("file");
-    nett_node::fetch::from_hub(&link, "9.9.9", target, &mut file)
+    let sent = nett_node::fetch::from_hub(&link, "9.9.9", target, &mut file)
         .await
         .expect("fetched from the Hub");
     file.finish().expect("written");
+    assert_eq!(sent, Some(minisig2), "its signature comes with it");
     assert_eq!(std::fs::read(&path).expect("read"), program);
 
     for (version, target) in [("9.9.8", target), ("9.9.9", "aarch64-apple-darwin")] {
@@ -473,9 +467,7 @@ async fn a_machine_is_heard_while_a_program_waits_for_its_line() {
     let version: nett_trust::release::Version = "9.9.9".parse().expect("version");
     // More than the sockets' buffers on the way hold
     let program = vec![7u8; nett_trust::release::MAX_PROGRAM_BYTES];
-    let releases = linked_tmp.path().join(nett_hub::mirror::DIR);
-    std::fs::create_dir_all(&releases).expect("releases");
-    std::fs::write(releases.join(format!("nett-{version}-{target}")), &program).expect("program");
+    common::mirrored(linked_tmp.path(), version, target, &program);
     let manifest = release_key().manifest(version, target, "https://127.0.0.1:9/nett", &program);
     assert!(hub.take_release(manifest).await.expect("held").is_empty());
 
@@ -501,7 +493,7 @@ async fn a_machine_is_heard_while_a_program_waits_for_its_line() {
     let fetched = tokio::spawn(async move {
         nett_node::fetch::from_hub(&link, "9.9.9", target, &mut file)
             .await
-            .map(|()| file.finish())
+            .map(|_| file.finish())
     });
     for _ in 0..200 {
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
@@ -604,15 +596,13 @@ async fn the_hub_relays_and_upgrades_only_as_approved() {
     assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
     let version: nett_trust::release::Version = "99.0.0".parse().expect("version");
     let data = linked_tmp.path();
-    let releases = data.join(nett_hub::mirror::DIR);
-    std::fs::create_dir_all(&releases).expect("releases");
     let (node, hub_program) = (b"node program".to_vec(), b"hub program".to_vec());
     let mut programs = serde_json::Map::new();
     for (target, bytes) in [
         ("x86_64-unknown-linux-musl", &node),
         (common::HUB_TARGET, &hub_program),
     ] {
-        std::fs::write(releases.join(format!("nett-{version}-{target}")), bytes).expect("program");
+        common::mirrored(data, version, target, bytes);
         let entry: serde_json::Value = serde_json::from_slice(&common::release_key().manifest(
             version,
             target,
@@ -680,11 +670,9 @@ async fn the_hub_relays_and_upgrades_only_as_approved() {
     );
     let ready = hub.upgrade_ready().borrow().clone().expect("readied");
     assert_eq!(ready.version, version);
-    assert!(
-        ready
-            .minisig
-            .contains(&format!("nett-{version}-{}", common::HUB_TARGET))
-    );
+    for text in [&ready.signatures.minisig, &ready.signatures.minisig2] {
+        assert!(text.contains(&format!("nett-{version}-{}", common::HUB_TARGET)));
+    }
     assert_eq!(
         std::fs::read(data.join("nett-hub.new")).expect("readied"),
         hub_program
@@ -710,7 +698,7 @@ async fn the_hub_relays_and_upgrades_only_as_approved() {
     // A release with no program for the Hub, approved for the Hub and mac: mac gets it
     let next: nett_trust::release::Version = "99.1.0".parse().expect("version");
     let target = "x86_64-unknown-linux-musl";
-    std::fs::write(releases.join(format!("nett-{next}-{target}")), &node).expect("program");
+    common::mirrored(data, next, target, &node);
     let manifest = common::release_key().manifest(next, target, "https://127.0.0.1:9/nett", &node);
     assert!(
         hub.take_release(manifest)

@@ -6,6 +6,20 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 - The log no longer has a "peers applied" line for every new key, up to several thousand a day on a
   machine with a few peers. The line stands for a new desired state or a change in who the peers are.
+- Releases carry a second signature, SLH-DSA, beside the Ed25519 one, and what nett installs from this
+  release on needs both. Neither a flaw in one of the two methods nor a quantum computer is then
+  enough to forge a release. Upgrading to this release needs nothing new: a machine or a Hub on 0.18
+  checks the signature it knows. `keys/README.md` shows how to check both by hand (ADR 0040).
+- The Hub's backups are sealed with X25519 and ML-KEM-768 together, so that a copy kept today stays
+  closed unless both are broken. A site linked before this release has a key of the earlier kind, and
+  its backups stay as they are until `nett site backup-key` replaces it, once the Hub and every
+  computer that signs the site run this release: an earlier `nett site` cannot read a site with the
+  new key. `nett site status` says so while the key is of the earlier kind. Keep the new line in
+  `backup.key` where you kept the old one, and the old one until every machine holds a new backup,
+  about 6 hours.
+- `nett site backup-key` also replaces a backup key that leaked.
+- People who sign their own releases need a key pair of each kind: `NETT_RELEASE_PUBLIC_KEYS` takes at
+  least one Ed25519 and one SLH-DSA public key, and each program needs its `.minisig2` beside it.
 
 ## [0.18.0] - 2026-12-21
 
