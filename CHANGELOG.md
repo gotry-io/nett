@@ -4,6 +4,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-22
+
+This release connects to 0.18, so the machines, the Hub and the computers that sign the site can take
+it in any order.
+
 - The log no longer has a "peers applied" line for every new key, up to several thousand a day on a
   machine with a few peers. The line stands for a new desired state or a change in who the peers are.
 - Releases carry a second signature, SLH-DSA, beside the Ed25519 one, and what nett installs from this
