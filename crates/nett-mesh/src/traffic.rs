@@ -142,13 +142,15 @@ const WG_OVERHEAD: i64 = 32;
 const WG_INITIATION: i64 = 148;
 const WG_RESPONSE: i64 = 92;
 /// What WireGuard sends by itself between two readings, in one direction: a keepalive, half a
-/// handshake, or both.
-const WG_OWN: [i64; 5] = [
+/// handshake, or both. A keepalive that finds the session old goes out under it and starts the
+/// handshake, which another keepalive completes.
+const WG_OWN: [i64; 6] = [
     WG_OVERHEAD,
     WG_RESPONSE,
     WG_INITIATION,
     WG_RESPONSE + WG_OVERHEAD,
     WG_INITIATION + WG_OVERHEAD,
+    WG_INITIATION + 2 * WG_OVERHEAD,
 ];
 
 /// What WireGuard counts for a UDP message of `len` bytes to or from the mesh address `ip`.
@@ -362,7 +364,7 @@ mod tests {
                 counts.rx += 48 + 32;
             }
             // Its timer starts again at anything WireGuard sends
-            if second % 25 == 0 && second % 60 != 0 {
+            if second % 25 == 0 && second % 30 != 0 {
                 counts.tx += 32;
             }
             if second % 25 == 7 {
@@ -376,6 +378,15 @@ mod tests {
             if second % 120 == 60 {
                 counts.rx += 148;
                 counts.tx += 92 + 32;
+            }
+            // One started by a keepalive, which goes out under the old session, ends with another
+            if second % 120 == 30 {
+                counts.tx += 32 + 148 + 32;
+                counts.rx += 92;
+            }
+            if second % 120 == 90 {
+                counts.rx += 32 + 148 + 32;
+                counts.tx += 92;
             }
             assert!(!usage.read(counts, true), "at {second}");
         }

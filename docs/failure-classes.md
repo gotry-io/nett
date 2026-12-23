@@ -559,7 +559,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - nett-node reports its status when it changes, judged without its counts and measurements, the answers of candidates other than the current one, the NAT it measures and the times that move with them, and at least every 10 minutes (hub.md section 5);
 - Samples go only while a `SampleRequest` lasts, which the Hub renews only while a live view's stream is open, and which a machine holds to at least 1 second apart and at most 60 seconds (hub.md section 5, top.md section 6);
 - The Hub passes samples and reports only to open streams, and keeps none;
-- A pair is measured as one in use only while its users send something: the mesh's own messages in the tunnel, and WireGuard's keepalives and handshakes, are subtracted from the byte counts first (mesh.md section 7);
+- A pair is measured as one in use only while its users send something: the mesh's own messages in the tunnel, and WireGuard's keepalives and handshakes, alone or together as they come, are subtracted from the byte counts first (mesh.md section 7);
 - A path left for its loss is probed every second only while the pair could go back to it, and until its loss is measured low (mesh.md section 8.2);
 - The rounds of probes that look for a working path to a peer wait a tenth of the time nothing has come from it, at most 30 seconds, and start at once when something does; the moves of the search ask for no key and are no events (mesh.md sections 4.3 and 7).
 
