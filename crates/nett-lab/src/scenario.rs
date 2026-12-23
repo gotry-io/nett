@@ -3981,10 +3981,13 @@ fn nft_packets(ns: &str, table: &str) -> anyhow::Result<u64> {
     Ok(n)
 }
 
-/// How long the flood lasts: long enough for a to change relay (a planned switch has to wait for a
-/// better path of the same type to last 30 seconds) and for WireGuard to retry several rounds with
-/// a cookie.
-const COOKIE_FLOOD: Duration = Duration::from_secs(90);
+/// How long the flood lasts at most: long enough for a to change relay (a planned switch waits for a
+/// better path of the same type to last 30 seconds, and starts over when a measurement under the
+/// flood comes out worse) and for [`COOKIE_WATCH`].
+const COOKIE_FLOOD: Duration = Duration::from_secs(150);
+/// How long the pair is watched under the flood after its first switch: WireGuard retries several
+/// rounds with a cookie, and a switch back for a better score has the time to come.
+const COOKIE_WATCH: Duration = Duration::from_secs(55);
 /// A switch's event is written once the switch is applied, and the handshake initiation it starts
 /// can leave up to a millisecond before that (kernel WireGuard sends it as the peer is added back,
 /// the userspace data plane as the switch applies): handshakes are counted from this long before
@@ -4040,7 +4043,7 @@ fn cookie_once(
         .map(|x| format!("{x:02x}"))
         .collect();
     let flood_s = COOKIE_FLOOD.as_secs().to_string();
-    let flood_until = now_ms() + COOKIE_FLOOD.as_millis() as u64;
+    let flood_ends = Instant::now() + COOKIE_FLOOD;
     let me = std::env::current_exe().context("locating nett-lab")?;
     let mut run_ = run_;
     let flooder = crate::cmd::spawn_in(
@@ -4082,9 +4085,14 @@ fn cookie_once(
             crate::fault::route_delay("a", ip)?;
         }
     }
-    // Watch the whole flood period: whether it switches back and forth after changing relay, and
-    // whether the tunnel recovers
-    std::thread::sleep(Duration::from_millis(flood_until.saturating_sub(now_ms())));
+    while run_.switches_since(changed_at)?.is_empty() && Instant::now() + COOKIE_WATCH < flood_ends
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Whether it switches back and forth after changing relay, and whether the tunnel recovers, all
+    // while the flood goes on
+    std::thread::sleep(COOKIE_WATCH);
+    let watched_until = now_ms();
     match case {
         CookieCase::Failover => crate::fault::clear_link(&run_.lab.underlay, &relay)?,
         CookieCase::Planned => crate::fault::clear_eth0("a")?,
@@ -4125,7 +4133,7 @@ fn cookie_once(
     if b.userspace {
         report.check(
             &format!("{label}:handshake-answered-without-cookie"),
-            cookies_to_a == 0 && completed.is_some_and(|c| c < flood_until),
+            cookies_to_a == 0 && completed.is_some_and(|c| c < watched_until),
             format!("{cookies_to_a} cookie replies, response at {completed:?}"),
         );
     }
@@ -4146,18 +4154,18 @@ fn cookie_once(
     let probe = crate::measure::probe_stats(
         &run_.probe_file,
         first_switch.unwrap_or(changed_at),
-        flood_until,
+        watched_until,
     )?;
     let tail = crate::measure::probe_stats(
         &run_.probe_file,
-        flood_until.saturating_sub(5_000),
-        flood_until,
+        watched_until.saturating_sub(5_000),
+        watched_until,
     )?;
     report.check(
         &format!("{label}:tunnel-recovers-under-load"),
-        completed.is_some_and(|c| c < flood_until) && tail.received >= 40,
+        completed.is_some_and(|c| c < watched_until) && tail.received >= 40,
         format!(
-            "longest gap after the first switch {} ms; {} probes in the last 5 s of the flood",
+            "longest gap after the first switch {} ms; {} probes in the last 5 s under the flood",
             probe.max_gap_ms, tail.received
         ),
     );
