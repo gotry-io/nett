@@ -1451,7 +1451,7 @@ impl<D: DataPlane> Engine<D> {
             events.emit(Event::TrustStoreFailed { reason });
         }
         self.guard_idle_tls(events);
-        self.carry_out(switches, now_ms, events);
+        self.carry_out(switches, now, now_ms, events);
         let mut out = out;
         out.extend(self.tell_restart(now, now_ms));
         out
@@ -1461,7 +1461,13 @@ impl<D: DataPlane> Engine<D> {
     /// when the decider finds the endpoint changed by roaming it changes it back (section 8.3).
     /// Carries out switches: a re-handshake removes the peer and adds it back with the new endpoint,
     /// another switch only moves its endpoint.
-    fn carry_out(&mut self, switches: Vec<Switch>, now_ms: u64, events: &mut impl EventSink) {
+    fn carry_out(
+        &mut self,
+        switches: Vec<Switch>,
+        now: Instant,
+        now_ms: u64,
+        events: &mut impl EventSink,
+    ) {
         for switch in switches {
             // Without a key there is no peer to move: it is added where the path layer is by then
             if !self.keys.contains_key(&switch.public_key) {
@@ -1483,7 +1489,15 @@ impl<D: DataPlane> Engine<D> {
                 self.dataplane
                     .set_endpoint(&switch.public_key, switch.to.endpoint())
             };
+            let silent = self
+                .prober
+                .as_ref()
+                .is_some_and(|p| p.is_silent(&switch.peer, now));
             match result {
+                // No change of the pair's state: it looks for the peer on one path after the other
+                Ok(()) if silent => {
+                    tracing::debug!(node_id = %switch.peer, to = %route_label(&switch.to), "looking for the peer")
+                }
                 Ok(()) => events.emit(Event::PathSwitched {
                     node_id: switch.peer,
                     to: route_label(&switch.to),
@@ -1538,7 +1552,6 @@ impl<D: DataPlane> Engine<D> {
                 }
                 continue;
             };
-            let bytes = (stat.rx_bytes, stat.tx_bytes);
             let before = self
                 .traffic
                 .get(&stat.public_key)
@@ -1563,9 +1576,7 @@ impl<D: DataPlane> Engine<D> {
             });
             prober.on_wireguard(id, stat.endpoint, stat.port, session, now);
             prober.on_counts(id, now, counts_of(&stat));
-            if before != Some(bytes) {
-                prober.mark_active(id, now);
-            }
+            prober.on_usage(id, now, counts_of(&stat), session);
             if before.is_some_and(|(rx, _)| rx != stat.rx_bytes) {
                 prober.on_receive(id, now);
             }
@@ -3793,6 +3804,70 @@ mod tests {
         for secret in [b64.encode([9u8; 32]), b64.encode([1u8; 32])] {
             assert!(!json.contains(&secret), "status leaks {secret}");
         }
+    }
+
+    /// The mesh's own messages and WireGuard's keep no pair in use; a user's packet does, and without a
+    /// session so does a handshake (design/mesh.md section 7).
+    #[test]
+    fn only_what_its_users_send_makes_a_pair_active() {
+        use crate::config::{Candidate, PathDoc};
+        let mesh = Mesh::new(&[1, 2]);
+        let mut e = engine(1);
+        let mut events = VecSink::default();
+        let mut doc = mesh.desired(1, vec![mesh.material(1, 1), mesh.material(2, 1)]);
+        doc.paths = vec![PathDoc {
+            peer: node_id(2),
+            peer_reachability: Reachability::Public,
+            candidates: vec![Candidate::Direct {
+                endpoint: "192.0.2.2:41820".parse().expect("addr"),
+            }],
+            choice: None,
+        }];
+        e.apply(&validated(doc.clone()), &mut events)
+            .expect("accepted");
+        let start = Instant::now();
+        let mut counts = (0, 0);
+        // A second of the pair: whether it is active then, and how many bytes the mesh sent
+        let mut second = |e: &mut Engine<FakeDataPlane>, s: u64, extra: u64, session: bool| {
+            counts.1 += extra;
+            e.dataplane.traffic.insert(mesh_key(2), counts);
+            let handshake = SystemTime::now()
+                - if session {
+                    Duration::ZERO
+                } else {
+                    SESSION_LIFE
+                };
+            e.dataplane.handshakes.insert(mesh_key(2), handshake);
+            let at = start + Duration::from_secs(s);
+            for o in e.tick(at, s * 1_000, &mut VecSink::default()) {
+                if let Outgoing::Tunnel { to, data } = o {
+                    counts.1 += crate::traffic::counted(to.ip(), data.len());
+                }
+            }
+            let prober = e.prober.as_ref().expect("prober");
+            (prober.is_active(&node_id(2), at), counts.1)
+        };
+        for s in 0..60 {
+            let extra = if s % 25 == 24 { 32 } else { 0 };
+            assert!(!second(&mut e, s, extra, true).0, "at {s}");
+        }
+        assert!(second(&mut e, 60, 0, true).1 > 1_000, "the mesh sent");
+        // A new desired state is no use either
+        e.apply(&validated(doc), &mut events).expect("accepted");
+        assert!(!second(&mut e, 61, 0, true).0);
+        second(&mut e, 62, 80, true);
+        assert!(second(&mut e, 63, 0, true).0, "a user's packet");
+        assert!(second(&mut e, 92, 0, true).0);
+        assert!(!second(&mut e, 93, 0, true).0);
+        assert!(
+            !second(&mut e, 94, 148, true).0,
+            "WireGuard renews a session"
+        );
+        assert!(!second(&mut e, 95, 0, true).0);
+        assert!(
+            second(&mut e, 96, 148, false).0,
+            "and starts one when asked"
+        );
     }
 
     /// This machine is public and the peer is dial-only: this machine follows, the path is judged from

@@ -60,6 +60,10 @@ const USAGE: &str = "usage:
       (b and then c restart and tell their peers through the Hub: each pair handshakes again at once)
   nett-lab run lossy-direct --topology failover.toml --nett <path/to/nett> --out <dir>
       (the direct path loses 20% for five minutes: the pair leaves it once and returns when the loss ends)
+  nett-lab run idle --topology failover.toml --nett <path/to/nett> --out <dir>
+      (scenario 42: nobody uses the pair: a few probes a minute, and a broken path is left all the same)
+  nett-lab run away --topology failover.toml --nett <path/to/nett> --out <dir>
+      (scenario 43: b and then a is off the network for minutes: a sends little meanwhile, and is back at once)
   nett-lab run port-change --topology failover.toml --nett <path/to/nett> --out <dir>
       (b's WireGuard port changes while it runs: after an outage the pair returns to direct on the new port)
   nett-lab run punch --topology <punch-*.toml> --nett <path/to/nett> --out <dir> [--repeat N] [--with-tailscale]
@@ -310,6 +314,8 @@ fn run() -> anyhow::Result<bool> {
                     scenario::obfs_restart(&topology, &nett()?, &out, with_tailscale)?
                 }
                 "lossy-direct" => scenario::lossy_direct(&topology, &nett()?, &out)?,
+                "idle" => scenario::idle(&topology, &nett()?, &out)?,
+                "away" => scenario::away(&topology, &nett()?, &out)?,
                 "port-change" => scenario::port_change(&topology, &nett()?, &out)?,
                 "roaming" => scenario::roaming(
                     &topology,

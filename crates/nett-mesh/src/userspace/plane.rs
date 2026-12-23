@@ -966,6 +966,32 @@ mod tests {
         assert_eq!(at_a, [reply]);
     }
 
+    /// The mesh subtracts its own messages from these counts to tell whether a pair is used
+    /// (design/mesh.md section 7).
+    #[test]
+    fn a_message_is_counted_with_its_headers_and_padding() {
+        let (mut a, mut b) = pair(true);
+        let cross = |a: &mut Node, b: &mut Node, len: usize| {
+            let packet = packet::udp(a.mesh, 41821, b.mesh, 41821, &vec![7; len]).expect("fits");
+            let out = send(a, &packet);
+            let (_, at_b) = exchange(a, b, out);
+            assert_eq!(at_b, [packet]);
+            let read = |n: &Node| n.plane.stats(SystemTime::now())[0].clone();
+            (read(a).tx_bytes, read(b).rx_bytes)
+        };
+        let mut before = cross(&mut a, &mut b, 0);
+        for len in [1, 4, 5, 13, 20, 21, 45, 100] {
+            let after = cross(&mut a, &mut b, len);
+            let counted = crate::traffic::counted(b.mesh, len);
+            assert_eq!(
+                (after.0 - before.0, after.1 - before.1),
+                (counted, counted),
+                "{len} bytes"
+            );
+            before = after;
+        }
+    }
+
     /// The forwarding port in the tests.
     const FORWARD_PORT: u16 = 41000;
 

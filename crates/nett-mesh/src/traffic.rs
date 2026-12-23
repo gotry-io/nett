@@ -1,7 +1,9 @@
-//! The packet loss of a pair's own traffic, from WireGuard's byte counts at both ends
-//! (design/mesh.md section 7): what one end sent and the other did not receive was lost.
+//! What WireGuard's byte counts for a peer say of the pair's traffic (design/mesh.md section 7): its
+//! packet loss, as what one end sent and the other did not receive was lost, and whether its users
+//! sent anything, once what keeps the link itself is subtracted.
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 /// The loss is taken over the answers of this long.
@@ -134,6 +136,96 @@ impl TrafficLoss {
     }
 }
 
+/// What WireGuard adds to a packet it carries, and the whole of a keepalive.
+const WG_OVERHEAD: i64 = 32;
+/// The lengths of WireGuard's handshake messages.
+const WG_INITIATION: i64 = 148;
+const WG_RESPONSE: i64 = 92;
+/// What WireGuard sends by itself between two readings, in one direction: a keepalive, half a
+/// handshake, or both.
+const WG_OWN: [i64; 5] = [
+    WG_OVERHEAD,
+    WG_RESPONSE,
+    WG_INITIATION,
+    WG_RESPONSE + WG_OVERHEAD,
+    WG_INITIATION + WG_OVERHEAD,
+];
+
+/// What WireGuard counts for a UDP message of `len` bytes to or from the mesh address `ip`.
+pub(crate) fn counted(ip: IpAddr, len: usize) -> u64 {
+    let headers = if ip.is_ipv4() { 20 + 8 } else { 40 + 8 };
+    let packet = (len + headers) as u64;
+    (packet.div_ceil(16) * 16).saturating_add_signed(WG_OVERHEAD)
+}
+
+/// Whether a pair is used: its counts grow by more than the mesh's own messages in the tunnel and
+/// WireGuard's.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Usage {
+    counts: Option<Counts>,
+    received: Ledger,
+    sent: Ledger,
+}
+
+/// One direction.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ledger {
+    /// The mesh's messages since the latest reading.
+    own: i64,
+    /// All that WireGuard counted less all the mesh's messages, at the latest readings, newest first.
+    rest: [i64; 5],
+}
+
+impl Ledger {
+    fn note(&mut self, bytes: u64) {
+        self.own = self.own.saturating_add_unsigned(bytes);
+    }
+
+    /// A reading counted `new` more bytes: whether something neither the mesh nor WireGuard sent by
+    /// itself was among them or those of the reading before.
+    ///
+    /// WireGuard counts a message before the mesh receives it, and after the mesh sent it, so what is
+    /// left can be too high or too low for one reading: of each two readings the lower one holds, and
+    /// it has to rise above the last few.
+    fn read(&mut self, new: u64) -> bool {
+        let rest = self.rest[0]
+            .saturating_add_unsigned(new)
+            .saturating_sub(std::mem::take(&mut self.own));
+        self.rest.rotate_right(1);
+        self.rest[0] = rest;
+        let held = |i: usize| self.rest[i].min(self.rest[i + 1]);
+        let grown = held(0) - held(1).max(held(2)).max(held(3));
+        grown > 0 && !WG_OWN.contains(&grown)
+    }
+}
+
+impl Usage {
+    /// The mesh received a message of `len` bytes from the peer's mesh address through the tunnel.
+    pub fn received(&mut self, from: IpAddr, len: usize) {
+        self.received.note(counted(from, len));
+    }
+
+    /// The mesh sends a message of `len` bytes to the peer's mesh address through the tunnel.
+    pub fn sent(&mut self, to: IpAddr, len: usize) {
+        self.sent.note(counted(to, len));
+    }
+
+    /// The counts of a regular reading: whether the pair's users sent something. `session`:
+    /// WireGuard has a session with the peer; without one, whatever it sends was asked for.
+    pub fn read(&mut self, counts: Counts, session: bool) -> bool {
+        let last = self.counts.replace(counts);
+        // Counts that go back start at zero again: the peer was removed and added
+        let Some(last) = last.filter(|last| counts.rx >= last.rx && counts.tx >= last.tx) else {
+            (self.received, self.sent) = Default::default();
+            return counts != Counts { rx: 0, tx: 0 };
+        };
+        let (rx, tx) = (counts.rx - last.rx, counts.tx - last.tx);
+        // Both ledgers go on, whatever the first one finds
+        let used = [self.received.read(rx), self.sent.read(tx)].contains(&true);
+        used || (!session && rx + tx > 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +337,113 @@ mod tests {
             assert_eq!(p.loss.loss(p.now), None, "measured afresh");
             p.run(2, (100_000, 100_000), (100_000, 100_000));
             assert_eq!(p.loss.loss(p.now).map(|l| l.rate), Some(0.0));
+        }
+    }
+
+    const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(100, 88, 0, 2));
+
+    /// A pair whose WireGuard counts start at zero, read once.
+    fn read_once() -> (Usage, Counts) {
+        let mut usage = Usage::default();
+        let counts = Counts { rx: 0, tx: 0 };
+        assert!(!usage.read(counts, true));
+        (usage, counts)
+    }
+
+    #[test]
+    fn what_the_mesh_and_wireguard_send_by_themselves_is_no_use() {
+        let (mut usage, mut counts) = read_once();
+        for second in 0..600u32 {
+            // A probe of 13 bytes and its reply, and the peer's probe and the reply to it
+            for _ in 0..2 {
+                usage.sent(PEER, 13);
+                usage.received(PEER, 13);
+                counts.tx += 48 + 32;
+                counts.rx += 48 + 32;
+            }
+            // Its timer starts again at anything WireGuard sends
+            if second % 25 == 0 && second % 60 != 0 {
+                counts.tx += 32;
+            }
+            if second % 25 == 7 {
+                counts.rx += 32;
+            }
+            // This end starts a handshake, then the peer does
+            if second % 120 == 0 {
+                counts.tx += 148;
+                counts.rx += 92;
+            }
+            if second % 120 == 60 {
+                counts.rx += 148;
+                counts.tx += 92 + 32;
+            }
+            assert!(!usage.read(counts, true), "at {second}");
+        }
+    }
+
+    /// WireGuard's counts and the mesh's own messages come from different places: one can be read
+    /// before the other has it, by one reading.
+    #[test]
+    fn a_message_read_on_either_side_of_its_count_is_no_use() {
+        let (mut usage, mut counts) = read_once();
+        for _ in 0..5 {
+            // Counted before the mesh read it from its socket
+            counts.rx += 80;
+            assert!(!usage.read(counts, true));
+            usage.received(PEER, 13);
+            assert!(!usage.read(counts, true));
+            // Handed to the system and counted later
+            usage.sent(PEER, 13);
+            assert!(!usage.read(counts, true));
+            counts.tx += 80;
+            assert!(!usage.read(counts, true));
+            assert!(!usage.read(counts, true));
+        }
+    }
+
+    #[test]
+    fn a_users_packet_is_use_at_the_next_reading() {
+        for (rx, tx) in [(0, 80), (80, 0), (0, 1312), (64, 64)] {
+            let (mut usage, mut counts) = read_once();
+            // Among the mesh's own
+            usage.sent(PEER, 13);
+            usage.received(PEER, 13);
+            counts.rx += 80 + rx;
+            counts.tx += 80 + tx;
+            let used = usage.read(counts, true) || usage.read(counts, true);
+            assert!(used, "{rx} received, {tx} sent");
+            assert!(!usage.read(counts, true), "once");
+        }
+        // A message of the mesh that never got out covers for a user's only for a few readings
+        let (mut usage, mut counts) = read_once();
+        usage.sent(PEER, 13);
+        for _ in 0..5 {
+            assert!(!usage.read(counts, true));
+        }
+        counts.tx += 80;
+        assert!(usage.read(counts, true) || usage.read(counts, true));
+    }
+
+    /// Without a session WireGuard only sends a handshake when something is to be sent.
+    #[test]
+    fn a_handshake_without_a_session_is_use() {
+        let (mut usage, mut counts) = read_once();
+        counts.tx += 148;
+        assert!(usage.read(counts, false));
+        assert!(!usage.read(counts, false), "nothing since");
+    }
+
+    /// A peer removed and added again counts from zero: what it counted since cannot be told apart.
+    #[test]
+    fn counts_that_start_again_are_use_once() {
+        let (mut usage, _) = read_once();
+        let read = |usage: &mut Usage, rx, tx| usage.read(Counts { rx, tx }, true);
+        read(&mut usage, 0, 5_000);
+        read(&mut usage, 0, 5_000);
+        assert!(!read(&mut usage, 0, 5_000));
+        assert!(read(&mut usage, 0, 148));
+        for _ in 0..5 {
+            assert!(!read(&mut usage, 92, 148));
         }
     }
 

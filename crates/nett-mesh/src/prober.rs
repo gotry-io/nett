@@ -27,7 +27,7 @@ use crate::probe::{
     TUNNEL_PROBE_PORT, Through,
 };
 use crate::punch::{Observations, Punch, PunchEvent};
-use crate::traffic::{self, Counts};
+use crate::traffic::{self, Counts, Usage};
 
 mod keying;
 
@@ -194,8 +194,8 @@ struct Peer {
     /// (design/mesh.md section 6.1).
     punch: Option<Punch>,
     reports: HashMap<KeyId, (Duration, f64)>,
-    /// When a through reply from the peer last came back through each relay (ADR 0029).
-    through: HashMap<KeyId, Instant>,
+    /// The through probes that came back through each relay (ADR 0029).
+    through: HashMap<KeyId, ThroughReplies>,
     /// The send time of the latest direct probe received from the peer (design/mesh.md section 6).
     latest_probe_ms: u64,
     /// When the paths to it were last probed on request (design/status.md section 4.3).
@@ -203,13 +203,41 @@ struct Peer {
     /// When the peer's mesh started, by its clock, from its latest restart notice handled
     /// (design/mesh.md section 8.4).
     heard_restart: Option<u64>,
+    /// When the pair's users last sent something, as `usage` finds it (section 7).
     last_activity: Option<Instant>,
+    usage: Usage,
     /// WireGuard's byte count for this peer (received and sent), sampled for the traffic rate.
     bytes: VecDeque<(Instant, u64)>,
     /// The same counts as last read, and when (section 7).
     counts: Option<(Instant, Counts)>,
     /// When its latest question about the traffic's bytes was answered.
     traffic_answered: Option<Instant>,
+}
+
+/// The through replies from a peer through one relay.
+#[derive(Debug, Clone, Copy)]
+struct ThroughReplies {
+    latest: Instant,
+    /// When the first through probe since then left.
+    asked: Option<Instant>,
+}
+
+impl ThroughReplies {
+    /// None came back for [`THROUGH_LAPSE`] although some were due: an idle pair sends none for
+    /// longer than that.
+    fn lapsed(&self, now: Instant) -> bool {
+        let since = |t: Instant| now.saturating_duration_since(t);
+        since(self.latest) >= THROUGH_LAPSE
+            && self.asked.is_some_and(|t| since(t) >= OUTSTANDING_TTL)
+    }
+}
+
+impl Peer {
+    /// The pair's users sent something within [`ACTIVE_WINDOW`].
+    fn active(&self, now: Instant) -> bool {
+        self.last_activity
+            .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_WINDOW)
+    }
 }
 
 /// Two-ended switchover (design/mesh.md section 8.4).
@@ -304,6 +332,8 @@ pub struct Prober {
     own_key_id: KeyId,
     peers: BTreeMap<NodeId, Peer>,
     by_mesh_addr: HashMap<IpAddr, NodeId>,
+    /// When something authenticated last came from any peer or relay.
+    heard: Option<Instant>,
     by_key_id: HashMap<KeyId, NodeId>,
     /// Sequence number on the wire -> which probe of which peer. Each state machine's sequence numbers are
     /// independent, and here they are mapped to globally unique sequence numbers.
@@ -487,6 +517,7 @@ impl Prober {
             own_key_id: KeyId::of(own_public_key.as_bytes()),
             peers: BTreeMap::new(),
             by_mesh_addr: HashMap::new(),
+            heard: None,
             by_key_id: HashMap::new(),
             outstanding: HashMap::new(),
             wire_seq: 0,
@@ -735,6 +766,10 @@ impl Prober {
                     probed_on_request: previous.as_ref().and_then(|p| p.probed_on_request),
                     heard_restart: previous.as_ref().and_then(|p| p.heard_restart),
                     last_activity: previous.as_ref().and_then(|p| p.last_activity),
+                    usage: previous
+                        .as_ref()
+                        .map(|p| p.usage.clone())
+                        .unwrap_or_default(),
                     counts: previous.as_ref().and_then(|p| p.counts),
                     traffic_answered: previous.as_ref().and_then(|p| p.traffic_answered),
                     bytes: previous.map(|p| p.bytes).unwrap_or_default(),
@@ -858,7 +893,30 @@ impl Prober {
         self.peers.get(peer)?.paths.as_ref()?.traffic_loss(now)
     }
 
-    /// Records that the peer recently had traffic.
+    /// A regular reading of WireGuard's byte counts for this peer, which show whether the pair's
+    /// users sent something since the one before (section 7).
+    pub(crate) fn on_usage(&mut self, peer: &NodeId, now: Instant, counts: Counts, session: bool) {
+        if let Some(p) = self.peers.get_mut(peer)
+            && p.usage.read(counts, session)
+        {
+            p.last_activity = Some(now);
+        }
+    }
+
+    /// Nothing has come from the peer for a while, and the pair looks for a path to it (design/mesh.md
+    /// section 7).
+    pub fn is_silent(&self, peer: &NodeId, now: Instant) -> bool {
+        let paths = self.peers.get(peer).and_then(|p| p.paths.as_ref());
+        paths.is_some_and(|p| p.silent(now))
+    }
+
+    #[cfg(test)]
+    pub fn is_active(&self, peer: &NodeId, now: Instant) -> bool {
+        self.peers.get(peer).is_some_and(|p| p.active(now))
+    }
+
+    /// The pair's users sent something.
+    #[cfg(test)]
     pub fn mark_active(&mut self, peer: &NodeId, now: Instant) {
         if let Some(p) = self.peers.get_mut(peer) {
             p.last_activity = Some(now);
@@ -988,6 +1046,24 @@ impl Prober {
     }
 
     pub fn tick(&mut self, now: Instant, now_ms: u64) -> (Vec<Outgoing>, Vec<Switch>) {
+        let (out, switches) = self.advance(now, now_ms);
+        self.count_sent(&out);
+        (out, switches)
+    }
+
+    /// WireGuard counts the mesh's own messages in the tunnel with the users' (section 7).
+    fn count_sent(&mut self, out: &[Outgoing]) {
+        for o in out {
+            if let Outgoing::Tunnel { to, data } = o
+                && let Some(id) = self.by_mesh_addr.get(&to.ip())
+                && let Some(peer) = self.peers.get_mut(id)
+            {
+                peer.usage.sent(to.ip(), data.len());
+            }
+        }
+    }
+
+    fn advance(&mut self, now: Instant, now_ms: u64) -> (Vec<Outgoing>, Vec<Switch>) {
         let mut out = Vec::new();
         let mut switches = std::mem::take(&mut self.ready);
 
@@ -1032,10 +1108,8 @@ impl Prober {
                 continue;
             };
             // During rotation always probe the tunnel: a reply to this end's probe is a two-way confirmation
-            let active = peer
-                .last_activity
-                .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_WINDOW)
-                || peer.together.as_ref().is_some_and(|t| t.rotation.is_some());
+            let active =
+                peer.active(now) || peer.together.as_ref().is_some_and(|t| t.rotation.is_some());
             let busy = busy(&peer.bytes);
             let keyed = peer.keying.as_ref().is_some_and(Keying::has_key);
             let Some(paths) = peer.paths.as_mut() else {
@@ -1123,6 +1197,13 @@ impl Prober {
                                 ) else {
                                     continue;
                                 };
+                                if let Some(replies) = self
+                                    .peers
+                                    .get_mut(&id)
+                                    .and_then(|p| p.through.get_mut(&relay))
+                                {
+                                    replies.asked.get_or_insert(now);
+                                }
                                 let through = Through {
                                     kind: THROUGH_PROBE,
                                     sender: self.own_key_id,
@@ -1472,6 +1553,25 @@ impl Prober {
         at: Instant,
         now_ms: u64,
     ) -> Vec<Outgoing> {
+        let out = self.handle(kind, from, data, at, now_ms);
+        if kind == Incoming::Tunnel
+            && let Some(id) = self.by_mesh_addr.get(&from.ip())
+            && let Some(peer) = self.peers.get_mut(id)
+        {
+            peer.usage.received(from.ip(), data.len());
+        }
+        self.count_sent(&out);
+        out
+    }
+
+    fn handle(
+        &mut self,
+        kind: Incoming,
+        from: SocketAddr,
+        data: &[u8],
+        at: Instant,
+        now_ms: u64,
+    ) -> Vec<Outgoing> {
         match (kind, data.first()) {
             // WireGuard does not read a guarded port, and key messages go there all the same: the
             // port is no longer idle once the pair starts on it
@@ -1486,7 +1586,7 @@ impl Prober {
         }
         if kind == Incoming::ObfsPort {
             return self
-                .on_packet(Incoming::WgPort, from, data, at, now_ms)
+                .handle(Incoming::WgPort, from, data, at, now_ms)
                 .into_iter()
                 .map(|o| match o {
                     Outgoing::WgPort { to, data } => Outgoing::ObfsPort { to, data },
@@ -1986,6 +2086,7 @@ impl Prober {
             return;
         }
         self.outstanding.remove(&seq);
+        self.hear_anyone(at);
         let rtt = at.saturating_duration_since(sent);
         // What is carried to the peer with the in-tunnel reply is this machine's UDP measurement to the relay
         if via == Via::Udp {
@@ -1997,7 +2098,7 @@ impl Prober {
             && let Some(peer) = self.peers.get_mut(&owner)
         {
             match peer.through.get(&relay) {
-                Some(t) if at.saturating_duration_since(*t) < THROUGH_LAPSE => return,
+                Some(replies) if !replies.lapsed(at) => return,
                 // The relay answers but the path through it has not for a while: until the peer
                 // reports its leg to the relay working, that is a break beyond the relay, as when
                 // a path through it fails while it answers
@@ -2083,7 +2184,11 @@ impl Prober {
             return;
         }
         if let Some(peer) = self.peers.get_mut(&owner) {
-            peer.through.insert(relay, at);
+            let replies = ThroughReplies {
+                latest: at,
+                asked: None,
+            };
+            peer.through.insert(relay, replies);
             if let Some(paths) = peer.paths.as_mut() {
                 paths.on_candidate_reply(index, local, at, Some((Duration::ZERO, 0.0)));
             }
@@ -2285,6 +2390,12 @@ mod tests {
         probes_lost: bool,
         probes_sent: u32,
         counts: (Counts, Counts),
+        /// All that WireGuard counts at A and at B, and when the engines read it next.
+        wire: (Counts, Counts),
+        read_at: Instant,
+        /// In-tunnel probes A sent, and its probes of the path through the relay.
+        tunnel_probes: usize,
+        through_probes: usize,
         /// Questions about the traffic that A asked; B, from before there were any, does not answer.
         asked: usize,
         b_answers: bool,
@@ -2386,6 +2497,10 @@ mod tests {
                 probes_lost: false,
                 probes_sent: 0,
                 counts: (Counts { rx: 0, tx: 0 }, Counts { rx: 0, tx: 0 }),
+                wire: (Counts { rx: 0, tx: 0 }, Counts { rx: 0, tx: 0 }),
+                read_at: Instant::now(),
+                tunnel_probes: 0,
+                through_probes: 0,
                 asked: 0,
                 b_answers: true,
                 members,
@@ -2448,6 +2563,20 @@ mod tests {
                 (&mut self.b, &mut self.a)
             };
             let (now, now_ms) = (self.now, self.now_ms);
+            // WireGuard at the sender and at the receiver counts a message that crosses the tunnel
+            let mut count = |a_sends: bool, len: usize, arrives: bool| {
+                let bytes = traffic::counted(src.mesh.ip(), len);
+                let (from, to) = if a_sends {
+                    (&mut self.wire.0, &mut self.wire.1)
+                } else {
+                    (&mut self.wire.1, &mut self.wire.0)
+                };
+                from.tx += bytes;
+                to.rx += if arrives { bytes } else { 0 };
+            };
+            if let Outgoing::Tunnel { data, .. } = &out {
+                count(from_a, data.len(), up);
+            }
             match out {
                 // A through probe or a key request: R forwards it to the other end and that end's
                 // answer back, over R's legs to both (the checks on R are nett-relay's)
@@ -2479,6 +2608,7 @@ mod tests {
                             .on_packet(Incoming::Tunnel, src.mesh, &data, now, now_ms)
                     {
                         if let Outgoing::Tunnel { data, .. } = reply {
+                            count(!from_a, data.len(), true);
                             if from_a && !self.tunnel_queue.is_zero() {
                                 self.queued.push((now + self.tunnel_queue, data));
                             } else {
@@ -2531,10 +2661,24 @@ mod tests {
             for (node, counts) in [(&mut self.a, self.counts.0), (&mut self.b, self.counts.1)] {
                 let peer = node.peer();
                 node.prober.on_counts(&peer, self.now, counts);
-                if sent > 0 {
-                    node.prober.mark_active(&peer, self.now);
+            }
+            self.wire.0.tx += sent;
+            self.wire.1.rx += sent;
+            if self.now >= self.read_at {
+                self.read_at = self.now + Duration::from_secs(1);
+                for (node, wire) in [(&mut self.a, self.wire.0), (&mut self.b, self.wire.1)] {
+                    let peer = node.peer();
+                    node.prober.on_usage(&peer, self.now, wire, true);
                 }
             }
+        }
+
+        /// A pair on its direct path that nobody has used for a while.
+        fn idle() -> Self {
+            let mut net = Self::new();
+            net.run(Duration::from_secs(120));
+            assert!(net.on_direct());
+            net
         }
 
         fn run(&mut self, d: Duration) {
@@ -2572,6 +2716,14 @@ mod tests {
                     out.iter().filter(question).count()
                 };
                 self.asked += asks(&a_out);
+                self.tunnel_probes += a_out
+                    .iter()
+                    .filter(|o| matches!(o, Outgoing::Tunnel { data, .. } if data[0] == probe::TUNNEL_PROBE))
+                    .count();
+                self.through_probes += a_out
+                    .iter()
+                    .filter(|o| matches!(o, Outgoing::WgPort { to, data } if *to == self.relay && data[0] == THROUGH_PROBE))
+                    .count();
                 assert_eq!(asks(&b_out), 0, "the follower measures no loss");
                 self.switches
                     .extend(a_switches.into_iter().map(|s| (self.now, s)));
@@ -2608,6 +2760,104 @@ mod tests {
         );
         let took = *at - lossy;
         assert!(took <= Duration::from_secs(15), "took {took:?}");
+    }
+
+    /// The mesh's own messages keep no pair in use: it is probed every 10 seconds, and its relay every
+    /// 5 minutes. One packet of a user, sent or received, has it measured fully again for 30 seconds
+    /// (design/mesh.md section 7).
+    #[test]
+    fn a_pair_nobody_uses_is_probed_rarely_until_someone_does() {
+        let mut net = Net::idle();
+        let (a, b) = (net.a.id.clone(), net.b.id.clone());
+        assert!(!net.a.prober.is_active(&b, net.now) && !net.b.prober.is_active(&a, net.now));
+        (net.tunnel_probes, net.through_probes) = (0, 0);
+        net.run(Duration::from_secs(20 * 60));
+        assert_eq!(net.tunnel_probes, 120);
+        assert_eq!(net.through_probes, 4);
+        for received in [false, true] {
+            net.tunnel_probes = 0;
+            let counts = &mut net.wire.0;
+            *if received {
+                &mut counts.rx
+            } else {
+                &mut counts.tx
+            } += 96;
+            net.run(Duration::from_secs(60));
+            let sent = net.tunnel_probes;
+            assert!((31..=36).contains(&sent), "sent {sent}, {received}");
+        }
+        assert!(net.switches.is_empty(), "{:?}", net.switches);
+    }
+
+    /// Through probes stopped only when some went out and none came back: a pair nobody uses sends one
+    /// every 5 minutes, and its answer is on the way when the relay's own arrives (ADR 0029).
+    #[test]
+    fn through_probes_lapse_only_when_some_were_not_answered() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut replies = ThroughReplies {
+            latest: start,
+            asked: None,
+        };
+        assert!(!replies.lapsed(after(300_000)), "none was due");
+        replies.asked = Some(after(300_000));
+        assert!(!replies.lapsed(after(300_040)), "its answer is on the way");
+        assert!(replies.lapsed(after(302_000)));
+        replies.asked = Some(after(15_000));
+        assert!(!replies.lapsed(after(29_000)));
+        assert!(replies.lapsed(after(30_000)));
+    }
+
+    /// This machine loses its network for a while. The first reply from a relay, which it measures every
+    /// 5 seconds, shows it back, and the peer is found at once, not a round of 30 seconds later
+    /// (design/mesh.md section 7).
+    #[test]
+    fn a_network_that_comes_back_finds_every_peer_at_once() {
+        for offset in 0..10 {
+            let mut net = Net::idle();
+            (net.direct_up, net.relay_up) = (false, false);
+            net.run(Duration::from_secs(30 * 60) + offset * Duration::from_millis(3_300));
+            // On the new network the path last used does not work
+            net.relay_up = true;
+            let (back, switches) = (net.now, net.switches.len());
+            net.run(Duration::from_secs(20));
+            let (at, switch) = net.switches.get(switches).expect("on a path again");
+            assert_eq!(switch.to.endpoint(), net.relay);
+            let took = at.saturating_duration_since(back);
+            assert!(took <= Duration::from_secs(8), "took {took:?}");
+        }
+    }
+
+    /// The peer is off, and the relay goes on answering for itself: that is no sign of the peer.
+    #[test]
+    fn a_peer_that_is_off_is_probed_rarely() {
+        let mut net = Net::idle();
+        net.direct_up = false;
+        (net.b_wg_to_relay, net.relay_forwards_through) = (false, false);
+        net.run(Duration::from_secs(20 * 60));
+        net.through_probes = 0;
+        net.run(Duration::from_secs(10 * 60));
+        let sent = net.through_probes;
+        assert!((18..=20).contains(&sent), "sent {sent}");
+    }
+
+    /// The direct path breaks on a pair nobody uses: it is on the relay within seconds, so the next to
+    /// need it finds it working. The replies through the relay came minutes apart, which is no sign
+    /// that its through probes stopped (ADR 0029).
+    #[test]
+    fn a_path_that_breaks_while_nobody_uses_it_is_left() {
+        for offset in 0..12 {
+            let mut net = Net::idle();
+            net.run(Duration::from_secs(10 * 60 + offset));
+            assert!(net.switches.is_empty(), "{:?}", net.switches);
+            let broke = net.now;
+            net.direct_up = false;
+            net.run(Duration::from_secs(20));
+            let (at, switch) = net.switches.first().expect("left");
+            assert_eq!(switch.to.endpoint(), net.relay);
+            let took = *at - broke;
+            assert!(took <= Duration::from_secs(13), "took {took:?}");
+        }
     }
 
     /// A peer of an earlier version answers no question: nothing is measured, and nothing else changes.
@@ -2921,6 +3171,10 @@ mod tests {
         b: Node,
         relays: [SocketAddr; 2],
         relay_up: [bool; 2],
+        /// The relays forward through probes (ADR 0029).
+        through: bool,
+        /// Key requests A sent to a relay.
+        key_requests: usize,
         /// Via this relay, every few in-tunnel probes (or proposals) one is dropped; replies are not dropped.
         lossy: Option<(usize, u32)>,
         sent: u32,
@@ -3030,6 +3284,8 @@ mod tests {
                 b,
                 relays,
                 relay_up: [true, true],
+                through: true,
+                key_requests: 0,
                 lossy: None,
                 sent: 0,
                 now,
@@ -3150,6 +3406,9 @@ mod tests {
                     let Some(i) = self.relays.iter().position(|r| *r == to) else {
                         return;
                     };
+                    if from_a && data.first() == Some(&KEY_REQUEST) {
+                        self.key_requests += 1;
+                    }
                     if !self.relay_up[i] {
                         return;
                     }
@@ -3158,7 +3417,10 @@ mod tests {
                     } else {
                         (&mut self.b, &mut self.a)
                     };
-                    if data.first() == Some(&KEY_REQUEST) {
+                    if matches!(data.first(), Some(&(THROUGH_PROBE | KEY_REQUEST))) {
+                        if data[0] == THROUGH_PROBE && !self.through {
+                            return;
+                        }
                         for reply in dst
                             .prober
                             .on_packet(Incoming::WgPort, to, &data, now, now_ms)
@@ -3935,9 +4197,18 @@ mod tests {
                 .filter(|o| matches!(o, Outgoing::WgPort { data, .. } if data[0] == DIRECT_PROBE))
                 .count()
         };
-        // Idle, after the first probes: nothing is due for minutes
-        a.tick(start, now_ms);
-        let at = start + Duration::from_secs(70);
+        // The tunnel works and nobody uses it: after the first minute nothing is due for minutes
+        for second in 0..70 {
+            let at = start + Duration::from_secs(second);
+            for o in a.tick(at, now_ms).0 {
+                if let Outgoing::Tunnel { to, data } = o {
+                    let seq = probe::decode_tunnel_probe(&data).expect("a probe");
+                    let reply = probe::encode_tunnel_reply(seq, &[]);
+                    a.on_packet(Incoming::Tunnel, to, &reply, at, now_ms);
+                }
+            }
+        }
+        let at = start + Duration::from_secs(72);
         assert_eq!(probes(&a.tick(at, now_ms).0), 0);
         assert_eq!(a.probe_now(&node_id(2), at), Some(2));
         assert_eq!(probes(&a.tick(at, now_ms).0), 2);
@@ -4298,6 +4569,29 @@ mod tests {
         assert_eq!(pair.switches.len(), before);
     }
 
+    /// Neither end has heard the other for minutes, and one relay works again: both meet there. A pair
+    /// whose through probes do not come back does too, by WireGuard's handshake alone, as when one
+    /// end's clock is off by more than probes allow (design/mesh.md section 8.4).
+    #[test]
+    fn dial_only_pair_meets_after_a_long_outage() {
+        for (offset, through) in (0..8).flat_map(|o| [(o, true), (o, false)]) {
+            let mut pair = Pair::new();
+            pair.through = through;
+            pair.run(Duration::from_secs(10));
+            pair.relay_up = [false, false];
+            pair.run(Duration::from_secs(120));
+            pair.key_requests = 0;
+            pair.run(Duration::from_secs(600) + offset * Duration::from_millis(2_300));
+            // Once a minute over both paths, not with every turn of the rotation
+            assert!(pair.key_requests <= 20, "sent {}", pair.key_requests);
+            let up = usize::from(offset % 2 == 0);
+            pair.relay_up[up] = true;
+            pair.run(Duration::from_secs(if through { 30 } else { 45 }));
+            let both = Some(pair.relays[up]);
+            assert_eq!(pair.endpoints(), (both, both), "{:?}", pair.switches);
+        }
+    }
+
     #[test]
     fn switch_messages_need_the_right_role_round_and_relay() {
         let mut pair = Pair::new();
@@ -4362,7 +4656,13 @@ mod tests {
             node.prober.set_clock_trusted(false);
         }
         pair.relay_up = [false, false];
-        pair.run(Duration::from_secs(120));
+        // Each still hears from the other, though the tunnel does not work
+        for _ in 0..120 {
+            pair.run(Duration::from_secs(1));
+            let (a, b) = (pair.a.id.clone(), pair.b.id.clone());
+            pair.a.prober.hear(&b, pair.now);
+            pair.b.prober.hear(&a, pair.now);
+        }
         let attempts: Vec<Instant> = pair
             .switches
             .iter()

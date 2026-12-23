@@ -19,7 +19,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Probes of direct candidates and of UDP relays leave from the WireGuard port, and replies come back to it; probes of TLS relays travel inside the connection the tunnel uses (mesh.md section 7.1), and probes of obfuscated relays travel wrapped on the socket the tunnel uses, the relay's reply coming back to the port that sent the probe (obfuscation.md section 6);
 - A path through a relay that failed while the relay still answered is broken beyond the relay; the relay counts as recovered only when the peer reports its leg without loss in a report covering the time since, and a relay the peer never reached is reported lost (mesh.md section 8.2);
 - The current candidate shows the tunnel's measurement (status.md section 6);
-- A path through a relay is measured end to end once a through probe has come back through that relay: the relay forwards it to the peer's WireGuard address and the peer answers, so neither the relay answering for its own leg nor a report of the peer's leg made before it broke makes the path look good; 30 seconds without a through reply while the relay answers, the path is judged from its segments again and held off as broken beyond the relay until the peer reports its leg working (mesh.md section 7.2, ADR 0029);
+- A path through a relay is measured end to end once a through probe has come back through that relay: the relay forwards it to the peer's WireGuard address and the peer answers, so neither the relay answering for its own leg nor a report of the peer's leg made before it broke makes the path look good; when through probes go unanswered and none has come back for 30 seconds while the relay answers, the path is judged from its segments again and held off as broken beyond the relay until the peer reports its leg working (mesh.md section 7.2, ADR 0029);
 - Judged from its segments, a path through a relay has a round trip only with the peer's leg: until the peer reports it, this end's probes show only that the relay answers, so the path is no better path to move to, and a failover takes it after the paths whose whole round trip is known, the relay on the peer's own machine among them (mesh.md section 7.2);
 - Whether a LAN path works is found by probing it: every LAN address a peer reports is a candidate whatever the Hub sees of the two, an authenticated probe is answered from any address, the address the peer's probes come from is learned when another NAT sits inside the LAN, and both `dial-only` ends probe their LAN paths (mesh.md sections 6 and 7);
 - A peer's obfuscated port is probed the way the tunnel reaches it, wrapped from the WireGuard port on the userspace data plane and through the obfuscated transport's loopback port on kernel WireGuard, and a reply counts only when it comes back that way; a probe on this machine's obfuscated port is answered through that port, so a peer that probes both of its ports measures each (obfuscation.md section 6);
@@ -40,6 +40,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_relay_that_failed_while_its_peer_restarted_is_taken_back_once_it_works`
 - `nett-mesh:a_relay_whose_leg_to_the_peer_broke_is_not_taken_on_the_relays_answers`
 - `nett-mesh:a_relay_whose_through_probes_stop_is_measured_from_its_segments_again`
+- `nett-mesh:through_probes_lapse_only_when_some_were_not_answered`
+- `nett-mesh:a_path_that_breaks_while_nobody_uses_it_is_left` (through replies that come minutes apart are no sign that they stopped)
 - `nett-relay:through_probes_reach_the_peers_bound_address_and_one_reply_comes_back`
 - `nett-relay:through_probes_need_the_senders_token_an_assigned_link_and_a_bound_receiver`
 - `nett-mesh:idle_tls_ports_are_dropped` (a through reply from an idle TLS port still reaches the mesh on the userspace data plane, as the kernel's copy rule takes it before its guard)
@@ -147,7 +149,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A re-handshake, which leaves WireGuard without a session until it completes, asks for no new preshared key, and one that overlapped a key exchange is redone once both ends have the new key (mesh.md sections 4.3 and 8.4);
 - After a re-handshake, completion is confirmed and the handshake repeated once on the same relay; a peer under load gets the time WireGuard's cookie retry needs (mesh.md section 8.4);
 - A failover, and the relay a `dial-only` decider proposes through the Hub, take only a path that answered since the failure was suspected, and the earlier replies of the paths that did not answer no longer make them a better path (mesh.md sections 8.2 and 8.4);
-- A `dial-only` decider whose pair has traffic proposes a better path through the tunnel only once the tunnel has answered since the pair moved onto the current path (mesh.md section 8.4);
+- A `dial-only` decider proposes a better path through the tunnel only once the tunnel has answered since the pair moved onto the current path (mesh.md section 8.4);
 - A `dial-only` end carries out a switch both ends agreed on before it measures in the same step, so what it measures is about the path the pair is on (mesh.md section 8.4);
 - When several better types answer, the switch goes to the best of them, not through each in turn (mesh.md section 8.2);
 - A plain endpoint is recorded as blocked, and avoided from then on, only once its failure lasts: 5 minutes without an answer while obfuscated UDP carries the pair, or a second failure within the hour; one failure it recovers from, such as a first handshake lost at start-up, records nothing, and a failure of obfuscated UDP to the same peer ends the suspicion, as the peer or the network was down (obfuscation.md section 5);
@@ -195,7 +197,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:retries_an_incomplete_rehandshake_only_once`
 - `nett-mesh:a_re_handshake_asks_for_no_key`
 - `nett-mesh:a_handshake_that_crossed_a_new_key_is_redone`
-- `nett-mesh:a_completed_or_idle_rehandshake_is_not_repeated`
+- `nett-mesh:a_completed_rehandshake_is_not_repeated_and_one_of_an_idle_pair_is`
 - `nett-mesh:only_a_handshake_after_the_rehandshake_confirms_it`
 - `nett-mesh:waits_for_the_cookie_retry_when_the_peer_is_under_load`
 - `nett-mesh:waits_for_at_most_two_cookie_rounds`
@@ -547,15 +549,18 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 ## 11. What is sent on a change is a change in meaning
 
-**Holds**: what a machine sends because something changed is judged on the values that mean a change, not on counts, measurements and times that move at every reading. What moves at every reading goes at a slow pace, fast only while someone watches, and the fast pace ends when they stop.
+**Holds**: what a machine sends because something changed is judged on the values that mean a change, not on counts, measurements and times that move at every reading. What moves at every reading goes at a slow pace, fast only while something needs it, and the fast pace ends when that does: it neither keeps itself up nor outlives its reason.
 
-**Breaks when** a change is judged by comparing a whole document whose counts move, so that on change becomes always (the whole status every 15 seconds, about 50 MB a day for a machine with five peers); when a measurement that turns with single probes counts as a change (a candidate's answers across a lossy border, the NAT type); when a faster pace asked for a viewer outlives the viewer.
+**Breaks when** a change is judged by comparing a whole document whose counts move, so that on change becomes always (the whole status every 15 seconds, about 50 MB a day for a machine with five peers); when a measurement that turns with single probes counts as a change (a candidate's answers across a lossy border, the NAT type); when a faster pace asked for a viewer outlives the viewer; when a fast pace is judged on counts it moves itself, so that it never ends (the mesh's own probes and WireGuard's keepalives taken for traffic of the pair's users, so every pair was measured as one in use); when a state that asks for a fast pace is cleared only by an event that need not come (a relay left for its loss, probed every second until the pair moved back to it, on a pair that had long returned to its direct path); when a search with no end goes on at the pace of its first seconds (every path of a pair whose peer is off, probed again as soon as the last round failed, more often than those of a pair in use, for as long as the machine was off; each move of that search asked for a key again, past the longest wait between key requests, and left a line in the log and an entry among the 32 recent events).
 
 **Where it holds**
 
 - nett-node reports its status when it changes, judged without its counts and measurements, the answers of candidates other than the current one, the NAT it measures and the times that move with them, and at least every 10 minutes (hub.md section 5);
 - Samples go only while a `SampleRequest` lasts, which the Hub renews only while a live view's stream is open, and which a machine holds to at least 1 second apart and at most 60 seconds (hub.md section 5, top.md section 6);
-- The Hub passes samples and reports only to open streams, and keeps none.
+- The Hub passes samples and reports only to open streams, and keeps none;
+- A pair is measured as one in use only while its users send something: the mesh's own messages in the tunnel, and WireGuard's keepalives and handshakes, are subtracted from the byte counts first (mesh.md section 7);
+- A path left for its loss is probed every second only while the pair could go back to it, and until its loss is measured low (mesh.md section 8.2);
+- The rounds of probes that look for a working path to a peer wait a tenth of the time nothing has come from it, at most 30 seconds, and start at once when something does; the moves of the search ask for no key and are no events (mesh.md sections 4.3 and 7).
 
 **Guards**
 
@@ -563,6 +568,28 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:sampling_follows_requests_within_bounds`
 - `nett-hub:streams_are_counted_and_capped`
 - `nett-hub:an_open_stream_brings_the_machines_samples`
+- `nett-mesh:what_the_mesh_and_wireguard_send_by_themselves_is_no_use`
+- `nett-mesh:a_message_read_on_either_side_of_its_count_is_no_use`
+- `nett-mesh:a_users_packet_is_use_at_the_next_reading`
+- `nett-mesh:a_handshake_without_a_session_is_use`
+- `nett-mesh:counts_that_start_again_are_use_once`
+- `nett-mesh:a_message_is_counted_with_its_headers_and_padding`
+- `nett-mesh:only_what_its_users_send_makes_a_pair_active`
+- `nett-mesh:a_pair_nobody_uses_is_probed_rarely_until_someone_does`
+- `nett-mesh:an_idle_pair_is_probed_every_ten_seconds_and_leaves_a_broken_path`
+- `nett-mesh:an_idle_pair_probes_a_new_candidate_for_a_minute`
+- `nett-mesh:a_relay_left_for_loss_is_probed_as_the_others_on_a_direct_path`
+- `nett-mesh:a_relay_whose_loss_ended_is_probed_as_the_others`
+- `nett-mesh:a_silent_peer_is_probed_in_proportion_to_its_silence`
+- `nett-mesh:a_silent_peer_is_probed_at_once_on_request`
+- `nett-mesh:a_peer_that_is_off_is_probed_rarely`
+- `nett-mesh:a_network_that_comes_back_finds_every_peer_at_once`
+- `nett-mesh:a_new_address_of_a_silent_peer_is_probed_at_once`
+- `nett-mesh:a_follower_probes_the_lan_paths_of_a_silent_peer`
+- `nett-mesh:a_silent_peer_is_looked_for_on_one_path_a_round`
+- `nett-mesh:dial_only_pair_meets_after_a_long_outage`
+- `lab:idle` (on kernel WireGuard and on the userspace data plane)
+- `lab:away` (on kernel WireGuard and on the userspace data plane)
 
 **Not yet guarded**: the bytes a site's machines send in a day with no view open, which depends on how often their paths really change; it is measured on real machines after each release that changes what a status holds.
 

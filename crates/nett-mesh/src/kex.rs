@@ -301,8 +301,10 @@ impl Exchange {
             self.retry = None;
         }
         let repeats = self.repeats();
-        // The pair's path changed: what went out on the old one is not waited for
+        // The pair's path changed: what went out on the old one is not waited for, unless the pair is
+        // looking for a silent peer on one path after the other
         let moved = !repeats
+            && pair.heard
             && !self.starting()
             && self.request.as_ref().is_some_and(|r| r.path != pair.path);
         let waits = !moved

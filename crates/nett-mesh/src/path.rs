@@ -17,8 +17,17 @@ use crate::traffic::{Counts, TrafficLoss};
 
 /// Interval of in-tunnel probes when there is traffic.
 pub const TUNNEL_INTERVAL: Duration = Duration::from_secs(1);
+/// And on an idle pair: the peer may need the path before this end does, and this end alone finds it
+/// broken.
+const IDLE_TUNNEL_INTERVAL: Duration = Duration::from_secs(10);
+/// An idle pair is measured as one in use for this long on a new path.
+const SETTLING: Duration = Duration::from_secs(30);
 /// After this many consecutive in-tunnel probes without a reply, enter suspected failure.
 const SUSPECT_AFTER_LOSSES: u32 = 2;
+/// Nothing came from the peer for this long, two probes of an idle pair: the rounds of probes that look
+/// for a working path wait a tenth of the silence, at most [`SILENT_ROUND_MAX`] (section 7).
+pub(crate) const SILENT_AFTER: Duration = Duration::from_secs(20);
+const SILENT_ROUND_MAX: Duration = Duration::from_secs(30);
 /// Number and interval of extra probes on the current path during suspected failure.
 const BURST_COUNT: u32 = 3;
 const BURST_SPACING: Duration = Duration::from_millis(200);
@@ -794,7 +803,7 @@ pub struct PeerPaths {
     last_tunnel_probe: Option<Instant>,
     phase: Phase,
     /// An in-tunnel reply has been received since switching to the current path.
-    tunnel_established: bool,
+    tunnel_established: Option<Instant>,
     /// The best in-tunnel round-trip time (milliseconds) since switching to the current path, used to judge
     /// whether it has become clearly slower.
     best_rtt_ms: Option<f64>,
@@ -838,6 +847,10 @@ pub struct PeerPaths {
     /// Probe every candidate this end probes at the next tick, outside the schedule (design/status.md
     /// section 4.3).
     probe_now: bool,
+    /// When something authenticated last came from the peer, at first when the pair began.
+    heard: Option<Instant>,
+    /// When the latest suspected failure began a round of probes.
+    round_at: Option<Instant>,
     /// The relay on the peer's own machine: its leg to the peer is the peer's loopback, so this end's
     /// probes of it cover the whole path (design/mesh.md section 7.2).
     peer_relay: Option<KeyId>,
@@ -870,7 +883,7 @@ impl PeerPaths {
             last_rx: None,
             last_tunnel_probe: None,
             phase: Phase::Normal,
-            tunnel_established: false,
+            tunnel_established: None,
             best_rtt_ms: None,
             rehandshake_tried: false,
             handshake: None,
@@ -889,6 +902,8 @@ impl PeerPaths {
             punched: None,
             learned: None,
             probe_now: false,
+            heard: None,
+            round_at: None,
             peer_relay: None,
             newly_blocked: None,
             seq: 0,
@@ -962,7 +977,7 @@ impl PeerPaths {
     /// An in-tunnel reply has been received since switching to the current path: a probe sent by this end got
     /// a reply from the peer, so both directions work.
     pub fn tunnel_established(&self) -> bool {
-        self.tunnel_established
+        self.tunnel_established.is_some()
     }
 
     /// The same pair's state for a changed candidate list from a new desired state (design/mesh.md
@@ -1098,6 +1113,28 @@ impl PeerPaths {
     /// does (design/status.md section 4.3).
     pub fn probe_now(&mut self) {
         self.probe_now = true;
+    }
+
+    /// Something authenticated came from the peer, on whatever path.
+    pub fn on_heard(&mut self, now: Instant) {
+        self.heard = Some(now);
+    }
+
+    /// Nothing authenticated has come from the peer for `SILENT_AFTER`.
+    pub fn silent(&self, now: Instant) -> bool {
+        !self.round_wait(now).is_zero()
+    }
+
+    /// How far apart the rounds of probes are while no path works.
+    fn round_wait(&self, now: Instant) -> Duration {
+        let silent = self
+            .heard
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        if silent < SILENT_AFTER {
+            Duration::ZERO
+        } else {
+            (silent / 10).min(SILENT_ROUND_MAX)
+        }
     }
 
     /// How many candidates [`Self::probe_now`] probes: the follower of two `dial-only` ends probes only the
@@ -1368,7 +1405,7 @@ impl PeerPaths {
     /// re-handshake would discard the cookie, so wait for this retry, and during that time do not switch
     /// away for suspected failure (section 8.4).
     pub fn on_cookie(&mut self, now: Instant) {
-        if self.tunnel_established || self.cookie_rounds >= COOKIE_ROUNDS {
+        if self.tunnel_established() || self.cookie_rounds >= COOKIE_ROUNDS {
             return;
         }
         self.cookie_rounds += 1;
@@ -1408,15 +1445,15 @@ impl PeerPaths {
         });
     }
 
-    /// The re-handshake is due and has not completed: when this peer has traffic, re-handshake once more on
-    /// the same relay, by which time the packets on the old path have all arrived; if that still does not
-    /// work, leave it to suspected failure detection (section 8.4).
-    fn check_handshake(&mut self, now: Instant, active: bool) -> Option<Action> {
+    /// The re-handshake is due and has not completed: re-handshake once more on the same relay, by which
+    /// time the packets on the old path have all arrived; if that still does not work, leave it to
+    /// suspected failure detection (section 8.4).
+    fn check_handshake(&mut self, now: Instant) -> Option<Action> {
         let check = self.handshake?;
         if now < check.deadline {
             return None;
         }
-        if check.retried || !active {
+        if check.retried {
             self.handshake = None;
             return None;
         }
@@ -1483,7 +1520,7 @@ impl PeerPaths {
         self.tunnel.record_reply(rtt);
         let ms = rtt.as_secs_f64() * 1000.0;
         self.best_rtt_ms = Some(self.best_rtt_ms.map_or(ms, |b| b.min(ms)));
-        self.tunnel_established = true;
+        self.tunnel_established.get_or_insert(now);
         self.rehandshake_tried = false;
         // An in-tunnel reply means the handshake has completed
         self.handshake = None;
@@ -1560,14 +1597,22 @@ impl PeerPaths {
         c.record_reply(now.saturating_duration_since(sent) + extra_rtt, now);
     }
 
-    /// Called about every 100 ms. `active` means this peer has had traffic in the last 30 seconds.
+    /// Called about every 100 ms. `active` means the pair's users sent something in the last 30 seconds
+    /// (section 7).
     pub fn tick(&mut self, now: Instant, active: bool) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.heard.get_or_insert(now);
         self.expire(now);
         self.reset_lapsed(now);
         self.confirm_blocks(now);
 
-        if let Some(action) = self.check_handshake(now, active) {
+        // On a new path an idle pair is measured as one in use
+        let settling = self
+            .tunnel_established
+            .is_none_or(|t| now.saturating_duration_since(t) < SETTLING);
+        let measured = active || settling;
+
+        if let Some(action) = self.check_handshake(now) {
             actions.push(action);
             return actions;
         }
@@ -1588,8 +1633,14 @@ impl PeerPaths {
             }
             Phase::Suspect { .. } => {}
             Phase::Normal => {
-                if self.tunnel.consecutive_losses >= SUSPECT_AFTER_LOSSES {
+                let all = std::mem::take(&mut self.probe_now);
+                let suspected = self.tunnel.consecutive_losses >= SUSPECT_AFTER_LOSSES;
+                let waits = self
+                    .round_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < self.round_wait(now));
+                if suspected && !waits {
                     // Suspected failure: send extra probes immediately and probe all candidates at the same time
+                    self.round_at = Some(now);
                     let seq = self.send_tunnel(now);
                     actions.push(Action::TunnelProbe { seq });
                     self.phase = Phase::Suspect {
@@ -1600,17 +1651,22 @@ impl PeerPaths {
                     // The current path is probed too: if it still answers, the session was lost, as when a
                     // relay lost the index of this connection or the peer restarted
                     for index in 0..self.candidates.len() {
-                        if self.role != Role::FollowTogether {
+                        if self.role != Role::FollowTogether
+                            || self.candidates[index].kind == PathKind::Lan
+                        {
                             actions.extend(self.probe_candidate(index, now, false));
                         }
                     }
                     return actions;
                 }
-                let all = std::mem::take(&mut self.probe_now);
-                let due = active
-                    && self
-                        .last_tunnel_probe
-                        .is_none_or(|t| now.saturating_duration_since(t) >= TUNNEL_INTERVAL);
+                let interval = if measured || self.tunnel.consecutive_losses > 0 {
+                    TUNNEL_INTERVAL
+                } else {
+                    IDLE_TUNNEL_INTERVAL
+                };
+                let due = self
+                    .last_tunnel_probe
+                    .is_none_or(|t| now.saturating_duration_since(t) >= interval);
                 if due {
                     let seq = self.send_tunnel(now);
                     actions.push(Action::TunnelProbe { seq });
@@ -1621,7 +1677,7 @@ impl PeerPaths {
                     // follower knows which LAN path to take (design/mesh.md section 6)
                     for index in 0..self.candidates.len() {
                         if self.candidates[index].kind == PathKind::Lan
-                            && (all || self.candidate_due(index, now, active))
+                            && (all || self.candidate_due(index, now, measured))
                         {
                             actions.extend(self.probe_candidate(index, now, false));
                         }
@@ -1629,7 +1685,7 @@ impl PeerPaths {
                     return actions;
                 }
                 for index in 0..self.candidates.len() {
-                    if index != self.current && (all || self.candidate_due(index, now, active)) {
+                    if index != self.current && (all || self.candidate_due(index, now, measured)) {
                         let stack = self.fast_recovery(index, now) || self.checking(index, now);
                         actions.extend(self.probe_candidate(index, now, stack));
                     }
@@ -1639,16 +1695,14 @@ impl PeerPaths {
                 // measures the candidates (section 8.2)
                 let checking = self.checking(self.current, now);
                 if (checking || matches!(self.current_kind(), PathKind::Lan | PathKind::Direct))
-                    && (all || self.candidate_due(self.current, now, active))
+                    && (all || self.candidate_due(self.current, now, measured))
                 {
                     actions.extend(self.probe_candidate(self.current, now, checking));
                 }
-                // Both ends switch together on a proposal through the tunnel: while the pair has traffic and the
-                // tunnel has not answered since it moved onto this path, the proposal could not arrive and the
-                // decider would switch alone; an outage there is reported and the choice goes through the Hub
-                // (section 8.4)
-                let proposable =
-                    self.role != Role::DecideTogether || self.tunnel_established || !active;
+                // Both ends switch together on a proposal through the tunnel: while the tunnel has not answered
+                // since the pair moved onto this path, the proposal could not arrive and the decider would
+                // switch alone; an outage there is reported and the choice goes through the Hub (section 8.4)
+                let proposable = self.role != Role::DecideTogether || self.tunnel_established();
                 if !self.hold
                     && proposable
                     && let Some(action) = self.check_improvement(now, active)
@@ -1885,7 +1939,8 @@ impl PeerPaths {
         Some((i, clean, at))
     }
 
-    fn candidate_due(&self, index: usize, now: Instant, active: bool) -> bool {
+    /// `measured`: the pair is measured as one in use.
+    fn candidate_due(&self, index: usize, now: Instant, measured: bool) -> bool {
         if self.learned_lapsed(index, now) || self.candidates[index].blocked {
             return false;
         }
@@ -1896,8 +1951,12 @@ impl PeerPaths {
         let discovering = c.last_reply.is_none()
             && c.first_probe
                 .is_none_or(|t| now.saturating_duration_since(t) < DISCOVERY_WINDOW);
+        // The next round probes it, and a new one, perhaps where the peer is now, does not wait for that
+        if self.silent(now) && !discovering {
+            return false;
+        }
         // A loss check, once begun, sends its probes whether the pair has traffic or not
-        let interval = if !active && !self.checking(index, now) {
+        let interval = if !measured && !discovering && !self.checking(index, now) {
             IDLE_CANDIDATE_INTERVAL
         } else if self.fast_recovery(index, now) {
             // Confirm immediately after the first reply: the reply is later than the most recent probe, which means
@@ -1928,8 +1987,9 @@ impl PeerPaths {
             } else {
                 UNANSWERED_ON_DIRECT
             }
-        } else if better || c.left_for_loss.is_some() {
-            // A path left for its loss returns on a minute of its probes (section 8.2)
+        } else if better || (self.rank(c) == self.current_rank() && !c.loss_recovered()) {
+            // A path left for its loss returns on a minute of its probes (section 8.2), which one of
+            // a worse type than the pair is on now has no use for
             BETTER_TYPE_INTERVAL
         } else if c.kind == self.current_kind() && self.degraded() {
             DEGRADED_INTERVAL
@@ -2018,6 +2078,10 @@ impl PeerPaths {
                 self.tunnel.consecutive_losses = SUSPECT_AFTER_LOSSES;
             }
             return action;
+        }
+        // A silent peer's path is broken, not lossy
+        if self.silent(now) {
+            return None;
         }
         self.leave_lossy(now, active)
     }
@@ -2298,7 +2362,7 @@ impl PeerPaths {
     /// of such a failure is counted as usual, to avoid switching back and forth on a path where probes get
     /// through but WireGuard does not.
     fn record_failure(&mut self, now: Instant) {
-        let established = self.tunnel_established;
+        let established = self.tunnel_established();
         let c = &mut self.candidates[self.current];
         c.left_at = Some(now);
         if established || c.grace_used {
@@ -2537,7 +2601,7 @@ impl PeerPaths {
         self.clear_tunnel_probes();
         self.last_tunnel_reply = None;
         self.last_late_reply = None;
-        self.tunnel_established = false;
+        self.tunnel_established = None;
         self.best_rtt_ms = None;
         self.phase = Phase::Normal;
         self.traffic.clear();
@@ -2783,6 +2847,7 @@ mod tests {
                             self.heard.insert(relay, loss);
                             self.paths.on_relay_report(relay, loss, at);
                         }
+                        self.paths.on_heard(at);
                         self.paths.on_tunnel_reply(seq, at);
                     } else {
                         let heard = match self.paths.candidates[index].route {
@@ -2793,6 +2858,13 @@ mod tests {
                             Some(loss) if loss >= 1.0 => Some((Duration::ZERO, 1.0)),
                             _ => self.far_leg[index].map(|d| (d, 0.0)),
                         };
+                        // The probes through a relay whose path works beyond it come back from the peer;
+                        // else the relay answers for itself
+                        if !self.paths.candidates[index].kind.via_relay()
+                            || !self.tunnel_broken[index]
+                        {
+                            self.paths.on_heard(at);
+                        }
                         self.paths.on_candidate_reply(index, seq, at, extra);
                     }
                 }
@@ -2814,6 +2886,7 @@ mod tests {
                 // With traffic: while the current path works, the peer's packets keep arriving
                 let i = self.paths.current;
                 if self.up[i] && !self.tunnel_broken[i] {
+                    self.paths.on_heard(now);
                     self.paths.on_receive(now);
                 }
                 self.paths.set_busy(self.busy);
@@ -3353,7 +3426,7 @@ mod tests {
         assert_eq!((to, reason), (relay(1), SwitchReason::HighLoss));
     }
 
-    /// An idle pair's in-tunnel probes come minutes apart, and what they showed is old: no loss check
+    /// Nobody meets the loss of an idle pair, and its few probes measure it badly: no loss check
     /// measures anything for it.
     #[test]
     fn an_idle_pair_checks_no_path_for_loss() {
@@ -3599,6 +3672,298 @@ mod tests {
         assert_eq!(back.1, relay(1), "{:?}", sim.switches);
         let took = back.0.saturating_duration_since(clean);
         assert!(took <= Duration::from_secs(100), "took {took:?}");
+    }
+
+    /// A pair moves back from a relay to its direct path, and the relay it had left for loss before that
+    /// is probed as any other: every second only while the pair could go back to it (design/mesh.md
+    /// section 8.2).
+    #[test]
+    fn a_relay_left_for_loss_is_probed_as_the_others_on_a_direct_path() {
+        let mut sim = Sim::new(vec![
+            (direct(), PathKind::Direct),
+            (relay(1), PathKind::Relay),
+            (relay(2), PathKind::Relay),
+        ]);
+        sim.rtt = vec![10 * MS, 32 * MS, 33 * MS];
+        sim.up[0] = false;
+        sim.run(Duration::from_secs(60));
+        let relay = sim.paths.current;
+        sim.loss[relay] = 0.3;
+        sim.run(Duration::from_secs(60));
+        assert_ne!(sim.paths.current, relay, "{:?}", sim.switches);
+        let probes = |sim: &mut Sim, d: u64| {
+            let before = sim.sent_by_kind[relay][0];
+            sim.run(Duration::from_secs(d));
+            sim.sent_by_kind[relay][0] - before
+        };
+        // On the other relay it can go back
+        let sent = probes(&mut sim, 30);
+        assert!(sent >= 25, "sent {sent}");
+        sim.up[0] = true;
+        sim.run(Duration::from_secs(120));
+        assert_eq!(sim.paths.current(), direct(), "{:?}", sim.switches);
+        let sent = probes(&mut sim, 150);
+        assert!(sent <= 11, "sent {sent}");
+        let left = &sim.paths.candidates[relay].left_for_loss;
+        assert!(left.is_some(), "its loss has not been measured low");
+    }
+
+    /// Nor once its loss has been measured low, when nothing takes the pair back to it.
+    #[test]
+    fn a_relay_whose_loss_ended_is_probed_as_the_others() {
+        let mut sim = Sim::new(vec![
+            (relay(1), PathKind::Relay),
+            (relay(2), PathKind::Relay),
+        ]);
+        sim.run(Duration::from_secs(20));
+        sim.loss[0] = 0.3;
+        sim.run(Duration::from_secs(60));
+        assert_eq!(sim.paths.current(), relay(2), "{:?}", sim.switches);
+        sim.loss[0] = 0.0;
+        sim.run(Duration::from_secs(180));
+        assert_eq!(sim.paths.current(), relay(2), "{:?}", sim.switches);
+        let before = sim.sent_by_kind[0][0];
+        sim.run(Duration::from_secs(150));
+        let sent = sim.sent_by_kind[0][0] - before;
+        assert!(sent <= 11, "sent {sent}");
+    }
+
+    /// Every path of an idle pair breaks, as when the peer is off for a while: the first one back is
+    /// found as on a pair in use, not minutes later.
+    #[test]
+    fn an_idle_pair_without_a_working_path_takes_the_first_one_back() {
+        let mut sim = Sim::new(vec![
+            (direct(), PathKind::Direct),
+            (relay(1), PathKind::Relay),
+        ]);
+        sim.idle = true;
+        sim.run(Duration::from_secs(120));
+        sim.up = vec![false; 2];
+        sim.run(Duration::from_secs(20 * 60));
+        for (path, to) in [(1, relay(1)), (0, direct())] {
+            sim.up = vec![false; 2];
+            sim.run(Duration::from_secs(3 * 60));
+            sim.up[path] = true;
+            sim.run(Duration::from_secs(20));
+            assert_eq!(sim.paths.current(), to, "{:?}", sim.switches);
+            assert!(sim.paths.tunnel_established(), "{:?}", sim.switches);
+        }
+    }
+
+    /// A pair nobody uses: one probe in the tunnel every 10 seconds and one of each candidate every 5
+    /// minutes, all of a pair in use on a new path until it has answered for 30 seconds, and a path
+    /// that breaks is left within seconds (design/mesh.md section 7).
+    #[test]
+    fn an_idle_pair_is_probed_every_ten_seconds_and_leaves_a_broken_path() {
+        for offset in 0..20 {
+            let mut sim = Sim::new(vec![
+                (direct(), PathKind::Direct),
+                (relay(1), PathKind::Relay),
+                (relay(2), PathKind::Relay),
+            ]);
+            sim.rtt = vec![10 * MS, 32 * MS, 33 * MS];
+            sim.idle = true;
+            sim.run(Duration::from_secs(120));
+            let count = |sim: &Sim, tunnel: usize| -> u32 {
+                sim.sent_by_kind.iter().map(|k| k[tunnel]).sum()
+            };
+            let before = (count(&sim, 0), count(&sim, 1));
+            sim.run(Duration::from_secs(600));
+            assert_eq!(count(&sim, 1) - before.1, 60, "in the tunnel");
+            assert_eq!(count(&sim, 0) - before.0, 6, "of the three paths");
+            sim.run(offset * Duration::from_millis(537));
+            assert!(sim.switches.is_empty(), "{:?}", sim.switches);
+
+            let broke = sim.now;
+            sim.up[0] = false;
+            sim.run(Duration::from_secs(15));
+            let [(at, _, _, SwitchReason::Unreachable)] = sim.switches[..] else {
+                panic!("{:?}", sim.switches);
+            };
+            let took = at.saturating_duration_since(broke);
+            assert!(took <= Duration::from_secs(13), "took {took:?}");
+            let on_new = count(&sim, 1);
+            sim.run(Duration::from_secs(12));
+            assert!(count(&sim, 1) - on_new >= 11, "measured fully at first");
+            sim.run(Duration::from_secs(60));
+            let settled = count(&sim, 1);
+            sim.run(Duration::from_secs(60));
+            assert_eq!(count(&sim, 1) - settled, 6);
+        }
+    }
+
+    /// Every path of a pair is down for `outage` or up to 30 seconds longer (up to 10 for one of a few
+    /// seconds), then the relay it was not on works again: the longest until the pair is on it.
+    fn back_after(outage: Duration, idle: bool, heard: bool) -> Duration {
+        let after = |offset: u32| {
+            let mut sim = Sim::new(vec![
+                (direct(), PathKind::Direct),
+                (relay(1), PathKind::Relay),
+            ]);
+            sim.idle = idle;
+            sim.run(Duration::from_secs(120));
+            sim.up = vec![false; 2];
+            let step = if outage < SILENT_AFTER { 500 } else { 1_500 };
+            sim.run(outage + offset * Duration::from_millis(step));
+            assert_eq!(sim.paths.current(), direct(), "{:?}", sim.switches);
+            let back = sim.now;
+            sim.up[1] = true;
+            if heard {
+                sim.paths.on_heard(sim.now);
+            }
+            sim.run(Duration::from_secs(60));
+            let (at, to, _, _) = *sim.switches.last().expect("back");
+            assert_eq!(to, relay(1));
+            at.saturating_duration_since(back)
+        };
+        (0..20).map(after).max().expect("runs")
+    }
+
+    /// Nothing comes from the peer: the rounds of probes wait a tenth of the silence, at most 30
+    /// seconds, so a short outage ends as soon as before and a long one costs little; the peer being
+    /// heard starts a round at once (design/mesh.md section 7).
+    #[test]
+    fn a_silent_peer_is_probed_in_proportion_to_its_silence() {
+        for idle in [false, true] {
+            let round = Duration::from_secs(3);
+            for (outage, wait) in [(5, 0), (60, 9), (200, 23), (3_600, 30)] {
+                let took = back_after(Duration::from_secs(outage), idle, false);
+                let limit = Duration::from_secs(wait) + round;
+                assert!(took <= limit, "{outage} s: {took:?}");
+                let heard = back_after(Duration::from_secs(outage), idle, true);
+                assert!(heard <= round, "{outage} s, heard: {heard:?}");
+            }
+
+            let mut sim = Sim::new(vec![
+                (direct(), PathKind::Direct),
+                (relay(1), PathKind::Relay),
+                (relay(2), PathKind::Relay),
+            ]);
+            sim.idle = idle;
+            sim.run(Duration::from_secs(120));
+            sim.up = vec![false; 3];
+            sim.run(Duration::from_secs(600));
+            let before = sim.candidate_probes;
+            sim.run(Duration::from_secs(600));
+            let sent = sim.candidate_probes - before;
+            assert!((55..=60).contains(&sent), "sent {sent}");
+        }
+    }
+
+    /// A request to probe now does not wait for the next round.
+    #[test]
+    fn a_silent_peer_is_probed_at_once_on_request() {
+        let mut sim = Sim::new(vec![
+            (direct(), PathKind::Direct),
+            (relay(1), PathKind::Relay),
+        ]);
+        sim.run(Duration::from_secs(120));
+        sim.up = vec![false; 2];
+        sim.run(Duration::from_secs(3_600));
+        for _ in 0..5 {
+            let before = sim.candidate_probes;
+            sim.paths.probe_now();
+            sim.run(Duration::from_secs(2));
+            assert!(sim.candidate_probes - before >= 2);
+            sim.run(Duration::from_secs(5));
+        }
+    }
+
+    /// The peer was off and is on again somewhere else, which the Hub tells before anything comes from
+    /// it: the new address is probed at once, not with the next round (design/mesh.md section 7).
+    #[test]
+    fn a_new_address_of_a_silent_peer_is_probed_at_once() {
+        for offset in 0..10 {
+            let mut sim = Sim::new(vec![(direct(), PathKind::Direct); 2]);
+            let new = "192.0.2.77:51820".parse().expect("address");
+            let routes = vec![
+                (direct(), PathKind::Direct),
+                (Route::Direct(new), PathKind::Direct),
+            ];
+            sim.paths = PeerPaths::new(routes[..1].to_vec(), Role::Decide, None).expect("paths");
+            sim.run(Duration::from_secs(60));
+            sim.up[0] = false;
+            sim.run(Duration::from_secs(3_600) + offset * Duration::from_millis(3_300));
+            let told = sim.now;
+            sim.paths = sim.paths.reconfigured(routes, None).expect("paths");
+            sim.run(Duration::from_secs(20));
+            let (at, to, ..) = *sim.switches.last().expect("on the new address");
+            assert_eq!(to, Route::Direct(new));
+            let took = at.saturating_duration_since(told);
+            assert!(took <= Duration::from_secs(5), "took {took:?}");
+        }
+    }
+
+    /// Relays that answer for themselves show no better way to a silent peer, nor does its tunnel lose
+    /// packets rather than carry none: the pair tries them in turn, one with each round, and is moved
+    /// by nothing else, not even the path the user has just chosen (design/mesh.md section 8.2).
+    #[test]
+    fn a_silent_peer_is_looked_for_on_one_path_a_round() {
+        for role in [Role::Decide, Role::DecideTogether] {
+            let routes = vec![
+                (direct(), PathKind::Direct),
+                (relay(1), PathKind::Relay),
+                (relay(2), PathKind::Relay),
+            ];
+            let mut sim = Sim::with_role(routes.clone(), role);
+            sim.run(Duration::from_secs(120));
+            sim.up[0] = false;
+            sim.tunnel_broken = vec![true; 3];
+            sim.fix_on_rehandshake = false;
+            sim.run(Duration::from_secs(300));
+            let before = (sim.switches.len(), sim.lost.len(), sim.proposals.len());
+            sim.run(Duration::from_secs(600));
+            let chosen = choose(Some(through(2)), None);
+            sim.paths = sim.paths.reconfigured(routes, chosen).expect("paths");
+            sim.run(Duration::from_secs(600));
+            assert_eq!(sim.proposals.len(), before.2, "{:?}", sim.proposals);
+            let moves: Vec<_> = sim.switches[before.0..].iter().map(|s| s.3).collect();
+            let failures = moves.iter().filter(|r| **r == SwitchReason::Unreachable);
+            let rounds = failures.count() + sim.lost.len() - before.1;
+            assert!((36..=40).contains(&rounds), "{role:?}: {rounds} rounds");
+            let others = [SwitchReason::Unreachable, SwitchReason::HandshakeIncomplete];
+            assert!(moves.iter().all(|r| others.contains(r)), "{moves:?}");
+        }
+    }
+
+    /// The follower of two `dial-only` ends probes its LAN paths in each round too: behind another
+    /// NAT inside the LAN, only its own probes open the way (design/mesh.md section 6).
+    #[test]
+    fn a_follower_probes_the_lan_paths_of_a_silent_peer() {
+        let mut sim = Sim::with_role(
+            vec![(direct(), PathKind::Lan), (relay(1), PathKind::Relay)],
+            Role::FollowTogether,
+        );
+        sim.run(Duration::from_secs(120));
+        sim.up = vec![false; 2];
+        sim.run(Duration::from_secs(600));
+        let before = [sim.sent_by_kind[0][0], sim.sent_by_kind[1][0]];
+        sim.run(Duration::from_secs(600));
+        let sent = sim.sent_by_kind[0][0] - before[0];
+        assert!((18..=20).contains(&sent), "sent {sent}");
+        assert_eq!(sim.sent_by_kind[1][0], before[1], "the decider's");
+    }
+
+    /// A candidate added while nobody uses the pair gets its first minute of probes all the same: its
+    /// peer may be about to start answering there.
+    #[test]
+    fn an_idle_pair_probes_a_new_candidate_for_a_minute() {
+        let mut sim = Sim::new(vec![
+            (direct(), PathKind::Direct),
+            (relay(1), PathKind::Relay),
+        ]);
+        sim.idle = true;
+        sim.up[1] = false;
+        sim.run(Duration::from_secs(50));
+        assert!(sim.sent_by_kind[1][0] >= 48, "{:?}", sim.sent_by_kind);
+        sim.run(Duration::from_secs(20));
+        let before = sim.sent_by_kind[1][0];
+        sim.run(Duration::from_secs(200));
+        assert!(
+            sim.sent_by_kind[1][0] - before <= 1,
+            "{:?}",
+            sim.sent_by_kind
+        );
     }
 
     #[test]
@@ -4166,7 +4531,7 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_or_idle_rehandshake_is_not_repeated() {
+    fn a_completed_rehandshake_is_not_repeated_and_one_of_an_idle_pair_is() {
         let routes = vec![(relay(1), PathKind::Relay), (relay(2), PathKind::Relay)];
         let now = Instant::now();
         // WireGuard reports the handshake as complete
@@ -4180,16 +4545,22 @@ mod tests {
             !later.iter().any(|a| matches!(a, Action::Switch { .. })),
             "{later:?}"
         );
-        // No traffic: no packet triggers a handshake, so it does not count as not completed
+        // An idle pair is probed in the tunnel on its new path, which asks WireGuard for the handshake
         let mut idle = PeerPaths::new(routes, Role::DecideTogether, None).expect("routes");
         assert!(idle.adopt(1, SwitchReason::Rotation, now).is_some());
         assert!(idle.handshake_due(now + Duration::from_secs(1)));
         let later = idle.tick(now + Duration::from_secs(1), false);
         assert!(
-            !later.iter().any(|a| matches!(a, Action::Switch { .. })),
+            matches!(
+                later[..],
+                [Action::Switch {
+                    rehandshake: true,
+                    reason: SwitchReason::HandshakeIncomplete,
+                    ..
+                }]
+            ),
             "{later:?}"
         );
-        assert!(!idle.needs_fine_ticks(now + Duration::from_secs(1)));
     }
 
     #[test]

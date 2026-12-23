@@ -88,6 +88,14 @@ pub fn clear_link(underlay: &Underlay, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Pulls the node's cable, or puts it back: its interface keeps its addresses and routes.
+pub fn set_plugged(underlay: &Underlay, name: &str, plugged: bool) -> anyhow::Result<()> {
+    let [_, (ns, port)] = link_ends(underlay, name)?;
+    let state = if plugged { "up" } else { "down" };
+    run("ip", ["-n", &ns, "link", "set", &port, state])?;
+    Ok(())
+}
+
 /// Blocks all outbound and inbound UDP of the node (TCP is not affected).
 pub fn block_udp(name: &str) -> anyhow::Result<()> {
     let ns = crate::net::netns(name);

@@ -848,6 +848,16 @@ jobs:
             scenarios: |
               Scenario 28: the direct path loses 20% for five minutes, the pair leaves it once and returns when the loss ends | lossy-direct --topology crates/nett-lab/topologies/failover.toml
               Scenario 41: with the key exchange dropped there is no WireGuard session and a key in use stays; keys lost by a restart, under loss and with a clock an hour off are agreed again | key-exchange --topology crates/nett-lab/topologies/failover.toml
+          - group: idle
+            title: Idle pairs
+            scenarios: |
+              Scenario 42: a pair nobody uses carries a few probes a minute, leaves a broken path all the same, and returns to direct once used | idle --topology crates/nett-lab/topologies/failover.toml
+              Scenario 42 with both ends on the userspace data plane | idle --userspace a --userspace b --topology crates/nett-lab/topologies/failover.toml
+          - group: away
+            title: Machines that are off
+            scenarios: |
+              Scenario 43: a peer off the network for minutes costs little, and the pair works again within seconds of the return of either end | away --topology crates/nett-lab/topologies/failover.toml
+              Scenario 43 with both ends on the userspace data plane | away --userspace a --userspace b --topology crates/nett-lab/topologies/failover.toml
           - group: load
             title: Congestion and userspace data plane
             scenarios: |

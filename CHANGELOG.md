@@ -4,6 +4,18 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- Two machines that send each other nothing are measured much less: one probe in the tunnel every 10
+  seconds instead of every second, and one of each other path every 5 minutes. A path that breaks
+  meanwhile is still left within about 12 seconds, before anyone needs it, and the first packet
+  brings the full measurement back.
+- A relay a pair left because it lost packets is no longer probed every second after the pair has
+  returned to its direct path.
+- A machine that is off costs the others little: the longer nothing comes from it, the less often its
+  paths are probed, down to once every 30 seconds instead of about once a second for as long as it was
+  off. It is found at once when it sends anything, and so are all machines when the network of the
+  machine that looks for them comes back. The paths tried meanwhile no longer fill the log and the
+  list of recent events.
+
 ## [0.19.1] - 2026-12-23
 
 This release connects to 0.19.0 and 0.18, so the machines, the Hub and the computers that sign the

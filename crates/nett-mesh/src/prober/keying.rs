@@ -8,14 +8,12 @@ use std::time::{Duration, Instant};
 use nett_core::id::NodeId;
 use nett_trust::keys::X25519PublicKey;
 
-use super::{
-    ACTIVE_WINDOW, CandidateMeta, Incoming, Outgoing, Peer, Prober, Together, Via, relay_probe,
-};
+use super::{CandidateMeta, Incoming, Outgoing, Peer, Prober, Together, Via, relay_probe};
 use crate::dataplane::UdpPort;
 use crate::event::Event;
 use crate::kex::{Agreed, Exchange, KeyHeader, Pair, SETTLE, relayed};
 use crate::key::{PresharedKey, PrivateKey};
-use crate::path::{PathKind, Route};
+use crate::path::{PathKind, Route, SILENT_AFTER};
 use crate::probe::ProbeKey;
 
 /// A member is heard while something authenticated came from it within this long: longer than the
@@ -268,11 +266,27 @@ impl Prober {
 
     /// Something authenticated came from the peer. One heard again after a silence is asked at once.
     pub(super) fn hear(&mut self, peer: &NodeId, at: Instant) {
+        self.hear_anyone(at);
+        if let Some(paths) = self.peers.get_mut(peer).and_then(|p| p.paths.as_mut()) {
+            paths.on_heard(at);
+        }
         if let Some(k) = self.keying(peer) {
             if !k.is_heard(at) {
                 k.exchange.hurry();
             }
             k.heard = Some(at);
+        }
+    }
+
+    /// Something authenticated came from a peer or a relay. The first after a silence of them all shows
+    /// this machine's own network back or changed, and every pair may have a path again (section 7).
+    pub(super) fn hear_anyone(&mut self, at: Instant) {
+        if let Some(last) = self.heard.replace(at)
+            && at.saturating_duration_since(last) >= SILENT_AFTER
+        {
+            for paths in self.peers.values_mut().filter_map(|p| p.paths.as_mut()) {
+                paths.probe_now();
+            }
         }
     }
 
@@ -288,9 +302,7 @@ impl Prober {
         let peer = self.peers.get_mut(id).filter(|p| p.linked)?;
         let mut keying = peer.keying.take()?;
         let way = peer.key_way(&keying);
-        let active = peer
-            .last_activity
-            .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_WINDOW);
+        let active = peer.active(now);
         let out = way.and_then(|(to, way)| {
             // Every path was tried: the next round over them begins
             let again = keying.tried(to);
