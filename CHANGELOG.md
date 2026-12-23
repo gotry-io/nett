@@ -15,6 +15,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   off. It is found at once when it sends anything, and so are all machines when the network of the
   machine that looks for them comes back. The paths tried meanwhile no longer fill the log and the
   list of recent events.
+- When the relay a pair uses stops, the pair goes straight to another relay's UDP port if that
+  answers. Now and then it went to that relay over TLS first and moved again at once, which could
+  lose the first packets of a new connection.
 
 ## [0.19.1] - 2026-12-23
 

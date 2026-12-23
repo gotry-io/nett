@@ -151,7 +151,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A failover, and the relay a `dial-only` decider proposes through the Hub, take only a path that answered since the failure was suspected, and the earlier replies of the paths that did not answer no longer make them a better path (mesh.md sections 8.2 and 8.4);
 - A `dial-only` decider proposes a better path through the tunnel only once the tunnel has answered since the pair moved onto the current path (mesh.md section 8.4);
 - A `dial-only` end carries out a switch both ends agreed on before it measures in the same step, so what it measures is about the path the pair is on (mesh.md section 8.4);
-- When several better types answer, the switch goes to the best of them, not through each in turn (mesh.md section 8.2);
+- When several better types answer, the switch goes to the best of them, not through each in turn, and a failover goes where that rule would take the pair next, so an outage costs one move and one handshake: both choose by the same rule (mesh.md section 8.2);
 - A plain endpoint is recorded as blocked, and avoided from then on, only once its failure lasts: 5 minutes without an answer while obfuscated UDP carries the pair, or a second failure within the hour; one failure it recovers from, such as a first handshake lost at start-up, records nothing, and a failure of obfuscated UDP to the same peer ends the suspicion, as the peer or the network was down (obfuscation.md section 5);
 - A pair on the obfuscated path to the peer's own port moves to a much faster relay only over obfuscated UDP: being faster never gives up obfuscation (mesh.md section 8.2, obfuscation.md section 5);
 - A path the user chose is of a better type than every other, under the same rules: it is left when it fails, returns on its own answers and waits out its failures, and only being faster never takes the pair off it (mesh.md section 8.6);
@@ -206,6 +206,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_pair_proposes_through_the_tunnel_only_once_it_answers`
 - `nett-mesh:a_proposal_carried_out_with_an_outage_of_the_path_left_is_not_undone`
 - `nett-mesh:a_recovery_goes_to_the_best_type_that_answers`
+- `nett-mesh:a_failover_goes_to_the_type_the_pair_would_move_to_next`
 - `nett-mesh:one_failure_that_recovers_records_no_block`
 - `nett-mesh:a_second_failure_within_the_hour_records_the_block`
 - `nett-mesh:a_peer_that_restarts_records_no_block`

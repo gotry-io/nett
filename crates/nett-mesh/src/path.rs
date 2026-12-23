@@ -2312,9 +2312,11 @@ impl PeerPaths {
     /// relays with `relays_only`, only a refuge the loss checks measured clean with `clean`) that
     /// answered since `fresh_since`, a path measured end to end before one measured only to its relay
     /// (section 7.2), then a path the user chose, then the best score; a path through a relay broken
-    /// beyond it, or one still waiting after its failures, only when nothing else answered. A
-    /// candidate whose last reply came before the failure began is not a target: it may have failed
-    /// with the current path, and its probe since not yet timed out.
+    /// beyond it, or one still waiting after its failures, only when nothing else answered. When the
+    /// pair would leave that one at once for a better type that answered as well, it goes there
+    /// instead: a second move costs a second handshake. A candidate whose last reply came before the
+    /// failure began is not a target: it may have failed with the current path, and its probe since
+    /// not yet timed out.
     fn failover_target(
         &self,
         fresh_since: Instant,
@@ -2322,27 +2324,59 @@ impl PeerPaths {
         relays_only: bool,
         clean: bool,
     ) -> Option<usize> {
+        let answered = |i: usize, c: &Candidate, others: bool| {
+            i != self.current
+                && c.last_reply.is_some_and(|t| t >= fresh_since)
+                && (!clean || (self.refuge(i, now) && self.measured_clean(i, fresh_since)))
+                && (!relays_only || matches!(c.route, Route::Relay { .. }))
+                && (!others || (!c.broken_beyond(now) && c.settled(now)))
+        };
         let best = |others: bool| {
-            self.candidates
+            let (i, c) = self
+                .candidates
                 .iter()
                 .enumerate()
-                .filter(|(i, c)| {
-                    *i != self.current && c.last_reply.is_some_and(|t| t >= fresh_since)
-                })
-                .filter(|(i, _)| {
-                    !clean || (self.refuge(*i, now) && self.measured_clean(*i, fresh_since))
-                })
-                .filter(|(_, c)| !relays_only || matches!(c.route, Route::Relay { .. }))
-                .filter(|(_, c)| !others || !c.broken_beyond(now))
-                .filter(|(_, c)| !others || c.settled(now))
+                .filter(|(i, c)| answered(*i, c, others))
                 .filter_map(|(i, c)| {
                     let order = (!self.whole(c), self.preference(c));
-                    c.stats.score(c.kind).map(|s| (i, order, s))
+                    c.stats.score(c.kind).map(|s| ((i, c), order, s))
                 })
                 .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
-                .map(|(i, _, _)| i)
+                .map(|(found, _, _)| found)?;
+            self.better_type(self.rank(c), now, |i, c| answered(i, c, others))
+                .or(Some(i))
         };
         best(true).or_else(|| best(false))
+    }
+
+    /// The candidate a pair on a path of rank `than` moves to for its type, whatever the scores
+    /// (section 8.2): one with 2 consecutive replies, the wait after its failures over, and, left
+    /// while losing packets, measured low since. The best type of those, and the best score among
+    /// equals. A path the user chose comes before every type, and is taken once its relay answers:
+    /// the peer may have no way to report its own leg, and a break beyond the relay is a failure like
+    /// any other.
+    fn better_type(
+        &self,
+        than: Rank,
+        now: Instant,
+        among: impl Fn(usize, &Candidate) -> bool,
+    ) -> Option<usize> {
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                self.rank(c) < than
+                    && (self.whole(c) || self.is_chosen(c))
+                    && !c.broken_beyond(now)
+                    && c.stats.consecutive_successes >= BETTER_TYPE_SUCCESSES
+                    && c.healthy_since.is_some()
+                    && c.settled(now)
+                    && c.loss_recovered()
+                    && among(*i, c)
+            })
+            .filter_map(|(i, c)| c.stats.score(c.kind).map(|s| (i, self.rank(c), s)))
+            .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
+            .map(|(i, _, _)| i)
     }
 
     /// Decides to switch to candidate `target`: for a two-ended switchover, propose first.
@@ -2398,29 +2432,8 @@ impl PeerPaths {
                     .zip(current_score)
                     .is_some_and(|(direct, relay)| direct * DIRECT_RETURN_RATIO <= relay)
         };
-        // Better type: 2 consecutive replies, the backoff after failure is satisfied, and a path left
-        // while losing packets has measured low loss since; the best type of those, the first listed
-        // among equals. A path the user chose comes before every type, and is taken once its relay
-        // answers: the peer may have no way to report its own leg, and a break beyond the relay is a
-        // failure like any other
-        let better_type = self
-            .candidates
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| {
-                *i != self.current
-                    && self.rank(c) < current_rank
-                    && (self.whole(c) || self.is_chosen(c))
-                    && !c.broken_beyond(now)
-                    && c.stats.consecutive_successes >= BETTER_TYPE_SUCCESSES
-                    && c.healthy_since.is_some()
-                    && c.settled(now)
-                    && c.loss_recovered()
-                    && returns(c)
-            })
-            .min_by_key(|(_, c)| self.rank(c));
-        if let Some((i, c)) = better_type {
-            let reason = if self.preference(c) < current_rank.0 {
+        if let Some(i) = self.better_type(current_rank, now, |_, c| returns(c)) {
+            let reason = if self.preference(&self.candidates[i]) < current_rank.0 {
                 SwitchReason::Chosen
             } else {
                 SwitchReason::BetterType
@@ -4082,6 +4095,48 @@ mod tests {
             took <= Duration::from_millis(3600),
             "detection took {took:?}"
         );
+    }
+
+    /// The rule that takes a better type does not count a candidate's loss, so a failover that did, a
+    /// probe lost while the pair started, would go to TLS and be followed at once by a second move
+    /// with a second handshake: it takes what that rule would, the best of them by score.
+    #[test]
+    fn a_failover_goes_to_the_type_the_pair_would_move_to_next() {
+        for role in [Role::Decide, Role::DecideTogether] {
+            let mut sim = Sim::with_role(
+                vec![
+                    (relay(1), PathKind::Relay),
+                    (relay(2), PathKind::Relay),
+                    (relay(3), PathKind::Relay),
+                    (relay_tls(3), PathKind::RelayTls),
+                ],
+                role,
+            );
+            assert_eq!(sim.paths.current(), relay(1));
+            sim.rtt[1] = 8 * MS;
+            // The other relays did not know the peer yet when its first probes came
+            sim.up[1] = false;
+            sim.up[2] = false;
+            sim.run(Duration::from_secs(1));
+            sim.up = vec![true; 4];
+            sim.run(Duration::from_secs(20));
+            assert!(sim.paths.candidates[2].stats.loss_rate() > 0.0);
+            assert!(sim.switches.is_empty(), "{:?}", sim.switches);
+
+            sim.up[0] = false;
+            if role == Role::DecideTogether {
+                while sim.lost.is_empty() {
+                    sim.run(TICK);
+                }
+                let (at, since) = sim.lost[0];
+                assert_eq!(sim.paths.best_other_relay(since, at), Some(2));
+                continue;
+            }
+            sim.run(Duration::from_secs(10));
+            assert_eq!(sim.switches.len(), 1, "{:?}", sim.switches);
+            assert_eq!(sim.switches[0].1, relay(3));
+            assert_eq!(sim.switches[0].3, SwitchReason::Unreachable);
+        }
     }
 
     #[test]
