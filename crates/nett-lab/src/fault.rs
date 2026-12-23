@@ -321,6 +321,31 @@ pub fn block_udp_port_toward(name: &str, port: u16, to: &[std::net::IpAddr]) -> 
     Ok(())
 }
 
+/// Drops TCP that leaves the node toward each address in `to`, beside a fault on its UDP: the node
+/// has no TLS leg to a relay there either.
+pub fn block_tcp_toward(name: &str, to: &[std::net::IpAddr]) -> anyhow::Result<()> {
+    let ns = crate::net::netns(name);
+    let drops: String = to
+        .iter()
+        .map(|to| {
+            let family = if to.is_ipv4() { "ip" } else { "ip6" };
+            format!(" {family} daddr {to} meta l4proto tcp drop;")
+        })
+        .collect();
+    let rules = format!(
+        "table inet {FAULT_TABLE} {{\n\
+         chain out_tcp {{ type filter hook output priority 0;{drops} }}\n\
+         }}\n"
+    );
+    run_with_input(
+        "ip",
+        ["netns", "exec", &ns, "nft", "-f", "-"],
+        Some(rules.as_bytes()),
+        COMMAND_TIMEOUT,
+    )?;
+    Ok(())
+}
+
 /// Drops every plain WireGuard message to and from the node, on any port, outside the mesh
 /// interface: stands in for a censor that identified its WireGuard traffic, so only obfuscated UDP
 /// reaches it (design/obfuscation.md section 1).
@@ -366,8 +391,8 @@ pub fn drop_key_messages(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lifts [`block_udp`], [`block_udp_with`], [`block_udp_port_toward`], [`drop_plain_wireguard`] or
-/// [`drop_key_messages`].
+/// Lifts [`block_udp`], [`block_udp_with`], [`block_udp_port_toward`], [`block_tcp_toward`],
+/// [`drop_plain_wireguard`] or [`drop_key_messages`].
 pub fn unblock_udp(name: &str) -> anyhow::Result<()> {
     let ns = crate::net::netns(name);
     run(

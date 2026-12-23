@@ -1,6 +1,7 @@
 //! A relay the peer's WireGuard port cannot reach (design/mesh.md section 7.1, design/prototype.md
-//! scenario 27): the network drops what leaves b's WireGuard port toward r1, while b's other ports
-//! reach r1. Every path through r1 needs that leg, so a settles on r2 over TLS and stays there.
+//! scenario 27): the network drops what leaves b's WireGuard port toward r1, and b's TLS to r1, while
+//! b's other UDP ports reach r1. Every path through r1 needs a leg to b, so a settles on r2 over TLS
+//! and stays there. With b's TLS passing, b could meet a at r1 over it.
 
 use std::path::Path;
 use std::time::Duration;
@@ -42,6 +43,7 @@ pub fn relay_port_block(topology: &Path, nett: &Path, out: &Path) -> anyhow::Res
     let (a, b) = (node("a")?, node("b")?);
     let r1 = lab.underlay.public_ipv4("r1").context("r1's address")?;
     crate::fault::block_udp_port_toward("b", material::LISTEN_PORT, &[r1.into()])?;
+    crate::fault::block_tcp_toward("b", &[r1.into()])?;
 
     let relays = ["r1", "r2"];
     let links = relays
