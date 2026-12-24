@@ -18,6 +18,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 - When the relay a pair uses stops, the pair goes straight to another relay's UDP port if that
   answers. Now and then it went to that relay over TLS first and moved again at once, which could
   lose the first packets of a new connection.
+- A pair that leaves a lossy path for TLS, the only path measured to lose almost nothing, stays there
+  until another is measured so. In 0.19.1 it could move at once to a relay's UDP port that had just
+  been found lossy as well, and leave that again seconds later.
 
 ## [0.19.1] - 2026-12-23
 

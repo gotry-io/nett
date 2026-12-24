@@ -73,7 +73,7 @@ const DIRECT_RETURN_RATIO: f64 = 0.85;
 /// to be sustained for [`LOSSY_HOLD`] (ADR 0021).
 const LOSSY_LOSSES: usize = 2;
 const LOSSY_HOLD: Duration = Duration::from_secs(5);
-/// A path left while losing packets is taken back once at least this many of its probes since then
+/// A path held for its loss ([`HeldForLoss`]) is taken once at least this many of its probes since then
 /// have results, with at most [`LOSS_RETURN_LOSSES`] lost among the latest of them (about a minute at
 /// one probe a second), and a loss check begun since then finds it clean (section 8.2): judged again
 /// at every probe, the latest of them alone come out low by chance within hours on a path still
@@ -378,9 +378,10 @@ struct Candidate {
     /// of the relay say nothing about that leg, so until the peer reports it working the relay is not taken
     /// as recovered (section 8.2).
     beyond: Option<Instant>,
-    /// Left while losing packets: the results of its probes since. A lossy path still answers most
-    /// probes, so a run of replies says nothing about its loss rate (section 8.2).
-    left_for_loss: Option<LeftForLoss>,
+    /// Left while losing packets, or passed over for its loss when the pair left another: the results
+    /// of its probes since. A lossy path still answers most probes, so a run of replies says nothing
+    /// about its loss rate (section 8.2).
+    held_for_loss: Option<HeldForLoss>,
     /// When it was last left for its loss.
     lost_at: Option<Instant>,
     /// Its probes in the loss check under way, and the results of the latest one it completed.
@@ -416,10 +417,11 @@ impl LossRecord {
     }
 }
 
-/// A path left while losing packets: the results of its probes since, and since when the latest of
-/// them have shown its loss low.
+/// A path no rule takes for its type or its score until its loss is measured low: the results of its
+/// probes since it was left or passed over for it, and since when the latest of them have shown it
+/// low.
 #[derive(Debug, Clone, Copy, Default)]
-struct LeftForLoss {
+struct HeldForLoss {
     record: LossRecord,
     low_since: Option<Instant>,
     /// It was left for its loss before, a short time ago.
@@ -489,7 +491,7 @@ impl Candidate {
             grace_used: false,
             far_leg: false,
             beyond: None,
-            left_for_loss: None,
+            held_for_loss: None,
             lost_at: None,
             checked: None,
             measured: None,
@@ -512,9 +514,9 @@ impl Candidate {
     }
 
     fn record_result(&mut self, ok: bool, now: Instant) {
-        if let Some(left) = &mut self.left_for_loss {
-            left.record.push(ok);
-            left.low_since = left.record.low().then(|| left.low_since.unwrap_or(now));
+        if let Some(held) = &mut self.held_for_loss {
+            held.record.push(ok);
+            held.low_since = held.record.low().then(|| held.low_since.unwrap_or(now));
         }
         // A check holds the results of its own probes only, as every path in it is probed the same
         if let Some(check) = self.checked.as_mut().filter(|check| !check.done()) {
@@ -530,21 +532,21 @@ impl Candidate {
         }
     }
 
-    /// Left while losing packets, and from when on its probes have shown its loss low for long enough.
+    /// Held for its loss, and from when on its probes have shown it low for long enough.
     fn loss_low_from(&self) -> Option<Instant> {
-        let left = self.left_for_loss?;
-        let longer = if left.again {
+        let held = self.held_for_loss?;
+        let longer = if held.again {
             LOSS_RETURN_AGAIN
         } else {
             Duration::ZERO
         };
-        left.low_since.map(|since| since + longer)
+        held.low_since.map(|since| since + longer)
     }
 
-    /// Not left while losing packets, or its loss has been measured low since: few of its latest
-    /// probes lost for long enough, and a loss check begun since then found it clean (section 8.2).
+    /// Not held for its loss, or that has been measured low since: few of its latest probes lost for
+    /// long enough, and a loss check begun since then found it clean (section 8.2).
     fn loss_recovered(&self) -> bool {
-        self.left_for_loss.is_none()
+        self.held_for_loss.is_none()
             || self
                 .loss_low_from()
                 .is_some_and(|from| self.measured.is_some_and(|m| m.began >= from && m.clean()))
@@ -1764,7 +1766,7 @@ impl PeerPaths {
     fn fast_recovery(&self, index: usize, now: Instant) -> bool {
         let c = &self.candidates[index];
         self.rank(c) < self.current_rank()
-            && c.left_for_loss.is_none()
+            && c.held_for_loss.is_none()
             && c.left_at
                 .is_some_and(|t| now.saturating_duration_since(t) < FAST_RECOVERY_WINDOW)
             && backoff(&c.failures, now).is_zero()
@@ -1968,7 +1970,7 @@ impl PeerPaths {
             }
         } else if self.checking(index, now) {
             LOSS_CHECK_INTERVAL
-        } else if better && first_reply && c.left_for_loss.is_none() {
+        } else if better && first_reply && c.held_for_loss.is_none() {
             // A better-type candidate just got a reply: probe once more soon to confirm, without waiting for the
             // next interval
             CONFIRM_INTERVAL
@@ -2537,6 +2539,25 @@ impl PeerPaths {
         Some(action)
     }
 
+    /// The pair leaves a loss for `target`: a path of a better type that answered in the loss checks and
+    /// was not clean in them was passed over for its loss, and is held as the path left is, since its
+    /// type alone would bring the pair to it at once (section 8.2). One that did not answer is down,
+    /// not lossy. A path of the same type is taken by score only, which a loss check measures first.
+    fn hold_passed_over(&mut self, target: usize, now: Instant) {
+        let taken = self.rank(&self.candidates[target]);
+        for i in 0..self.candidates.len() {
+            let answered = self
+                .measurement(i, now)
+                .is_some_and(|m| m.lost() < LOSS_CHECK_PROBES);
+            let c = &self.candidates[i];
+            if answered && !c.proven_clean() && self.rank(c) < taken {
+                self.candidates[i]
+                    .held_for_loss
+                    .get_or_insert_with(HeldForLoss::default);
+            }
+        }
+    }
+
     fn switch_to(&mut self, target: usize, reason: SwitchReason, now: Instant) -> Action {
         self.on_faster_relay = false;
         self.faster_since = None;
@@ -2579,17 +2600,20 @@ impl PeerPaths {
         let losing = self.tunnel.loss_rate() > 0.0;
         if reason == SwitchReason::HighLoss || (reason == SwitchReason::BetterScore && losing) {
             let left = &mut self.candidates[self.current];
-            left.left_for_loss = Some(LeftForLoss {
+            left.held_for_loss = Some(HeldForLoss {
                 again: left
                     .lost_at
                     .is_some_and(|t| now.saturating_duration_since(t) < FAILURE_MEMORY),
-                ..LeftForLoss::default()
+                ..HeldForLoss::default()
             });
             left.lost_at = Some(now);
         }
+        if reason == SwitchReason::HighLoss {
+            self.hold_passed_over(target, now);
+        }
         self.current = target;
         // Its loss is measured in the tunnel from here on
-        self.candidates[target].left_for_loss = None;
+        self.candidates[target].held_for_loss = None;
         // The new path's loss is counted from scratch: the candidate's window may still hold the loss from
         // during its failure; the round-trip time carries over from the candidate's measurement as the
         // starting point
@@ -3491,6 +3515,122 @@ mod tests {
         assert!(took <= Duration::from_secs(70), "took {took:?}");
     }
 
+    /// The pair on `first`, beside a relay over UDP and over TLS: what it does in the minute after
+    /// `change`. A decider of two `dial-only` ends proposes, and its peer agrees at once.
+    fn beside_tls(
+        first: (Route, PathKind),
+        role: Role,
+        seed: u64,
+        change: impl Fn(&mut Sim),
+    ) -> Sim {
+        let mut sim = Sim::with_role(
+            vec![
+                first,
+                (relay(2), PathKind::Relay),
+                (relay_tls(2), PathKind::RelayTls),
+            ],
+            role,
+        );
+        sim.rng = sim.rng.wrapping_mul(seed * 2 + 1);
+        sim.rtt = vec![30 * MS, 32 * MS, 34 * MS];
+        sim.traffic = (100, 100);
+        sim.run(Duration::from_secs(30));
+        change(&mut sim);
+        for _ in 0..60 {
+            sim.run(Duration::from_secs(1));
+            for (_, index, reason) in std::mem::take(&mut sim.proposals) {
+                let Some(Action::Switch { to, .. }) = sim.paths.adopt(index, reason, sim.now)
+                else {
+                    panic!("candidate {index}");
+                };
+                sim.paths.set_hold(false);
+                sim.switches.push((sim.now, to, true, reason));
+            }
+        }
+        sim
+    }
+
+    /// The checks that let the pair leave a loss for TLS found the relay's UDP port losing too: its
+    /// type does not bring the pair to it a moment later, only its loss measured low does.
+    #[test]
+    fn a_loss_is_not_left_for_a_lossy_path_of_a_better_type() {
+        for (first, role) in [
+            ((direct(), PathKind::Direct), Role::Decide),
+            ((relay(1), PathKind::Relay), Role::DecideTogether),
+        ] {
+            for relay_loss in [0.2, 0.1] {
+                for seed in 0..40 {
+                    let sim = beside_tls(first, role, seed, |sim| {
+                        sim.loss = vec![0.2, relay_loss, 0.0];
+                    });
+                    let moves: Vec<_> = sim.switches.iter().map(|s| (s.1, s.3)).collect();
+                    assert_eq!(
+                        moves,
+                        [(relay_tls(2), SwitchReason::HighLoss)],
+                        "{role:?}, run {seed} at {relay_loss}"
+                    );
+                }
+            }
+        }
+
+        let mut sim = beside_tls((direct(), PathKind::Direct), Role::Decide, 0, |sim| {
+            sim.loss = vec![0.2, 0.2, 0.0];
+        });
+        let clean = sim.now;
+        sim.loss[1] = 0.0;
+        sim.run(Duration::from_secs(120));
+        let (at, to, _, reason) = sim.switches[1];
+        assert_eq!((to, reason), (relay(2), SwitchReason::BetterType));
+        let took = at.saturating_duration_since(clean);
+        assert!(took <= Duration::from_secs(75), "took {took:?}");
+        assert_eq!(sim.switches.len(), 2, "{:?}", sim.switches);
+    }
+
+    /// A path that did not answer while the pair left a loss is down, not lossy: it is taken as soon
+    /// as it answers. One that was clean and waiting after its failures is taken once it has waited.
+    #[test]
+    fn a_better_type_not_taken_for_another_reason_than_its_loss_is_not_held_for_it() {
+        let mut sim = beside_tls((direct(), PathKind::Direct), Role::Decide, 0, |sim| {
+            sim.loss = vec![0.2, 1.0, 0.0];
+        });
+        assert_eq!(sim.paths.current(), relay_tls(2), "{:?}", sim.switches);
+        let back = sim.now;
+        sim.loss[1] = 0.0;
+        sim.run(Duration::from_secs(10));
+        let (at, to, _, reason) = sim.switches[1];
+        assert_eq!((to, reason), (relay(2), SwitchReason::BetterType));
+        let took = at.saturating_duration_since(back);
+        assert!(took <= Duration::from_secs(3), "took {took:?}");
+
+        let sim = beside_tls((direct(), PathKind::Direct), Role::Decide, 0, |sim| {
+            sim.loss = vec![0.2, 0.0, 0.0];
+            let relay = &mut sim.paths.candidates[1];
+            relay.failures = [sim.now; 3].into();
+            relay.healthy_since = Some(sim.now);
+        });
+        let moves: Vec<_> = sim.switches.iter().map(|s| (s.1, s.3)).collect();
+        assert_eq!(
+            moves,
+            [
+                (relay_tls(2), SwitchReason::HighLoss),
+                (relay(2), SwitchReason::BetterType)
+            ]
+        );
+    }
+
+    /// A lossy path of the type the pair left for brings nothing by its type: it is measured before
+    /// its score takes the pair there, and probed no more often than the others meanwhile.
+    #[test]
+    fn a_lossy_path_of_the_type_taken_is_probed_as_the_others() {
+        let mut sim = loaded(0, 30, |sim| sim.loss = vec![0.2, 0.0, 0.2]);
+        assert_eq!(sim.paths.current(), relay(1), "{:?}", sim.switches);
+        sim.run(Duration::from_secs(60));
+        let before = sim.sent_by_kind[2][0];
+        sim.run(Duration::from_secs(150));
+        let sent = sim.sent_by_kind[2][0] - before;
+        assert!(sent <= 11, "sent {sent}");
+    }
+
     /// A path left for its loss answers most of its probes, and a minute of them can come back
     /// clean by chance while the loss goes on: judged again at every probe, the minute alone would
     /// take the pair back into the loss. A loss check begun once its probes show it low measures it
@@ -3717,8 +3857,8 @@ mod tests {
         assert_eq!(sim.paths.current(), direct(), "{:?}", sim.switches);
         let sent = probes(&mut sim, 150);
         assert!(sent <= 11, "sent {sent}");
-        let left = &sim.paths.candidates[relay].left_for_loss;
-        assert!(left.is_some(), "its loss has not been measured low");
+        let held = &sim.paths.candidates[relay].held_for_loss;
+        assert!(held.is_some(), "its loss has not been measured low");
     }
 
     /// Nor once its loss has been measured low, when nothing takes the pair back to it.
