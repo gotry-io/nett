@@ -4,6 +4,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-24
+
+This release connects to 0.19 and 0.18, so the machines, the Hub and the computers that sign the site
+can take it in any order.
+
 - Two machines that send each other nothing are measured much less: one probe in the tunnel every 10
   seconds instead of every second, and one of each other path every 5 minutes. A path that breaks
   meanwhile is still left within about 12 seconds, before anyone needs it, and the first packet
