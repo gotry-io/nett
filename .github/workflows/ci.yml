@@ -435,7 +435,7 @@ jobs:
           data="$RUNNER_TEMP/hub"
           code=$("$hub" init --data "$data" --url https://127.0.0.1:8443 --tls-cert "$certs/test-cert.pem" \
             | grep -o 'nett_lnk_[A-Za-z0-9_-]*')
-          # The Hub fetches the release manifest when it starts: restarting it relays a new one
+          # The Hub fetches the release manifest when it starts, and when `nett site upgrade` asks
           serve_hub() {
             started=$(grep -c 'Hub listening' hub.log 2>/dev/null || true)
             "$hub" serve --data "$data" --listen 127.0.0.1:8443 --tls-cert "$certs/test-cert.pem" \
@@ -474,12 +474,11 @@ jobs:
             "$nett" site status --json | jq '.machines[] | select(.name == "ci")'
             return 1
           }
+          # The one command after a release: the Hub checks for it at once (design/release.md
+          # section 7)
           approve() {
-            for _ in $(seq 60); do
-              "$nett" site status --json | jq -e ".release == \"$1\"" > /dev/null && break
-              sleep 1
-            done
             "$nett" site upgrade --yes
+            "$nett" site status --json | jq -e ".release == \"$1\""
           }
           for _ in $(seq 60); do
             "$nett" site status --json | jq -e '.release == "99.0.0"' > /dev/null && break
@@ -502,8 +501,6 @@ jobs:
           wait_for '.online and .result == "applied"'
           # 99.0.0 trusts only the new keys: 99.1.0 signed by the old primary keys is refused
           sh "$RUNNER_TEMP/offer.sh" 99.1.0 old-primary
-          kill "$hub_pid"; wait "$hub_pid" || true
-          serve_hub
           approve 99.1.0
           wait_for '.upgrade_result == "rejected" and (.upgrade_reason | contains("does not trust"))'
           wait_for '.online and .nett_version == "99.0.0"'
@@ -512,8 +509,6 @@ jobs:
           # 99.2.0 with the Ed25519 signature of the new primary key and an SLH-DSA one of the old
           # is not installed, and not given up either: that signature may still be replaced
           sh "$RUNNER_TEMP/offer.sh" 99.2.0 new-primary old-primary
-          kill "$hub_pid"; wait "$hub_pid" || true
-          serve_hub
           approve 99.2.0
           wait_for '.upgrade_result == "pending" and (.upgrade_reason | contains("the SLH-DSA release signature"))'
           wait_for '.online and .nett_version == "99.0.0"'
@@ -764,9 +759,8 @@ jobs:
           test "$(ask peer 'timeout 5 bash -c "exec 3<>/dev/tcp/100.88.0.1/8080; cat <&3"')" = "from 100.88.0.2"
           # 99.1.0 is signed but does not start (it is the Hub's program): three starts, then back
           offer 99.1.0 "$out/nett-hub-99.0.0"
-          docker restart hub
-          wait_for '.release == "99.1.0"'
           "$nett" site upgrade --yes
+          status '.release == "99.1.0"'
           wait_for '[.machines[] | select(.online and .nett_version == "99.0.0" and ((.upgrade_reason // "") | contains("started 3 times without settling")))] | length == 2'
           docker logs box 2>&1 | grep -F 'rolling back the new version'
           "$nett" site status

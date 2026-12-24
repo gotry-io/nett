@@ -249,6 +249,7 @@ message Task {
 | Messages waiting for a node's connection | 256; a node whose answers would exceed that is disconnected. A connection that takes nothing of what waits for 5 minutes is closed |
 | `PathSwitch` queued for a node | 16; further ones are dropped |
 | Live views | 4 streams at a time, 64 messages queued for each; a full queue drops its oldest and tells the view to read the status again (top.md section 6) |
+| Checks for a release | One at a time, whoever asks; a request waits at most 5 seconds for the result and then says how far the check is (release.md section 7) |
 | Program streams | One per session; parts of 48 KiB read from disk as they are sent |
 | Hub backup asked for | One per session waits to be sent |
 | Acknowledgement reasons | 1024 characters kept |

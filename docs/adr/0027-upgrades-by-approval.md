@@ -11,11 +11,11 @@ Machines, containers and the Hub upgrade themselves from signed releases (ADR 00
 - The user cannot choose when, try one machine first, or stay on a version; the only switch, `--releases off`, stops the whole site;
 - An upgrade restarts the nett daemon and its mesh, which interrupts traffic briefly on the userspace data plane (macOS, Synology DSM).
 
-Comparable products leave the decision to the administrator: automatic updates are a setting the administrator turns on, and servers are upgraded by their operator.
+Comparable products leave the decision to the administrator: automatic updates are a setting the administrator turns on, and servers are upgraded by their operator. `tailscale update` looks up the latest version at the moment it runs (Tailscale v1.106.7, `clientupdate/clientupdate.go`); NetBird looks every 30 minutes and tells the user (v0.85.0, `version/update.go`).
 
 ## Decision
 
-- **The Hub holds a release, and relays it only as the user approves**: it fetches the release manifest and mirrors the programs (ADR 0025), so an approved upgrade starts at once from its copy, and shows the release as available. It relays the release to a machine, and upgrades itself, only up to the version the user approved for that machine and for the Hub;
+- **The Hub holds a release, and relays it only as the user approves**: it fetches the release manifest and mirrors the programs (ADR 0025), so an approved upgrade starts at once from its copy, and shows the release as available. It looks for a release when it starts, every 6 hours, and when `nett site upgrade` runs, which waits for the result: right after a release one command is enough. It relays the release to a machine, and upgrades itself, only up to the version the user approved for that machine and for the Hub;
 - **The user approves from a computer that signs the site**: `nett site upgrade` approves the release the Hub holds for the Hub and every machine, `nett site upgrade <machine>...` for those machines only, and `nett site upgrade --hub` for the Hub alone. The Hub upgrades before the machines approved with it; then each machine upgrades, verifying the release signature and rolling back a version that does not settle (release.md section 7);
 - **Approvals are part of the site**, pushed to the Hub with it, as the version each machine and the Hub may be upgraded to. They are not signed: they decide when a genuine release is installed, never what is installed, which the release signature decides on every machine;
 - **Nothing is approved by default**: a site whose user approves nothing stays on the versions it runs, and `nett site status` says which release is available and the command that approves it.
@@ -30,6 +30,8 @@ Comparable products leave the decision to the administrator: automatic updates a
 
 - **Automatic upgrades by default, staged** (one machine first, the rest after it settles): limits how far a bad release reaches, but still at a time no one chose; it can be added as a setting the user turns on, when one is wanted;
 - **Signed approvals that machines check themselves**: protects against a Hub that relays a genuine release early, which installs nothing the release signature does not allow; the cost is a signed artifact and a check on every machine for no gain in what can run;
+- **The signing computer looks up the release itself** and approves the version it finds: the command would not wait for the Hub's downloads, but the Hub may follow another source than that computer (`--releases`), and until it has fetched the release it would relay the older one it holds to a machine approved for the newer, which then upgrades twice;
+- **The Hub checking more often** instead of when asked: the user would still wait after a release, for less time, and every Hub would ask the website many times a day, nearly always for nothing;
 - **Only `--releases off` on the Hub**: all or nothing for the whole site, on the Hub host instead of a computer that signs the site.
 
 ## Consequences

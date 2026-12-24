@@ -88,7 +88,7 @@ nett's image runs as one container ([packaging/container/compose.example.yaml](.
 
 ## Upgrades
 
-Machines installed with `sudo nett install`, containers and the Hub upgrade themselves to a release once you approve it with `nett site upgrade` (all of them, or `nett site upgrade <machine>` to try one first), after checking its signature ([design/release.md](design/release.md) section 7); the Hub upgrades first. Until then `nett site status` shows the release as available. When an upgrade fails, `nett site status` shows the reason (for the Hub on its `hub upgrade` line) and `nett doctor` on the machine repeats it; that version is not tried again, and the next release is. A new version that does not settle goes back to the version before it by itself, on a machine, on the Hub and in a container, which is not recreated for it.
+Machines installed with `sudo nett install`, containers and the Hub upgrade themselves to a release once you approve it with `nett site upgrade` (all of them, or `nett site upgrade <machine>` to try one first), after checking its signature ([design/release.md](design/release.md) section 7); the Hub upgrades first. The command has the Hub look for a release right then; on its own the Hub looks when it starts and every 6 hours, and `nett site status` shows the release it found as available. When an upgrade fails, `nett site status` shows the reason (for the Hub on its `hub upgrade` line) and `nett doctor` on the machine repeats it; that version is not tried again, and the next release is. A new version that does not settle goes back to the version before it by itself, on a machine, on the Hub and in a container, which is not recreated for it.
 
 ## What to collect for a report
 

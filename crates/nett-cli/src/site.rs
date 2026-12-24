@@ -95,9 +95,9 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
                                        on 127.0.0.1, for services that listen only there; access
                                        rules decide who reaches them, and the service sees every
                                        connection come from 127.0.0.1
-  upgrade [<name>...] [--hub]          approve the release the Hub holds: for the Hub and every
-                                       machine, for the machines named, or with --hub for the Hub;
-                                       nothing upgrades before it is approved
+  upgrade [<name>...] [--hub]          have the Hub check for a release and approve it: for the Hub
+                                       and every machine, for the machines named, or with --hub for
+                                       the Hub; nothing upgrades before it is approved
   path <machine> <machine> [--direct | --relay <machine>] [--transport udp|obfs|tls]
                                        the path these two use while it works, instead of the one
                                        measurement picks: directly or through a machine's relay,
@@ -580,8 +580,8 @@ fn proxy_block(state: &State, name: &NodeName) -> Option<String> {
     ))
 }
 
-/// `nett site upgrade` (design/release.md section 7, ADR 0027): approves the release the Hub holds
-/// for the Hub and every machine, for the named machines, or with `--hub` for the Hub alone. The
+/// `nett site upgrade` (design/release.md section 7, ADR 0027): has the Hub check for a release, then
+/// approves the one it holds for the Hub and every machine, for the named machines, or with `--hub` for the Hub alone. The
 /// approval signs nothing and changes no desired state, so it is pushed without waiting for the
 /// machines: the Hub may be on its way to the new version already.
 fn upgrade(dir: &Path, names: Vec<NodeName>, hub_only: bool, yes: bool) -> anyhow::Result<()> {
@@ -591,8 +591,19 @@ fn upgrade(dir: &Path, names: Vec<NodeName>, hub_only: bool, yes: bool) -> anyho
              install` on each machine"
         );
     };
-    let plan = crate::hub::upgrade_plan(&hub)?;
+    // A mistyped name is found before the wait, and the site directory is free during it
+    {
+        let state = SiteDir::open(dir)?.load()?;
+        for name in &names {
+            state.machine(name)?;
+        }
+    }
+    let unchecked = crate::hub::check_releases(&hub)?;
+    let plan = crate::hub::upgrade_plan(&hub, unchecked.as_deref())?;
     let release = plan.release;
+    if let Some(why) = unchecked {
+        outln!("{why}. The release it holds is {release}.");
+    }
     let site = SiteDir::open(dir)?;
     let old = site.load()?;
     let all = names.is_empty() && !hub_only;

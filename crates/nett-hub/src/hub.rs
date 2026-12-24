@@ -97,6 +97,8 @@ pub struct Hub {
     /// The latest release (design/release.md section 7), sent as the `release` partition to the
     /// machines approved for it (ADR 0027).
     release: watch::Sender<Option<Arc<Release>>>,
+    /// The checks for a new release, which `nett site upgrade` can ask for.
+    pub release_checks: crate::release_checks::Checks,
     /// The programs of that release, which nodes fetch over their session (ADR 0025); only with a
     /// data directory.
     pub mirror: Option<crate::mirror::Mirror>,
@@ -220,6 +222,7 @@ impl Hub {
             live: Mutex::new(HashMap::new()),
             views: crate::live::LiveViews::default(),
             release: watch::channel(None).0,
+            release_checks: crate::release_checks::Checks::default(),
             mirror: data
                 .as_deref()
                 .map(|d| crate::mirror::Mirror::new(d, release_keys)),
@@ -348,7 +351,14 @@ impl Hub {
         let manifest = nett_trust::release::Manifest::parse(&bytes).map_err(|e| e.to_string())?;
         let version = manifest.version().map_err(|e| e.to_string())?;
         let mut missing = match &self.mirror {
-            Some(mirror) => mirror.update(&manifest).await,
+            Some(mirror) => {
+                let programs = manifest.programs.len();
+                mirror
+                    .update(&manifest, |done| {
+                        self.release_checks.fetching(version, done, programs);
+                    })
+                    .await
+            }
             None => Vec::new(),
         };
         self.release.send_if_modified(|current| {

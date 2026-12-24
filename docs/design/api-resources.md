@@ -128,7 +128,7 @@ Operations beyond create, update and delete are provided as actions:
 POST /api/v1/<resource>/{id}/actions/<action>
 ```
 
-For example `POST /api/v1/nodes/node_…/actions/remove`. Actions are also subject to the risk levels: low-risk ones execute directly and return the result; medium- and high-risk ones return `202` and the corresponding `change`.
+For example `POST /api/v1/nodes/node_…/actions/remove`; an action on the resource as a whole has no ID, as `POST /api/v1/releases/actions/check`. Actions are also subject to the risk levels: low-risk ones execute directly and return the result; medium- and high-risk ones return `202` and the corresponding `change`.
 
 ## 4. Resource overview
 
@@ -275,7 +275,7 @@ Read-only and append-only; serves as both the audit log and the activity timelin
 | Resource | Contents |
 |---|---|
 | `hub` (singleton) | Version, public address, data retention policy |
-| `releases` | Available releases and their signature information; nodes fetch them from the Hub when upgrading |
+| `releases` | Available releases and their signature information; nodes fetch them from the Hub when upgrading. Actions: `check` (look for a release now, release.md section 7) |
 | `backups` | Backup records: time, size, location, result. Actions: `create`, `verify` |
 
 ### 5.5 Mesh
@@ -390,7 +390,7 @@ The number of connections is capped; idle connections periodically send comment 
 
 | Phase | Resources |
 |---|---|
-| M1 | `site` (the site model, with its revision and the signature of the computer that pushed it, its status, updates and events, hub.md section 4), `link`, `signers/{id}/link`, `streams/links` |
+| M1 | `site` (the site model, with its revision and the signature of the computer that pushed it, its status, updates and events, hub.md section 4), `link`, `signers/{id}/link`, `releases/actions/check`, `streams/links` |
 | Added with the web console (ADR 0024) | `owner`, `trust`, `signers`, `nodes`, `enrollment-tokens`, `node-policies`, `events`, `hub`, `releases`, `backups`, `links`, `devices`, `device-credentials`, `access-rules`, `hostnames` (node names and aliases), `whois`, `passkeys`, `sessions`, `api-tokens` (`script`), `changes`, `action-types`, `streams/events`, `streams/resources` |
 
 ## 9. Open questions

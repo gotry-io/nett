@@ -321,6 +321,59 @@
         ],
         "type": "object"
       },
+      "ReleaseCheck": {
+        "description": "Reply of `POST /api/v1/releases/actions/check`: how far the check is. The release the Hub holds\nafter it is in [`StatusResponse`].",
+        "properties": {
+          "fetching": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseFetch",
+                "description": "The release whose programs the running check is fetching; absent before it has read the\nrelease manifest."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "problem": {
+            "description": "Why the check that ended did not get everything: the release the Hub holds may not be the\nlatest, or lacks programs, which the Hub fetches again.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "running": {
+            "description": "The check goes on: the same request again waits for it further.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "running"
+        ],
+        "type": "object"
+      },
+      "ReleaseFetch": {
+        "properties": {
+          "done": {
+            "description": "How many of the release's programs the check is through with.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "programs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "done",
+          "programs"
+        ],
+        "type": "object"
+      },
       "SignerLinkResponse": {
         "additionalProperties": false,
         "description": "Reply of `POST /api/v1/signers/{id}/link`: the one-time secret of the signer's link code, and\nwhen it expires (Unix seconds).",
@@ -527,6 +580,54 @@
         ],
         "x-nett-risk": "high",
         "x-nett-scope": "link code"
+      }
+    },
+    "/api/v1/releases/actions/check": {
+      "post": {
+        "operationId": "check_releases",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseCheck"
+                }
+              }
+            },
+            "description": "How far the check is"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No or a wrong site token"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The Hub was started with upgrades off"
+          }
+        },
+        "security": [
+          {
+            "owner_token": []
+          }
+        ],
+        "summary": "Has the Hub check for a release now, instead of at its next check of its own (design/release.md\nsection 7): it waits for a check under way, or makes one. Replies when the check is done, or\nafter 5 seconds with how far it is; the same request again waits for it further.",
+        "tags": [
+          "releases"
+        ],
+        "x-nett-risk": "low",
+        "x-nett-scope": "owner"
       }
     },
     "/api/v1/signers/{id}/link": {

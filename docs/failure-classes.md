@@ -691,7 +691,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A backup key of the earlier kind stays in use, and what was sealed to it opens, until `nett site backup-key` replaces it. The new kind reaches only a Hub that knows it (hub.md section 8.2);
 - A field an earlier release does not know goes beside what it reads: the SLH-DSA signature in a `ProgramPart` of its own, and beside the program on the website rather than in the release manifest, which refuses unknown fields (release.md section 7);
 - The records of an upgrade written by another version are read, by the program that takes over and by the one that takes back (release.md section 7);
-- What machines ask each other anew is a message of its own, which an earlier release ignores, and the asker goes on without the answer (mesh.md section 7.2).
+- What machines ask each other anew is a message of its own, which an earlier release ignores, and the asker goes on without the answer (mesh.md section 7.2);
+- What the command line asks a Hub anew is a request of its own, which a Hub on an earlier release answers with 404, and the command goes on with what that Hub holds (release.md section 7).
 
 **Guards**
 
@@ -703,5 +704,6 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-node:the_installer_reads_existing_pending_and_failed_upgrades`
 - `nett-mesh:in_tunnel_probes_keep_their_length`
 - `nett-mesh:a_peer_that_does_not_answer_about_the_traffic_changes_nothing`
+- `nett-cli:an_upgrade_goes_on_with_what_the_hub_holds`
 
 **Not yet guarded**: an upgrade from the release before to this one with both real programs. CI builds each version it upgrades between from the sources under test; the earlier program would have to be built from its tag with this test's keys. Until it is, the upgrade is rehearsed that way before each release that changes a format.

@@ -93,7 +93,8 @@ impl Mirror {
     /// fetches the others from their URL. The programs of other versions are deleted. Returns why
     /// each program not held yet could not be, for fetching again later; a program whose signature
     /// does not hold is not among them, nodes fetch it from its URL and refuse it themselves.
-    pub async fn update(&self, manifest: &Manifest) -> Vec<String> {
+    /// `progress` learns how many programs it is through with before it turns to the next.
+    pub async fn update(&self, manifest: &Manifest, progress: impl Fn(usize)) -> Vec<String> {
         let version = match manifest.version() {
             Ok(v) => v,
             Err(e) => return vec![e.to_string()],
@@ -107,7 +108,8 @@ impl Mirror {
         let mut refused = HashMap::new();
         let mut missing = Vec::new();
         let mut keep: Vec<PathBuf> = Vec::new();
-        for (target, program) in &manifest.programs {
+        for (done, (target, program)) in manifest.programs.iter().enumerate() {
+            progress(done);
             if same
                 && let Some(held) = before.programs.get(target)
                 && held.sha256 == program.sha256
@@ -387,7 +389,9 @@ mod tests {
         let (tmp, pair, mirror) = setup();
         let dir = tmp.path().join(DIR);
         let path = keep(&dir, &pair, "0.2.0", b"tampered");
-        let missing = mirror.update(&manifest(&pair, "0.2.0", b"program")).await;
+        let missing = mirror
+            .update(&manifest(&pair, "0.2.0", b"program"), |_| ())
+            .await;
         assert_eq!(missing.len(), 1, "{missing:?}");
         assert!(!path.exists(), "a program that does not verify is deleted");
         assert_eq!(mirror.get("0.2.0", TARGET), None);
@@ -395,7 +399,7 @@ mod tests {
         keep(&dir, &pair, "0.2.0", b"program");
         assert!(
             mirror
-                .update(&manifest(&pair, "0.2.0", b"program"))
+                .update(&manifest(&pair, "0.2.0", b"program"), |_| ())
                 .await
                 .is_empty()
         );
@@ -410,7 +414,9 @@ mod tests {
         assert_eq!(mirror.get("0.2.0", "aarch64-apple-darwin"), None);
 
         // A newer release replaces it: the older program is deleted, the newer one not held yet
-        let missing = mirror.update(&manifest(&pair, "0.3.0", b"newer")).await;
+        let missing = mirror
+            .update(&manifest(&pair, "0.3.0", b"newer"), |_| ())
+            .await;
         assert_eq!(missing.len(), 1, "{missing:?}");
         assert!(!path.exists() && !minisig2_path(&path).exists());
         assert_eq!(mirror.get("0.2.0", TARGET), None);
@@ -427,19 +433,19 @@ mod tests {
         let manifest = manifest(&pair, "0.2.0", b"program");
         let path = keep(&dir, &pair, "0.2.0", b"program");
         std::fs::remove_file(minisig2_path(&path)).expect("remove");
-        assert_eq!(mirror.update(&manifest).await.len(), 1);
+        assert_eq!(mirror.update(&manifest, |_| ()).await.len(), 1);
         assert_eq!(mirror.get("0.2.0", TARGET), None);
         assert_eq!(std::fs::read(&path).expect("kept"), b"program");
 
         let stranger = ReleaseKeyPair::generate().expect("key");
         keep(&dir, &stranger, "0.2.0", b"program");
-        assert_eq!(mirror.update(&manifest).await.len(), 1);
+        assert_eq!(mirror.update(&manifest, |_| ()).await.len(), 1);
         assert_eq!(mirror.get("0.2.0", TARGET), None);
         assert!(!mirror.refused("0.2.0", TARGET));
         assert_eq!(std::fs::read(&path).expect("kept"), b"program");
 
         keep(&dir, &pair, "0.2.0", b"program");
-        assert!(mirror.update(&manifest).await.is_empty());
+        assert!(mirror.update(&manifest, |_| ()).await.is_empty());
         assert!(mirror.get("0.2.0", TARGET).is_some());
     }
 
@@ -452,7 +458,7 @@ mod tests {
         // Not fetched again: the same bytes would not verify either
         let manifest = manifest(&other, "0.2.0", b"program");
         for _ in 0..2 {
-            assert!(mirror.update(&manifest).await.is_empty());
+            assert!(mirror.update(&manifest, |_| ()).await.is_empty());
             assert_eq!(mirror.get("0.2.0", TARGET), None);
         }
     }

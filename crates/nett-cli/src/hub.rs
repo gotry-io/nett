@@ -18,8 +18,8 @@ use nett_mesh::status::{
 use nett_node::http::{HttpError, Target, call};
 use nett_proto::api::{
     BackupStatus, EVENTS_PATH, Event, LINK_PATH, LinkRequest, LinkResponse, MachineStatus,
-    PushRequest, PushResponse, SITE_PATH, STATUS_PATH, SignerLinkResponse, SiteResponse,
-    StatusResponse, UPDATES_PATH,
+    PushRequest, PushResponse, RELEASE_CHECK_PATH, ReleaseCheck, SITE_PATH, STATUS_PATH,
+    SignerLinkResponse, SiteResponse, StatusResponse, UPDATES_PATH,
 };
 use nett_proto::token::{Bytes32, Enroll, JoinToken, LinkCode, Secret32};
 use nett_site::changes::path_kind;
@@ -45,6 +45,9 @@ pub const ENROLL_VALIDITY_SECS: i64 = ENROLL_MINUTES * 60;
 /// Upper bound for waiting for the machines to confirm after a push (design/hub.md section 3.2).
 const WAIT_APPLIED: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(300);
+/// Upper bound for waiting until the Hub holds the programs of a release it found
+/// (design/release.md section 7).
+const WAIT_RELEASE: Duration = Duration::from_secs(10 * 60);
 /// Events shown by `nett site status <name>`.
 const RECENT_EVENTS: usize = 10;
 
@@ -449,6 +452,74 @@ fn available(reply: &StatusResponse) -> Option<String> {
     Some(format!("{release} available for {who}: nett site upgrade"))
 }
 
+/// Has the Hub check for a release and waits until it holds what it found (design/release.md
+/// section 7). Returns why the release it holds may not be the latest, when the check did not get
+/// everything.
+pub fn check_releases(hub: &SiteHub) -> anyhow::Result<Option<String>> {
+    outln!("Checking for a release...");
+    let deadline = Instant::now() + WAIT_RELEASE;
+    wait_for_check(
+        || {
+            request(
+                &hub.target(),
+                "POST",
+                RELEASE_CHECK_PATH,
+                Some(&hub.token),
+                None,
+            )
+        },
+        || Instant::now() >= deadline,
+        |line| outln!("{line}"),
+    )
+}
+
+/// Asks the Hub how far the check is until it has ended; each reply waits a few seconds for the end
+/// itself.
+fn wait_for_check(
+    mut ask: impl FnMut() -> anyhow::Result<ReleaseCheck>,
+    mut too_long: impl FnMut() -> bool,
+    mut say: impl FnMut(String),
+) -> anyhow::Result<Option<String>> {
+    let mut shown = None;
+    loop {
+        let check = match ask() {
+            Ok(check) => check,
+            // A Hub on a release before this request
+            Err(e)
+                if matches!(
+                    e.downcast_ref(),
+                    Some(HttpError::Status { status: 404, .. })
+                ) =>
+            {
+                return Ok(Some(
+                    "The Hub's version checks for releases only on its own, when it starts and \
+                     every 6 hours"
+                        .to_owned(),
+                ));
+            }
+            Err(e) => return Err(e.context("asking the Hub to check for a release")),
+        };
+        if !check.running {
+            return Ok(check
+                .problem
+                .map(|why| format!("The Hub's check did not get everything: {why}")));
+        }
+        ensure!(
+            !too_long(),
+            "the Hub is still fetching the release and goes on; run the command again later"
+        );
+        if check.fetching.is_some() && check.fetching != shown {
+            if let Some(f) = &check.fetching {
+                say(format!(
+                    "The Hub is fetching {}: {} of {} programs done",
+                    f.version, f.done, f.programs
+                ));
+            }
+            shown = check.fetching;
+        }
+    }
+}
+
 /// What `nett site upgrade` approves: the release the Hub holds, and who runs an older one.
 pub struct UpgradePlan {
     pub release: nett_trust::release::Version,
@@ -472,14 +543,18 @@ impl UpgradePlan {
 }
 
 /// The release the Hub holds and the versions it knows (design/release.md section 7).
-pub fn upgrade_plan(hub: &SiteHub) -> anyhow::Result<UpgradePlan> {
+/// `unchecked` says why it may not be the latest.
+pub fn upgrade_plan(hub: &SiteHub, unchecked: Option<&str>) -> anyhow::Result<UpgradePlan> {
     use nett_trust::release::Version;
     let status = fetch_status(hub).context("reading the release the Hub holds")?;
     let hub_version = status.hub_version.parse::<Version>().ok();
     let release: Version = status
         .release
         .as_deref()
-        .context("the Hub holds no release yet; it fetches one when it starts and every 6 hours")?
+        .with_context(|| match unchecked {
+            Some(why) => format!("the Hub holds no release yet. {why}"),
+            None => "the Hub holds no release yet".to_owned(),
+        })?
         .parse()
         .context("the release the Hub holds")?;
     Ok(UpgradePlan {
@@ -1676,6 +1751,94 @@ mod tests {
             assert!(behind.is_none());
             assert_eq!(copy(), revision);
         }
+    }
+
+    /// Runs `wait_for_check` over the Hub's `replies`; returns its result and what it said.
+    fn checked(
+        replies: Vec<anyhow::Result<ReleaseCheck>>,
+        patience: usize,
+    ) -> (anyhow::Result<Option<String>>, Vec<String>) {
+        let mut replies = replies.into_iter();
+        let mut left = patience;
+        let mut said = Vec::new();
+        let result = wait_for_check(
+            || {
+                replies
+                    .next()
+                    .expect("asked once more than the Hub answers")
+            },
+            || {
+                left = left.saturating_sub(1);
+                left == 0
+            },
+            |line| said.push(line),
+        );
+        (result, said)
+    }
+
+    fn fetching(done: usize) -> anyhow::Result<ReleaseCheck> {
+        Ok(ReleaseCheck {
+            running: true,
+            fetching: Some(nett_proto::api::ReleaseFetch {
+                version: "9.9.9".into(),
+                done,
+                programs: 13,
+            }),
+            problem: None,
+        })
+    }
+
+    fn ended(problem: Option<&str>) -> anyhow::Result<ReleaseCheck> {
+        Ok(ReleaseCheck {
+            running: false,
+            fetching: None,
+            problem: problem.map(str::to_owned),
+        })
+    }
+
+    /// `nett site upgrade` waits until the Hub holds the release, says each step once, and gives up
+    /// waiting at its bound (design/release.md section 7).
+    #[test]
+    fn an_upgrade_waits_until_the_hub_holds_the_release() {
+        let (result, said) = checked(
+            vec![fetching(4), fetching(4), fetching(9), ended(None)],
+            100,
+        );
+        assert_eq!(result.expect("checked"), None);
+        assert_eq!(
+            said,
+            [
+                "The Hub is fetching 9.9.9: 4 of 13 programs done",
+                "The Hub is fetching 9.9.9: 9 of 13 programs done",
+            ]
+        );
+        let (result, _) = checked(vec![fetching(4), fetching(4)], 2);
+        let error = result.expect_err("too long").to_string();
+        assert!(error.contains("run the command again"), "{error}");
+    }
+
+    /// A check that failed, and a Hub on a release before the request, leave the release the Hub
+    /// holds to approve, with the reason; a Hub that refuses or cannot be reached ends the command.
+    #[test]
+    fn an_upgrade_goes_on_with_what_the_hub_holds() {
+        let answered = |status| {
+            Err(HttpError::Status {
+                url: "https://hub.example.com".into(),
+                status,
+                title: "Upgrades are off".into(),
+                detail: String::new(),
+            }
+            .into())
+        };
+        let (result, _) = checked(vec![ended(Some("no answer within 30s"))], 100);
+        let why = result.expect("goes on").expect("a reason");
+        assert!(why.contains("no answer within 30s"), "{why}");
+        let (result, _) = checked(vec![answered(404)], 100);
+        let why = result.expect("goes on").expect("a reason");
+        assert!(why.contains("every 6 hours"), "{why}");
+        let (result, _) = checked(vec![answered(409)], 100);
+        let error = format!("{:#}", result.expect_err("refused"));
+        assert!(error.contains("Upgrades are off"), "{error}");
     }
 
     #[test]

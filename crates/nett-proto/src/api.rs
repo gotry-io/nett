@@ -17,6 +17,8 @@ pub const STATUS_PATH: &str = "/api/v1/site/status";
 pub const UPDATES_PATH: &str = "/api/v1/site/updates";
 /// A machine's recent events (design/hub.md section 8): `?node=<node ID>&limit=<1..=100>`.
 pub const EVENTS_PATH: &str = "/api/v1/site/events";
+/// Has the Hub check for a release now (`POST`, [`ReleaseCheck`], design/release.md section 7).
+pub const RELEASE_CHECK_PATH: &str = "/api/v1/releases/actions/check";
 pub const CONNECT_PATH: &str = "/node/v1/connect";
 /// The live view's stream (design/top.md section 6): server-sent events `status` ([`LiveStatus`]),
 /// `sample` ([`LiveSample`]) and `resync`.
@@ -116,6 +118,32 @@ impl std::fmt::Debug for LinkResponse {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PushResponse {
     pub generation: u64,
+}
+
+/// Reply of `POST /api/v1/releases/actions/check`: how far the check is. The release the Hub holds
+/// after it is in [`StatusResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ReleaseCheck {
+    /// The check goes on: the same request again waits for it further.
+    pub running: bool,
+    /// The release whose programs the running check is fetching; absent before it has read the
+    /// release manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetching: Option<ReleaseFetch>,
+    /// Why the check that ended did not get everything: the release the Hub holds may not be the
+    /// latest, or lacks programs, which the Hub fetches again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ReleaseFetch {
+    pub version: String,
+    /// How many of the release's programs the check is through with.
+    pub done: usize,
+    pub programs: usize,
 }
 
 /// `GET /api/v1/site/status`.

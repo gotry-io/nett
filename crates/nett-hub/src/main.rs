@@ -11,9 +11,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use lexopt::ValueExt as _;
-use nett_hub::{db, hub, now, random, sha256, tls};
+use nett_hub::{db, hub, now, random, releases, sha256, tls};
 use nett_mesh::key::PrivateKey;
-use nett_node::fetch::FetchBackoff;
 use nett_node::upgrade_state::SETTLED;
 use nett_proto::token::{Bytes32, LinkCode};
 
@@ -29,8 +28,6 @@ const DB_BEFORE_UPGRADE: &str = "hub.db.previous";
 const PROGRAM: &str = "nett-hub";
 /// Where the Hub learns about new releases (design/release.md section 7).
 const DEFAULT_RELEASES: &str = "https://nett.gotry.io/release.json";
-const RELEASES_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
-const RELEASES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const USAGE: &str = "usage: nett-hub <command> [--data <dir>]
 
@@ -38,7 +35,8 @@ const USAGE: &str = "usage: nett-hub <command> [--data <dir>]
         [--releases <https URL> | <file> | off]
                        run the Hub; it listens on 127.0.0.1:8480 behind a reverse proxy by default.
                        Machines upgrade to the release described at --releases (default
-                       https://nett.gotry.io/release.json, checked every 6 hours); off turns that off
+                       https://nett.gotry.io/release.json, checked at start, every 6 hours and
+                       when `nett site upgrade` runs); off turns that off
   init --url https://<host> [--tls-cert <cert.pem>]
                        print a one-time link code for `nett site link`, valid for an hour
   reset                forget the linked site and its machines; the Hub identity key stays
@@ -355,62 +353,11 @@ async fn init(data: &Path, url: &str, cert: Option<&Path>) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Fetches the release manifest now and every 6 hours, and holds its programs; a failure keeps the
-/// previous manifest. While a program is not held, both are fetched again sooner.
-fn follow_releases(hub: std::sync::Arc<hub::Hub>, source: String) {
-    if source == "off" {
-        tracing::info!("upgrades are off");
-        return;
-    }
-    tokio::spawn(async move {
-        let mut retry = FetchBackoff::default();
-        loop {
-            let fetched = if source.starts_with("https://") {
-                nett_node::http::get(
-                    &source,
-                    nett_trust::release::MAX_MANIFEST_BYTES,
-                    RELEASES_TIMEOUT,
-                )
-                .await
-                .map_err(|e| e.to_string())
-            } else {
-                nett_core::file::read_bounded(
-                    Path::new(&source),
-                    u64::try_from(nett_trust::release::MAX_MANIFEST_BYTES).unwrap_or(u64::MAX),
-                )
-                .map_err(|e| e.to_string())
-                .and_then(|b| b.ok_or_else(|| "not a regular file".to_owned()))
-            };
-            let taken = match fetched {
-                Ok(bytes) => hub.take_release(bytes).await,
-                Err(e) => Err(e),
-            };
-            let wait = match taken {
-                Ok(missing) if missing.is_empty() => {
-                    tracing::debug!(%source, "release manifest checked");
-                    retry = FetchBackoff::default();
-                    RELEASES_EVERY
-                }
-                Ok(missing) => {
-                    let wait = retry.next_delay();
-                    tracing::info!(%source, missing = missing.len(), wait_secs = wait.as_secs(), "programs of the release not held yet; fetching them again later");
-                    wait
-                }
-                Err(e) => {
-                    tracing::warn!(%source, error = %e, "fetching the release manifest");
-                    RELEASES_EVERY
-                }
-            };
-            tokio::time::sleep(wait).await;
-        }
-    });
-}
-
 async fn serve(
     data: &Path,
     listen: SocketAddr,
     tls: Option<(PathBuf, PathBuf)>,
-    releases: &str,
+    source: &str,
 ) -> anyhow::Result<()> {
     let key = prepare(data)?;
     let db = db::Db::open(&data.join(DB_FILE)).await?;
@@ -432,7 +379,11 @@ async fn serve(
     .map_err(anyhow::Error::msg)?;
     settle(hub.clone(), data);
     let mut upgrade_ready = hub.upgrade_ready();
-    follow_releases(hub.clone(), releases.to_owned());
+    if source == "off" {
+        tracing::info!("upgrades are off");
+    } else {
+        releases::follow(hub.clone(), source.to_owned());
+    }
     let acceptor = tls
         .map(|(cert, key)| tls::acceptor(&cert, &key))
         .transpose()?;

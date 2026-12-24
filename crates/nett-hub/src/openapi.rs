@@ -5,7 +5,8 @@
 
 use nett_proto::api::{
     Event, LinkRequest, LinkResponse, LivePeer, LiveSample, LiveStatus, MachineStatus, Problem,
-    PushRequest, PushResponse, SignerLinkResponse, SiteResponse, StatusResponse,
+    PushRequest, PushResponse, ReleaseCheck, ReleaseFetch, SignerLinkResponse, SiteResponse,
+    StatusResponse,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -25,12 +26,13 @@ use utoipa::{Modify, OpenApi};
         crate::api::status,
         crate::api::updates,
         crate::api::events,
+        crate::api::check_releases,
         crate::api::links_stream,
         crate::gateway::connect,
     ),
     components(schemas(
         LinkRequest, LinkResponse, SignerLinkResponse, SiteResponse, PushRequest, PushResponse,
-        StatusResponse, MachineStatus, Event, Problem, LiveStatus, LiveSample, LivePeer,
+        StatusResponse, MachineStatus, ReleaseCheck, ReleaseFetch, Event, Problem, LiveStatus, LiveSample, LivePeer,
     )),
     modifiers(&OwnerToken),
 )]

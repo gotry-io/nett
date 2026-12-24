@@ -16,8 +16,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use nett_mesh::config::MAX_DESIRED_BYTES;
 use nett_proto::api::{
     BackupStatus, CONNECT_PATH, EVENTS_PATH, Event, LINK_PATH, LINKS_STREAM_PATH, LinkRequest,
-    LinkResponse, MachineStatus, Problem, PushRequest, PushResponse, SIGNER_LINK_PATH, SITE_PATH,
-    STATUS_PATH, SignerLinkResponse, SiteResponse, StatusResponse, UPDATES_PATH,
+    LinkResponse, MachineStatus, Problem, PushRequest, PushResponse, RELEASE_CHECK_PATH,
+    ReleaseCheck, SIGNER_LINK_PATH, SITE_PATH, STATUS_PATH, SignerLinkResponse, SiteResponse,
+    StatusResponse, UPDATES_PATH,
 };
 use nett_proto::token::{Bytes32, OWNER_PREFIX};
 use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
@@ -31,6 +32,10 @@ pub const MAX_LINK_BYTES: usize = nett_trust::canonical::MAX_DOCUMENT_BYTES;
 
 /// How long the Hub waits for the body of a link request.
 const LINK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a request for a release check waits for its result, well within what its caller waits
+/// for a reply; then it replies with how far the check is.
+const CHECK_WAIT: Duration = Duration::from_secs(5);
 
 /// The two routes that read a body each take what theirs holds (protocol.md section 11).
 pub fn router(hub: Arc<Hub>) -> Router {
@@ -49,6 +54,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route(STATUS_PATH, get(status))
         .route(UPDATES_PATH, get(updates))
         .route(EVENTS_PATH, get(events))
+        .route(RELEASE_CHECK_PATH, post(check_releases))
         .route(LINKS_STREAM_PATH, get(links_stream))
         .route(CONNECT_PATH, get(crate::gateway::connect))
         .with_state(hub)
@@ -408,6 +414,30 @@ pub(crate) async fn updates(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Re
     match hub.updates().await {
         Ok(updates) => Json(updates).into_response(),
         Err(e) => internal(e),
+    }
+}
+
+/// Has the Hub check for a release now, instead of at its next check of its own (design/release.md
+/// section 7): it waits for a check under way, or makes one. Replies when the check is done, or
+/// after 5 seconds with how far it is; the same request again waits for it further.
+#[utoipa::path(
+    post, path = RELEASE_CHECK_PATH, tag = "releases",
+    responses(
+        (status = 200, description = "How far the check is", body = ReleaseCheck),
+        (status = 401, description = "No or a wrong site token", body = Problem),
+        (status = 409, description = "The Hub was started with upgrades off", body = Problem),
+    ),
+    security(("owner_token" = [])),
+    extensions(("x-nett-scope" = json!("owner")), ("x-nett-risk" = json!("low"))),
+)]
+pub(crate) async fn check_releases(_: Owner, AxumState(hub): AxumState<Arc<Hub>>) -> Response {
+    match hub.release_checks.now(CHECK_WAIT).await {
+        Some(check) => Json(check).into_response(),
+        None => problem(
+            StatusCode::CONFLICT,
+            "Upgrades are off",
+            "the Hub was started with `--releases off`",
+        ),
     }
 }
 
