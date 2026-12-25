@@ -4,6 +4,11 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.19.3] - 2026-12-25
+
+This release connects to 0.19 and 0.18, so the machines, the Hub and the computers that sign the site
+can take it in any order.
+
 - `nett site upgrade` has the Hub look for a release right then, so one command is enough after a
   release, without waiting for the Hub's own check every 6 hours or restarting it. The command waits
   until the Hub has fetched the release and shows how far it is; when the website cannot be reached,
