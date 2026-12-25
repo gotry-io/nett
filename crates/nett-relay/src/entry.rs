@@ -22,7 +22,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::server::{AUTH_TIMEOUT, MAX_TLS_CONNECTIONS, MAX_UNAUTHENTICATED};
+use crate::server::{AUTH_TIMEOUT, MAX_TLS_CONNECTIONS, MAX_UNAUTHENTICATED, MEMBER_ALIVE};
 use nett_core::transport::MAX_MESSAGE;
 use nett_transport::forward::{CLOSE_TIMEOUT, KEEPALIVE};
 use nett_transport::queue;
@@ -195,8 +195,11 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
                 Message::Binary(data) if !data.is_empty() && data.len() <= MAX_MESSAGE => {
                     drop(socket.send_to(&data, relay()).await);
                 }
-                // Keepalives are answered automatically by the WebSocket library
-                Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
+                // The WebSocket library answers keepalives; the relay hears of them, or it would take
+                // a member that has nothing to send for one that is gone
+                Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {
+                    drop(socket.send_to(&MEMBER_ALIVE, relay()).await);
+                }
                 _ => break,
             }
         }
@@ -505,6 +508,41 @@ mod tests {
         assert!(
             late.is_some_and(|l| l < Duration::from_millis(10)),
             "{late:?}"
+        );
+    }
+
+    /// The probes of a link nobody uses are 5 minutes apart (design/mesh.md section 7), and its
+    /// members' standby connections carry nothing but keepalives meanwhile: the relay keeps taking
+    /// such a connection as its member's address.
+    #[tokio::test]
+    async fn a_quiet_members_connection_stays_its_address() {
+        use crate::server::tests::{Between, probe_from_b};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let relay = Between::start().await;
+        let handoff = Arc::new(AtomicU16::new(relay.handoff.port()));
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let near = WebSocketStream::from_raw_socket(near, Role::Server, None).await;
+        let mut far = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
+        tokio::spawn(messages(near, handoff, Counted::new(Arc::default())));
+        far.send(Message::binary(probe_from_b()))
+            .await
+            .expect("sent");
+        assert!(matches!(far.next().await, Some(Ok(Message::Binary(_)))));
+
+        tokio::time::pause();
+        for _ in 0..12 {
+            tokio::time::sleep(KEEPALIVE).await;
+            far.send(Message::Ping(Vec::new().into()))
+                .await
+                .expect("open");
+            assert!(matches!(far.next().await, Some(Ok(Message::Pong(_)))));
+        }
+        tokio::time::resume();
+        let sent = relay.a_starts_a_handshake().await;
+        let got = tokio::time::timeout(Duration::from_secs(1), far.next()).await;
+        assert!(
+            matches!(&got, Ok(Some(Ok(Message::Binary(m)))) if m[..] == sent[..]),
+            "{got:?}"
         );
     }
 

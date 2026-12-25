@@ -344,11 +344,12 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: when a behavior depends on a side effect of a mechanism (probing, upgrading), every role that skips the mechanism gets the side effect another way.
 
-**Breaks when** a role is added or changed (a follower that does not probe, a program that cannot replace itself) and keeps relying on what the skipped mechanism did.
+**Breaks when** a role is added or changed (a follower that does not probe, a program that cannot replace itself) and keeps relying on what the skipped mechanism did; or a mechanism comes to run less often than what relies on it allows for (a link nobody uses is probed every 5 minutes, while the relay took a TLS connection silent for 2 as gone).
 
 **Where it holds**
 
 - A `dial-only` follower probes its TLS relays every 5 seconds, which keeps the standby connections authenticated (mesh.md section 5.3);
+- The keepalives of a TLS relay connection, which nett-relay answers, are passed on to the relay, so it keeps a standby connection on which nothing else comes, however rarely its member probes (mesh.md section 5.3);
 - A machine without an upgrader (set up with `nett join` under another service manager) applies a release it already runs and reports a newer one as available;
 - The Hub and the container cannot replace the program they are started from, and upgrade through their state directory instead, with the same verification and rollback as machines (ADR 0026);
 - On Linux the userspace data plane applies the kernel data plane's nftables rules on its TUN, so a machine on it keeps its filter, Edge and forwarding, and hands the kernel what it decrypts only once those rules are in place (userspace.md section 4.2);
@@ -364,6 +365,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-relay:a_device_reaches_a_dial_only_member_where_its_probes_come_from`
 - `nett-relay:a_roaming_devices_sessions_follow_its_data`
 - `nett-mesh:the_dial_only_follower_keeps_its_tls_relays_authenticated`
+- `nett-relay:a_quiet_members_connection_stays_its_address`
+- `nett-relay:a_connection_nothing_comes_from_is_forgotten`
 - `nett-mesh:with_netfilter_the_kernel_decides_what_comes_in`
 - `lab:access`, `lab:devices` (each also on the userspace data plane)
 - `nett-cli:a_relay_without_tls_needs_no_nett_relay`

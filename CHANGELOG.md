@@ -8,6 +8,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
   release, without waiting for the Hub's own check every 6 hours or restarting it. The command waits
   until the Hub has fetched the release and shows how far it is; when the website cannot be reached,
   it says why and goes on with the release the Hub already holds.
+- A relay keeps the standby TLS connection of a machine whose links nobody uses. It forgot one after 2
+  minutes without a probe and took it up again with the next, which could lose the first packet that
+  came through it and wrote two lines to the relay machine's log every few minutes.
 
 ## [0.19.2] - 2026-12-24
 

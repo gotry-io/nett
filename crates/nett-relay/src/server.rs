@@ -34,8 +34,12 @@ pub const OPEN_FILES: u64 = 2 * MAX_TLS_CONNECTIONS as u64 + nett_mesh::open_fil
 /// How long after a connection opens an authenticated probe must arrive (design/mesh.md section 5.3).
 pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// A TLS connection the relay has heard nothing from for this long is taken as gone, as when
-/// nett-relay ended without saying so: its member keeps a keepalive every 25 seconds.
+/// nett-relay ended without saying so: its member sends a keepalive every 25 seconds, which
+/// nett-relay passes on as [`MEMBER_ALIVE`].
 const HANDOFF_IDLE: Duration = Duration::from_secs(120);
+/// What nett-relay hands over for a member's keepalive: no message for the relay starts with this
+/// byte, and an empty datagram closes the connection.
+pub(crate) const MEMBER_ALIVE: [u8; 1] = [0];
 
 /// The obfuscated port (design/obfuscation.md section 2): what arrives is unwrapped before it is
 /// routed, and what goes to a member bound here is wrapped, with the relay's key, or with a
@@ -97,6 +101,11 @@ impl ObfsIngress {
             .map_or(&self.obfuscator, |m| &m.obfuscator);
         obfuscator.wrap(&self.rng, now_ms(), data, wire).is_ok()
     }
+}
+
+/// The time, from the clock of the runtime the relay runs on.
+fn clock() -> Instant {
+    tokio::time::Instant::now().into_std()
 }
 
 /// One TLS connection, as nett-relay hands it over: the loopback address it sends from.
@@ -162,7 +171,7 @@ pub async fn serve(
     if let Some(path) = &state {
         match load(path) {
             Ok(Some(saved)) => {
-                relay.restore(&saved, Instant::now());
+                relay.restore(&saved, clock());
                 let (_, sessions) = relay.table_sizes();
                 tracing::info!(sessions, "relay state restored");
             }
@@ -180,7 +189,7 @@ pub async fn serve(
     let mut plain = Vec::with_capacity(MAX_MESSAGE);
     let mut wire = Vec::with_capacity(MAX_DATAGRAM);
     let mut tick = tokio::time::interval(EXPIRE_INTERVAL);
-    let mut last_save = Instant::now();
+    let mut last_save = clock();
     // Writing to disk can stall for a few hundred milliseconds when the disk is busy (for example
     // when ext4 commits its journal every 5 seconds), so it runs on a blocking thread and does not
     // hold up forwarding; only one save runs at a time: if the previous one has not finished, skip
@@ -195,7 +204,7 @@ pub async fn serve(
                 let (len, from) = received?;
                 let from = PeerAddr::Udp(udp_source(from));
                 let packet = &buf[..len];
-                let outcome = relay.handle(from, packet, Instant::now(), now_ms());
+                let outcome = relay.handle(from, packet, clock(), now_ms());
                 dispatch(&udp, handoff.as_ref(), obfs.as_ref(), &mut wire, &conns.by_id, from, packet, outcome, &mut dropped);
             }
             received = recv_on(handoff.as_ref(), &mut hbuf) => {
@@ -204,7 +213,14 @@ pub async fn serve(
                     conns.remove(from, &mut relay);
                     continue;
                 }
-                let now = Instant::now();
+                let now = clock();
+                if hbuf[..len] == MEMBER_ALIVE {
+                    // It says nothing of who the member is, so it starts no connection here
+                    if let Some(conn) = conns.by_addr.get_mut(&from) {
+                        conn.seen = now;
+                    }
+                    continue;
+                }
                 let unauthenticated = conns.by_addr.values().filter(|c| !c.authenticated).count();
                 if !conns.by_addr.contains_key(&from) {
                     if conns.by_addr.len() >= MAX_TLS_CONNECTIONS || unauthenticated >= MAX_UNAUTHENTICATED {
@@ -245,7 +261,7 @@ pub async fn serve(
                     continue;
                 }
                 let from = PeerAddr::Obfs(from);
-                let outcome = relay.handle(from, &plain, Instant::now(), now_ms());
+                let outcome = relay.handle(from, &plain, clock(), now_ms());
                 dispatch(&udp, handoff.as_ref(), obfs.as_ref(), &mut wire, &conns.by_id, from, &plain, outcome, &mut dropped);
             }
             Some(update) = next_update(&mut updates) => {
@@ -262,7 +278,7 @@ pub async fn serve(
                 }
             }
             _ = tick.tick() => {
-                let now = Instant::now();
+                let now = clock();
                 relay.expire(now);
                 // A connection that has not authenticated in time, or that went quiet
                 let gone: Vec<SocketAddr> = conns
@@ -294,7 +310,7 @@ pub async fn serve(
         if let Some(previous) = saving.take() {
             drop(previous.await);
         }
-        drop(save_in_background(path, relay.snapshot(Instant::now())).await);
+        drop(save_in_background(path, relay.snapshot(clock())).await);
     }
     Ok(())
 }
@@ -406,7 +422,7 @@ fn save_or_warn(path: &Path, snapshot: &RelayState) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::relay::AssignedMember;
     use nett_mesh::config::ProbeToken;
@@ -508,6 +524,86 @@ mod tests {
 
         stop.send(()).expect("relay still running");
         server.join().expect("server thread").expect("serve");
+    }
+
+    /// A relay on the test's own runtime with members a, on its UDP port, and b, on what is handed
+    /// over at `handoff`.
+    pub(crate) struct Between {
+        a: UdpSocket,
+        port: SocketAddr,
+        pub(crate) handoff: SocketAddr,
+    }
+
+    impl Between {
+        pub(crate) async fn start() -> Self {
+            let bind = || UdpSocket::bind("127.0.0.1:0");
+            let a = bind().await.expect("a's socket");
+            let key = |k: u8| X25519PublicKey::from_bytes([k; 32]);
+            let member = |k: u8, address| AssignedMember {
+                public_key: key(k),
+                address,
+                obfs: false,
+                token: Some(ProbeToken([k; 32])),
+            };
+            let members = [
+                member(1, Some(a.local_addr().expect("addr"))),
+                member(2, None),
+            ];
+            let relay = Relay::new(&members, &[(key(1), key(2))]).expect("assignment");
+            let udp = bind().await.expect("relay port");
+            let handed = bind().await.expect("hand-off port");
+            let port = udp.local_addr().expect("addr");
+            let handoff = handed.local_addr().expect("addr");
+            let forever = std::future::pending();
+            tokio::spawn(serve(udp, Some(handed), None, relay, None, None, forever));
+            Self { a, port, handoff }
+        }
+
+        /// The first message of a handshake from a to b, sent to the relay.
+        pub(crate) async fn a_starts_a_handshake(&self) -> Vec<u8> {
+            let wire = crate::wg::tests::initiation(33, &[2; 32]);
+            self.a.send_to(&wire, self.port).await.expect("sent");
+            wire
+        }
+    }
+
+    /// The probe b's connection starts with.
+    pub(crate) fn probe_from_b() -> Vec<u8> {
+        let probe = OuterProbe {
+            kind: RELAY_PROBE,
+            key_id: KeyId::of(&[2; 32]),
+            seq: 1,
+            sent_ms: now_ms(),
+        };
+        probe.encode(&ProbeKey::from_token(&[2; 32])).to_vec()
+    }
+
+    /// When nett-relay ends without closing its connections, as when it is killed, no keepalive comes
+    /// from them any more, and the relay stops sending to ports that another program may have by
+    /// then. A keepalive alone does not make a connection its member's address again.
+    #[tokio::test]
+    async fn a_connection_nothing_comes_from_is_forgotten() {
+        let relay = Between::start().await;
+        let conn = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("b's connection");
+        conn.connect(relay.handoff).await.expect("connect");
+        let mut buf = [0u8; MAX_MESSAGE];
+        conn.send(&probe_from_b()).await.expect("sent");
+        conn.recv(&mut buf).await.expect("a reply to the probe");
+
+        let mut reached = async |quiet: Duration| {
+            tokio::time::pause();
+            tokio::time::sleep(quiet).await;
+            tokio::time::resume();
+            let sent = relay.a_starts_a_handshake().await;
+            let got = tokio::time::timeout(Duration::from_millis(500), conn.recv(&mut buf)).await;
+            got.is_ok_and(|len| buf[..len.expect("received")] == sent[..])
+        };
+        assert!(reached(HANDOFF_IDLE - 2 * EXPIRE_INTERVAL).await);
+        assert!(!reached(3 * EXPIRE_INTERVAL).await);
+        conn.send(&MEMBER_ALIVE).await.expect("sent");
+        assert!(!reached(EXPIRE_INTERVAL).await);
     }
 
     /// The obfuscated port unwraps what it receives, routes it as the relay port does, and wraps only
