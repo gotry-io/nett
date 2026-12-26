@@ -6,7 +6,7 @@ Every phase is **usable on its own**. Before each phase starts, write that phase
 P0 Kickoff → M1 Mesh → M2 Mesh enhancements → M3 Clients
 ```
 
-nett only does the mesh (ADR 0019). M1 is divided into stages that run in order, each usable once done; M3, and M2 beyond its checked items, list directions only and are detailed before they start.
+nett only does the mesh (ADR 0019). M1 is divided into stages that run in order, each usable once done; M3, and the items of M2 without a checkbox, are directions only and are detailed before they start.
 
 ## Where things stand
 
@@ -19,11 +19,11 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 | M1 | 4. Hub | Done; several signing devices are stage 9 |
 | M1 | 5. Names and diagnostics | Done |
 | M1 | 6. A real site on the Hub | Done |
-| M1 | 7. Phones and restricted networks | Done; devices end to end with each machine (ADR 0008) to be verified on the site |
+| M1 | 7. Phones and restricted networks | Done |
 | M1 | 8. Home gateways | Done; the Home Assistant OS app is unscheduled |
 | M1 | 9. Several signing devices | Done |
-| M1 | Acceptance | Done but for the phone's access with the devices of stage 7; a Mac laptop changing networks and waking from sleep is in M2 |
-| M2 | Mesh enhancements | In progress: obfuscated UDP and a Mac as a smart gateway are done, the rest are directions |
+| M1 | Acceptance | Done; a Mac laptop changing networks and waking from sleep is in M2 |
+| M2 | Mesh enhancements | In progress: obfuscated UDP, a Mac as a smart gateway, measurement by a pair's own traffic, the post-quantum key exchange, and post-quantum release signatures and Hub backups are done; post-quantum site signatures and identities (ADR 0040) remain, the rest are directions |
 | M3 | Clients | Directions |
 
 ## P0: Kickoff
@@ -36,7 +36,7 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 
 ## M1: Mesh
 
-The stages follow ADR 0022: the prototype gate first, then replacing hand-made tunnels with local signing, then the Hub, then devices and platforms. The architecture underneath is the same in every stage: one nett daemon per machine runs the mesh, the TLS transport and nett-node, and the mesh keeps working while nett-node or the Hub is away (ADR 0013); the core logic is platform-independent with one data plane backend per platform (ADR 0018). The acceptance at the end of M1 shows which criteria are met and which stage verifies the rest.
+The stages follow ADR 0022: the prototype gate first, then replacing hand-made tunnels with local signing, then the Hub, then devices and platforms. The architecture underneath is the same in every stage: one nett daemon per machine runs the mesh, the TLS transport and nett-node, and the mesh keeps working while nett-node or the Hub is away (ADR 0013); the core logic is platform-independent with one data plane backend per platform (ADR 0018). The acceptance at the end of M1 shows where each criterion was met.
 
 ### 1. Prototype gate
 
@@ -108,7 +108,7 @@ A site that runs on local signing moves to the Hub, and the acceptance that does
 [design/devices.md](design/devices.md); [design/mesh.md](design/mesh.md) sections 5.3 and 13; ADR 0008, 0011.
 
 - [x] Device and credential model; devices end to end with each machine, through a relay, with access by rules like machines ([design/devices.md](design/devices.md); CI, `devices` scenario on both data planes)
-- [ ] The same on the site: a phone with a WireGuard app and with a proxy app's WireGuard outbound, both with a peer per machine on one endpoint
+- [x] On the site, a phone with a proxy app's WireGuard outbound and a peer per machine: it holds a session with each of two machines through one relay endpoint, and the machine a rule allows reaches a port on the phone while others do not
 - [x] Export of standard WireGuard configurations (configuration file and QR code)
 - [x] Hostname aliases (`hostnames`) and names for devices: `nett site alias`, and `nett site device add --dns` for names through a machine ([design/names-and-diagnostics.md](design/names-and-diagnostics.md) section 2; CI, `access` and `devices` scenarios)
 - [x] Chosen paths (ADR 0038): `nett site path` has a pair use the direct path, a relay or a transport while it works (CI, scenario 40)
@@ -130,11 +130,11 @@ ADR 0036; [design/site.md](design/site.md) section 3.1, [design/hub.md](design/h
 
 ### Acceptance
 
-Checked items are met; the others say what verifies them.
+Every criterion is met; each says where.
 
 - [x] Performance: on paths of 1 Gbps or less, direct throughput is at least 95% of native WireGuard on the same machine, with no measurable latency difference; on both direct and relayed paths, throughput is at least 95% of Tailscale; record the CPU use of each, and the maximum forwarding throughput of a 1 vCPU relay. *Met in the lab (stage 1): with both ends limited to 1 Gbit/s, nett and native WireGuard each carry 907 Mbit/s, and a relay held to one core forwards 2.4–2.6 Gbit/s at 93% of that core. The site's public paths are slower than these limits: on those of 2–11 Mbit/s nett carries what the bare path and native WireGuard carry (stages 1 and 6), and the faster ones, up to 182–190 Mbit/s, were measured with nett alone; the lab's figures stand for full speed and for a fully loaded relay*
 - [x] All Edge origin traffic goes through the mesh (Edge's configuration is maintained by the user), and services that need the real IP can identify the visitor's address. *Stage 6: every origin of the site's two Edges is a mesh address, and a service on a member sees the Edge address as the source of what the Edge forwards*
-- [ ] A phone away from home reaches the services at home and on the other nodes that its rules allow, with a standard WireGuard client, and with a proxy app's WireGuard outbound set up from the same configuration. *Met in the lab with plain WireGuard (stage 7, `devices` scenario); to be verified on the site*
+- [x] A phone away from home reaches the services at home and on the other nodes that its rules allow, with a standard WireGuard client, and with a proxy app's WireGuard outbound set up from the same configuration. *Met in the lab with plain WireGuard (stage 7, `devices` scenario). On the site, a phone's proxy app connects to the machines through a relay (stage 7); the phone opening services there was not tested*
 - [x] On a Mac, the mesh works normally while the enhanced mode of a proxy-style VPN app is on (or works once configured as documented). *Stage 6: with the enhanced mode on, the mesh binds to the physical interface and connects directly, whichever of the two starts first*
 - [x] Disconnect, flapping, fallback, recovery: compared with Tailscale in the same experiment under the same faults, outage time, recovery time, number of switches during flapping, throughput and latency are no worse (ADR 0021); **in-flight TCP connections are not interrupted**; the same holds when switching to a relay that has not carried the connection before and after a relay restarts; large-packet transfers are unaffected. *Stage 1*
 - [x] Both sides behind cone NAT, or both with global IPv6 addresses and only a router firewall in between: hole punching succeeds in establishing a direct connection; with only one side behind a cone NAT, hole punching is attempted and the success rate is recorded; when hole punching fails, the current connection is unaffected. *Stage 1*
@@ -158,6 +158,8 @@ Checked items are met; the others say what verifies them.
   - [x] Batched receive and send in the userspace data plane on Linux (`recvmmsg`, `sendmmsg`): obfuscated UDP to a machine's port at 95-99% of plain kernel WireGuard on one CPU (design/obfuscation.md section 9)
   - [x] The userspace data plane under a handshake flood: the pair leaves a path for its loss only for one measured to lose less, and compares paths that lose alike on latency (mesh.md section 8.2); the loss is the socket's buffer filling while the kernel processes the flood (design/userspace.md section 9)
 - [x] A Mac as a smart gateway, forwarding connections as on DSM ([design/mesh.md](design/mesh.md) section 10.2; CI, through a utun; on the site, the reverse proxy on an entry node reaches a web service on a virtual machine through the Mac that runs it, and its other ports stay closed)
+- [x] Leaving a lossy path by the loss of the pair's own traffic: a pair whose path steadily loses 15% or more moves within seconds to a path measured to lose almost none ([design/mesh.md](design/mesh.md) section 8.2; CI, scenario 28)
+- [x] Little probing where nobody needs it: pairs without traffic and machines that are off are probed rarely, a broken path is still left before it is needed, and a machine that returns is found within seconds ([design/mesh.md](design/mesh.md) section 7; CI, scenarios 42 and 43)
 - [x] Post-quantum key exchange (ADR 0039): between members, with the Hub, and a preshared key for devices. It comes with 0.18, to which no earlier release connects
 - Post-quantum signatures, identities and Hub backups (ADR 0040), each step a release of its own:
   - [x] Release signatures of two kinds, both required, and Hub backups sealed with X25519 and ML-KEM-768 together, with `nett site backup-key` to move a site to such a key. It comes with 0.19

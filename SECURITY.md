@@ -1,6 +1,6 @@
 # Security policy
 
-nett is in development (milestone M1); releases are published on the [releases page](https://github.com/gotry-io/nett/releases). Security fixes go into the latest release.
+nett is in development; releases are published on the [releases page](https://github.com/gotry-io/nett/releases). Security fixes go into the latest release.
 
 Please do not report security issues in public issues. Use "Report a vulnerability" on this repository's Security tab (GitHub private vulnerability reporting); replies and follow-up happen there.
 
