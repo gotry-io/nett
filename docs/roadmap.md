@@ -23,7 +23,7 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 | M1 | 8. Home gateways | Done; the Home Assistant OS app is unscheduled |
 | M1 | 9. Several signing devices | Done |
 | M1 | Acceptance | Done; a Mac laptop changing networks and waking from sleep is in M2 |
-| M2 | Mesh enhancements | In progress: obfuscated UDP, a Mac as a smart gateway, measurement by a pair's own traffic, the post-quantum key exchange, and post-quantum release signatures and Hub backups are done; post-quantum site signatures and identities (ADR 0040) remain, the rest are directions |
+| M2 | Mesh enhancements | In progress: obfuscated UDP, a Mac as a smart gateway, measurement by a pair's own traffic, the post-quantum key exchange, and post-quantum release signatures, site signatures and Hub backups are done; post-quantum identities (ADR 0040) remain, the rest are directions |
 | M3 | Clients | Directions |
 
 ## P0: Kickoff
