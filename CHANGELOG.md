@@ -4,6 +4,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- On Linux, access rules that become more than a few hundred filter rules on a machine could not be
+  installed, and the machine went on refusing new connections; they can now. A rule set that the
+  system refuses as a whole is reported as an error too.
+
 ## [0.19.3] - 2026-12-25
 
 This release connects to 0.19 and 0.18, so the machines, the Hub and the computers that sign the site

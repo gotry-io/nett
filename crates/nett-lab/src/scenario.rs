@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use nett_core::time::now_ms;
+use nett_mesh::access::MAX_FILTER_RULES;
+use nett_trust::payload::{MAX_RULE_PORTS, PortRange, Protocol};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::cmd::{run, run_in, spawn_in};
 use crate::material::{self, Generated, LabNode, key_from_wg_text};
 use crate::net::Underlay;
-use crate::topology::Topology;
+use crate::topology::{Allow, Topology};
 
 mod away;
 mod chosen_path;
@@ -4688,7 +4690,26 @@ pub fn congestion(
 /// service's address, and only the Edge of `edge` is allowed to access port 8686 of the service;
 /// `other` is an ordinary member.
 pub fn access(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Report> {
-    let topo = Topology::load(topology)?;
+    let mut topo = Topology::load(topology)?;
+    // `other` gets close to the most filter rules a machine takes: ports one by one, for both
+    // members and both address families, that the topology allows them as a whole. Its kernel has to
+    // take them in one transaction, which `rules-applied` checks at the end
+    let per_allow = 2 * 2 * MAX_RULE_PORTS;
+    for i in 0..(MAX_FILTER_RULES / per_allow - 1) {
+        let first = 10_000 + u16::try_from(i * MAX_RULE_PORTS)?;
+        topo.allows.push(Allow {
+            from: vec!["app".into(), "edge".into()],
+            to: vec!["other".into()],
+            ports: (first..)
+                .take(MAX_RULE_PORTS)
+                .map(|port| PortRange {
+                    protocol: Protocol::Tcp,
+                    first: port,
+                    last: port,
+                })
+                .collect(),
+        });
+    }
     let underlay = Underlay::plan(&topo)?;
     underlay.down()?;
     let generated = material::generate(&topo, &underlay, out, false)?;

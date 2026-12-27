@@ -668,6 +668,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Served ports forward 1024 connections at once, and one beyond waits until another closes; the relay's public entry and the Hub refuse a connection over their bound at once, since their clients are nett's own programs, which retry (architecture.md section 13.2).
 - A smart gateway without nftables forwards 1024 connections at once, within the same bound as served ports, and drops the first packet of one beyond, so the member's TCP sends it again until a place frees (mesh.md section 10.2).
 - nett asks for a listen queue as long as the bound for a served port and for the forwarding port, so a burst of handshakes the bound lets through waits in it, up to the system's own cap (4096 by default on Linux, 128 on macOS); behind a shorter queue the system answers the burst with SYN cookies and drops a final ACK that finds the queue full, and the client stays connected to nothing until it sends again (architecture.md section 13.2).
+- A set of access rules goes to nftables as one transaction whatever its size: the send buffer grows to hold it, and only its last change asks for an acknowledgement, so that the kernel's answers fit in the receive buffer. A refusal of any part, or of the whole when it is committed, is an error, and new connections stay refused (mesh.md section 12).
 
 **Guards**
 
@@ -679,6 +680,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
 - `nett-mesh:a_full_table_makes_new_connections_wait`
 - `nett-mesh:the_listen_queue_holds_as_many_handshakes_as_the_bound`
+- `nett-mesh:a_batch_holds_only_when_nothing_in_it_was_refused`
+- `lab:access` (a machine whose access rules become 3840 filter rules, close to the most it takes)
 - `lab:gateway-forwarding` (1100 connections at once through the gateway, each forwarded)
 - `ci:Full flow of sudo nett install (needs root)` (the service launchd starts raises its limit)
 

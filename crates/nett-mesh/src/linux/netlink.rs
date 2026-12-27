@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use rustix::net::netlink::SocketAddrNetlink;
-use rustix::net::sockopt::{Timeout, set_socket_timeout};
+use rustix::net::sockopt::{self, Timeout, set_socket_timeout};
 use rustix::net::{
     AddressFamily, Protocol, RecvFlags, SendFlags, SocketFlags, SocketType, bind, recv, sendto,
     socket_with,
@@ -155,18 +155,27 @@ impl Socket {
 }
 
 impl Socket {
-    /// Sends a batch of messages (an nftables transaction) and waits until every message with the
-    /// acknowledgement flag is acknowledged; returns an error if any one fails.
+    /// Sends a batch of messages (an nftables transaction, which takes effect whole or not at all) and
+    /// waits for the kernel's verdict on it.
+    ///
+    /// Only the last change asks for an acknowledgement. The kernel answers after it has gone through
+    /// the whole batch, so an answer to every change would overflow the receive buffer from a few
+    /// hundred changes on. It reports a change it refuses whether asked or not.
     pub(crate) fn request_batch(&mut self, msgs: Vec<Message>) -> Result<(), NlError> {
+        let asking = msgs.iter().rposition(|m| m.flags & NLM_F_ACK != 0);
+        let first = self.seq.wrapping_add(1);
+        let mut last_change = first;
         let mut bytes = Vec::new();
-        let mut pending = std::collections::BTreeSet::new();
-        for msg in msgs {
+        for (i, mut msg) in msgs.into_iter().enumerate() {
             self.seq = self.seq.wrapping_add(1);
-            if msg.flags & NLM_F_ACK != 0 {
-                pending.insert(self.seq);
+            if Some(i) == asking {
+                last_change = self.seq;
+            } else {
+                msg.flags &= !NLM_F_ACK;
             }
             bytes.extend_from_slice(&msg.finish(self.seq));
         }
+        self.fit_send_buffer(bytes.len());
         let sent = sendto(
             &self.fd,
             &bytes,
@@ -176,25 +185,29 @@ impl Socket {
         if sent != bytes.len() {
             return Err(NlError::Malformed("short send"));
         }
-        while !pending.is_empty() {
+        if asking.is_none() {
+            return Ok(());
+        }
+        loop {
             let (len, _) = recv(&self.fd, &mut self.buf[..], RecvFlags::empty())?;
-            let mut rest = &self.buf[..len];
-            while !rest.is_empty() {
-                let (header, payload, next) = split_message(rest)?;
-                rest = next;
-                if header.ty == NLMSG_ERROR && pending.remove(&header.seq) {
-                    let code = payload
-                        .get(..4)
-                        .and_then(|b| b.try_into().ok())
-                        .map(i32::from_ne_bytes)
-                        .ok_or(NlError::Malformed("short error message"))?;
-                    if code < 0 {
-                        return Err(NlError::Kernel(io::Error::from_raw_os_error(-code)));
-                    }
-                }
+            if batch_done(&self.buf[..len], first, last_change)? {
+                return Ok(());
             }
         }
-        Ok(())
+    }
+
+    /// Makes room for one datagram of `len` bytes: the kernel takes none larger than the send buffer,
+    /// about 200 KiB by default. `CAP_NET_ADMIN` goes past the system limit (`net.core.wmem_max`);
+    /// when it is refused, sending says that the message is too large.
+    fn fit_send_buffer(&self, len: usize) {
+        // The kernel keeps a few bytes of the buffer to itself
+        let needed = len + 1024;
+        if sockopt::socket_send_buffer_size(&self.fd).is_ok_and(|size| size >= needed) {
+            return;
+        }
+        if sockopt::set_socket_send_buffer_size_force(&self.fd, needed).is_err() {
+            let _ = sockopt::set_socket_send_buffer_size(&self.fd, needed);
+        }
     }
 
     /// Receives one datagram (for subscription-type sockets, for example nfnetlink_log); returns `None` on
@@ -211,6 +224,33 @@ impl Socket {
         set_socket_timeout(&self.fd, Timeout::Recv, Some(timeout))?;
         Ok(())
     }
+}
+
+/// Whether the kernel's answers in `replies` complete the batch whose messages are numbered from
+/// `first`: they do once the change numbered `last_change` is acknowledged. A refused change is an
+/// error, and so is a transaction refused as a whole, which the kernel reports on the batch's first
+/// message and before the acknowledgement.
+fn batch_done(mut replies: &[u8], first: u32, last_change: u32) -> Result<bool, NlError> {
+    let mut done = false;
+    while !replies.is_empty() {
+        let (header, payload, next) = split_message(replies)?;
+        replies = next;
+        // Not an answer to this batch (for example one that arrived late after the previous timeout)
+        let ours = header.seq.wrapping_sub(first) <= last_change.wrapping_sub(first);
+        if header.ty != NLMSG_ERROR || !ours {
+            continue;
+        }
+        let code = payload
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_ne_bytes)
+            .ok_or(NlError::Malformed("short error message"))?;
+        if code < 0 {
+            return Err(NlError::Kernel(io::Error::from_raw_os_error(-code)));
+        }
+        done |= header.seq == last_change;
+    }
+    Ok(done)
 }
 
 pub(crate) struct Header {
@@ -407,6 +447,46 @@ mod tests {
             .expect("nested");
         assert_eq!(parse_str(inner[0].1).expect("str"), "wireguard");
         assert_eq!(parse_u32(parsed[2].1).expect("u32"), 1280);
+    }
+
+    /// The kernel's answer to message `seq`: an error code, or 0 for an acknowledgement.
+    fn answer(seq: u32, code: i32) -> Vec<u8> {
+        let mut m = Message::new(NLMSG_ERROR, 0);
+        m.fixed(&code.to_ne_bytes());
+        m.fixed(&[0u8; 16]);
+        m.finish(seq).to_vec()
+    }
+
+    #[test]
+    fn a_batch_holds_only_when_nothing_in_it_was_refused() {
+        // A batch of messages 10 (its beginning) to 14 (its last change)
+        let done = |replies: &[Vec<u8>]| batch_done(&replies.concat(), 10, 14);
+        let refused = |replies: &[Vec<u8>], code: i32| match done(replies) {
+            Err(NlError::Kernel(e)) => e.raw_os_error() == Some(code),
+            _ => false,
+        };
+
+        assert!(done(&[answer(14, 0)]).expect("acknowledged"));
+        assert!(!done(&[]).expect("no answer yet"));
+        assert!(!done(&[answer(12, 0)]).expect("another change"));
+        // Late answers to an earlier batch
+        assert!(!done(&[answer(9, -libc::EINVAL)]).expect("not this batch"));
+
+        // One change refused, the last one fine by itself
+        assert!(refused(
+            &[answer(12, -libc::ENOENT), answer(14, 0)],
+            libc::ENOENT
+        ));
+        // Every change fine by itself, the transaction refused: reported on its beginning
+        assert!(refused(
+            &[answer(10, -libc::ENOMEM), answer(14, 0)],
+            libc::ENOMEM
+        ));
+
+        // The numbers wrap around within a batch
+        let last = 1;
+        assert!(batch_done(&answer(last, 0), u32::MAX, last).expect("acknowledged"));
+        assert!(batch_done(&answer(u32::MAX, -libc::EPERM), u32::MAX, last).is_err());
     }
 
     #[test]
