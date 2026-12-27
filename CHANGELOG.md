@@ -29,6 +29,8 @@ can take it in any order. Replace a site's recovery key once all of them run it.
 - The TLS connections through a relay stay open when the nett service on the relay's machine restarts,
   as after an upgrade. Now and then `nett-relay` ended a moment later and started again, and they were
   made anew.
+- Two machines behind NAT move to a faster relay about half a minute after it is up. When one of them
+  had just found it not running yet, they could stay on the slower one for a minute longer.
 - When the Hub does not take a signing computer because its key was removed or replaced, `nett site`
   says so and how to add it again.
 

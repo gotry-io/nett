@@ -372,7 +372,8 @@ struct Candidate {
     /// The "failure without ever having connected does not count as a failure" allowance has already been
     /// used once.
     grace_used: bool,
-    /// For a relay: the latest reply carried the peer's leg, so the round-trip time covers the whole path.
+    /// For a relay: the latest reply carried the peer's leg, and it works, so the round-trip time covers
+    /// the whole path.
     far_leg: bool,
     /// For a relay: when a path through it last broke beyond it, on its leg to the peer. This end's probes
     /// of the relay say nothing about that leg, so until the peer reports it working the relay is not taken
@@ -1207,8 +1208,9 @@ impl PeerPaths {
     }
 
     /// The candidate's measurement covers its whole path (design/mesh.md section 7.2): a direct path's
-    /// probes do; a path through a relay does once its replies carry the peer's leg, or when the relay
-    /// runs on the peer's own machine. Until then this end's probes show only that the relay answers.
+    /// probes do; a path through a relay does once its replies carry the peer's leg and it works, or when
+    /// the relay runs on the peer's own machine. Until then this end's probes show only that the relay
+    /// answers.
     fn whole(&self, c: &Candidate) -> bool {
         match c.route {
             Route::Direct(_) => true,
@@ -1588,7 +1590,9 @@ impl PeerPaths {
             c.record_loss(now);
         }
         let (_, sent) = c.outstanding.pop_front().expect("position is in range");
-        c.far_leg = extra.is_some();
+        // A leg the peer reports down is not measured: the peer may report it from one probe sent before
+        // the relay had started, until its next one
+        c.far_leg = extra.is_some_and(|(_, loss)| loss < 1.0);
         let (extra_rtt, extra_loss) = extra.unwrap_or((Duration::ZERO, 0.0));
         if extra_loss >= 1.0 {
             // The other leg is down: the relay path as a whole is down
@@ -4875,6 +4879,32 @@ mod tests {
         let (_, to, _, reason) = *sim.switches.first().expect("moved to a better relay");
         assert!(to == relay(2) || to == relay(3), "{to:?}");
         assert_eq!(reason, SwitchReason::BetterScore);
+    }
+
+    /// The peer measures its leg to each relay every 5 seconds, and reports a relay that had not
+    /// started at its first probe as down until the next. A loss check in that time would hold the
+    /// peer's word against the relay for a minute: the check waits for a leg that works, and the
+    /// pair moves about as soon as if the relay had worked all along (section 7.2).
+    #[test]
+    fn a_relay_the_peer_reported_down_is_checked_once_its_leg_works() {
+        let mut sim = Sim::new(vec![
+            (relay(1), PathKind::Relay),
+            (relay(2), PathKind::Relay),
+        ]);
+        // The relay answers this end before the peer has reported its leg
+        sim.far_leg[1] = None;
+        sim.run(Duration::from_secs(3));
+        sim.peer_reports = vec![(KeyId([2; 8]), 1.0)];
+        sim.rtt[0] = 160 * MS;
+        sim.run(Duration::from_secs(5));
+        sim.far_leg[1] = Some(Duration::ZERO);
+        sim.peer_reports = vec![(KeyId([2; 8]), 0.0)];
+        let working = sim.now;
+        sim.run(Duration::from_secs(90));
+        let (at, to, _, reason) = *sim.switches.first().expect("moved to the better relay");
+        assert_eq!((to, reason), (relay(2), SwitchReason::BetterScore));
+        let took = at.saturating_duration_since(working);
+        assert!(took <= Duration::from_secs(40), "took {took:?}");
     }
 
     /// On the obfuscated path to the peer's own port, a much faster relay is taken only over
