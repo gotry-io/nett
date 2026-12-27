@@ -9,7 +9,10 @@ use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_mesh::config::{AliasTarget, Reachability};
 use nett_mesh::dns::SUFFIX;
+use nett_trust::anchors::TrustAnchors;
+use nett_trust::keys::KeyKind;
 use nett_trust::payload::{PortRange, Protocol, ServedPort};
+use nett_trust::signed::SignedPayload;
 
 use crate::compose::{Pair, connections, pair, relay_paths};
 use crate::state::{Learned, Machine, Part, Rule, Selector, State};
@@ -17,6 +20,19 @@ use crate::state::{Learned, Machine, Part, Rule, Selector, State};
 /// The changes between two site states, one line per item; empty when nothing changed.
 pub fn describe(old: &State, new: &State) -> Vec<String> {
     let mut lines = trust_lines(old, new);
+    let replaced = old.trust_anchors.recovery_key != new.trust_anchors.recovery_key;
+    // What an artifact is signed by is checked only when the list of keys changed
+    let anchors = (old.trust_anchors != new.trust_anchors)
+        .then(|| TrustAnchors::from_doc(&new.trust_anchors).ok())
+        .flatten();
+    let signed_again = |was: &SignedPayload| {
+        let anchors = anchors.as_ref()?;
+        was.verify(anchors).is_err().then_some(if replaced {
+            "signed again with the new recovery key"
+        } else {
+            "signed again with the recovery key"
+        })
+    };
     if old.hub_upgrade_to != new.hub_upgrade_to
         && let Some(v) = new.hub_upgrade_to
     {
@@ -121,17 +137,35 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
                         "~ {name}: a new token to join; the earlier one stops working"
                     ));
                 }
+                let waits = |m: &Machine| m.enrollment.as_ref().is_some_and(|e| e.expires_at != 0);
+                if replaced && waits(o) && !waits(m) {
+                    lines.push(format!(
+                        "~ {name}: its token to join stops working; `nett site invite {name}` prints \
+                         a new one"
+                    ));
+                }
                 if let (Some(a), Some(b)) = (&o.policy, &m.policy)
                     && a.version != b.version
                     && a.input == b.input
                 {
-                    let why = if signed_by_removed(&a.material.policy, new) {
-                        "signed again with the recovery key"
-                    } else {
-                        "signed again before it expires"
-                    };
+                    let why = signed_again(&a.material.policy).unwrap_or(
+                        if a.material.proof.is_some() && b.material.proof.is_none() {
+                            "signed again with the keys it joined with"
+                        } else {
+                            "signed again before it expires"
+                        },
+                    );
                     lines.push(format!(
                         "~ {name}: node policy v{} -> v{}, {why}",
+                        a.version, b.version
+                    ));
+                }
+                if let (Some(a), Some(b)) = (&o.routes_signed, &m.routes_signed)
+                    && a.input == b.input
+                    && let Some(why) = signed_again(&a.signed)
+                {
+                    lines.push(format!(
+                        "~ {name}.routes v{} -> v{}, {why}",
                         a.version, b.version
                     ));
                 }
@@ -148,11 +182,12 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
         }
     }
     for (name, d) in &new.devices {
-        if old
-            .devices
-            .get(name)
-            .is_none_or(|o| o.device_id != d.device_id)
-        {
+        let same = old.devices.get(name).filter(|o| o.device_id == d.device_id);
+        if let Some(o) = same {
+            if let Some(why) = o.credential.signed.as_ref().and_then(signed_again) {
+                lines.push(format!("~ {name} (device): its credential, {why}"));
+            }
+        } else {
             let relay = new
                 .name_of(&d.relay)
                 .map_or_else(|| d.relay.to_string(), ToString::to_string);
@@ -210,7 +245,15 @@ pub fn describe(old: &State, new: &State) -> Vec<String> {
             rules.push(format!("  - {id}  {}", rule_text(old, o)));
         }
     }
-    if !rules.is_empty() || version(old) != version(new) {
+    let rules_again = match (&old.access_rules, &new.access_rules) {
+        (Some(a), Some(b)) if rules.is_empty() && a.input == b.input => {
+            signed_again(&a.signed).map(|why| (a.version, b.version, why))
+        }
+        _ => None,
+    };
+    if let Some((a, b, why)) = rules_again {
+        lines.push(format!("Access rules v{a} -> v{b}, {why}"));
+    } else if !rules.is_empty() || version(old) != version(new) {
         lines.push(match (version(old), version(new)) {
             (Some(a), Some(b)) if a != b => format!("Access rules v{a} -> v{b}:"),
             (None, Some(b)) => format!("Access rules v{b}:"),
@@ -303,45 +346,72 @@ pub fn reached_by(state: &State, m: &Machine, port: ServedPort) -> String {
     }
 }
 
-/// The trust anchor list's changes: the signing computers added or removed (design/site.md section
-/// 3.1).
+/// The trust anchor list's changes: the recovery key replaced (design/site.md section 3.2), and the
+/// signing computers added or removed (section 3.1).
 fn trust_lines(old: &State, new: &State) -> Vec<String> {
     let (a, b) = (&old.trust_anchors, &new.trust_anchors);
     if a == b {
         return Vec::new();
     }
+    let replaced = a.recovery_key != b.recovery_key;
     let mut lines = vec![format!(
-        "~ trust anchors v{} -> v{}, signed by the recovery key",
-        a.version, b.version
-    )];
-    for s in &b.signers {
-        if !a.signers.iter().any(|o| o.id == s.id) {
-            lines.push(format!(
-                "+ signing computer {}: its key signs this site",
-                s.name
-            ));
+        "~ trust anchors v{} -> v{}, signed by {}",
+        a.version,
+        b.version,
+        if replaced {
+            "the present and the new recovery key"
+        } else {
+            "the recovery key"
         }
+    )];
+    if replaced {
+        lines.push(format!(
+            "~ the recovery key: a new one{}; the present one stops counting, and everything is \
+             signed again",
+            algorithms(b.kind())
+        ));
+    }
+    for s in &b.signers {
+        if a.signers.iter().any(|o| o.id == s.id) {
+            continue;
+        }
+        lines.push(if a.signers.iter().any(|o| o.name == s.name) {
+            format!(
+                "~ signing computer {}: a new key{}",
+                s.name,
+                algorithms(b.kind())
+            )
+        } else {
+            format!("+ signing computer {}: its key signs this site", s.name)
+        });
     }
     for s in &a.signers {
-        if !b.signers.iter().any(|n| n.id == s.id) {
-            lines.push(format!(
-                "- signing computer {}: its key stops signing; what it signed is signed again \
-                 with the recovery key",
-                s.name
-            ));
+        if b.signers.iter().any(|n| n.id == s.id || n.name == s.name) {
+            continue;
         }
+        lines.push(if replaced {
+            format!(
+                "- signing computer {}: its key is of the earlier kind and stops signing; add it \
+                 again with the line `nett site signer key` prints there",
+                s.name
+            )
+        } else {
+            format!(
+                "- signing computer {}: its key stops signing; what it signed is signed again with \
+                 the recovery key",
+                s.name
+            )
+        });
     }
     lines
 }
 
-/// Whether `signed` carries the signature of a signing computer the trust anchors of `new` no
-/// longer name.
-fn signed_by_removed(signed: &nett_trust::signed::SignedPayload, new: &State) -> bool {
-    matches!(
-        signed.named_signer(),
-        nett_trust::signed::Signer::SigningKey(id)
-            if !new.trust_anchors.signers.iter().any(|s| s.id == id)
-    )
+/// What a new key is made of, when that is worth saying.
+fn algorithms(kind: KeyKind) -> &'static str {
+    match kind {
+        KeyKind::Hybrid => ", P-384 and SLH-DSA",
+        KeyKind::Earlier => "",
+    }
 }
 
 fn reach(state: &State, m: &Machine) -> String {

@@ -71,13 +71,25 @@ impl<'a> HubLab<'a> {
     ) -> anyhow::Result<Self> {
         let site = out.join("site");
         std::fs::remove_dir_all(&site).ok();
-        let hub_dir = out.join("hub");
-        std::fs::remove_dir_all(&hub_dir).ok();
-        std::fs::create_dir_all(&hub_dir)?;
         run(
             &nett.display().to_string(),
             ["site", "init", "--dir", &site.to_string_lossy()],
         )?;
+        Self::linked_to(nett, out, site, hub_ns, hub_ip, members)
+    }
+
+    /// The same with the site in the directory `site`.
+    pub(super) fn linked_to(
+        nett: &'a Path,
+        out: &Path,
+        site: PathBuf,
+        hub_ns: &str,
+        hub_ip: std::net::Ipv4Addr,
+        members: &[&str],
+    ) -> anyhow::Result<Self> {
+        let hub_dir = out.join("hub");
+        std::fs::remove_dir_all(&hub_dir).ok();
+        std::fs::create_dir_all(&hub_dir)?;
         crate::material::self_signed(hub_ip, &hub_dir)?;
         let mut h = Self {
             nett,
@@ -255,13 +267,23 @@ impl<'a> HubLab<'a> {
         result: &str,
         within: Duration,
     ) -> anyhow::Result<StatusResponse> {
+        self.wait_acked_by(&self.members, result, within)
+    }
+
+    /// [`Self::wait_acked`] for these `machines`.
+    pub(super) fn wait_acked_by(
+        &self,
+        machines: &[String],
+        result: &str,
+        within: Duration,
+    ) -> anyhow::Result<StatusResponse> {
         let deadline = Instant::now() + within;
         loop {
             let status = self.status();
             if let Ok(s) = &status
                 && s.machines
                     .iter()
-                    .filter(|m| self.members.contains(&m.name))
+                    .filter(|m| machines.contains(&m.name))
                     .all(|m| {
                         m.online
                             && m.applied_generation == Some(s.generation)
@@ -277,16 +299,31 @@ impl<'a> HubLab<'a> {
         }
     }
 
+    /// A copy of the database in `file`, as a backup holds it (design/hub.md section 8.2).
+    pub(super) fn backup(&self, file: &Path) -> anyhow::Result<()> {
+        std::fs::remove_file(file).ok();
+        let path = self.hub_dir.join("hub.db");
+        in_db(&path, async |db| Ok(db.snapshot(file).await?))
+    }
+
+    /// Restores the Hub from a copy [`Self::backup`] made.
+    pub(super) fn restore(&mut self, file: &Path) -> anyhow::Result<()> {
+        self.stop_hub();
+        let path = self.hub_dir.join("hub.db");
+        for name in ["hub.db", "hub.db-wal", "hub.db-shm"] {
+            std::fs::remove_file(self.hub_dir.join(name)).ok();
+        }
+        std::fs::copy(file, &path)?;
+        in_db(&path, async |db| Ok(db.set_restored().await?))?;
+        self.start_hub()
+    }
+
     /// Simulates a compromised Hub: stops it, edits the site in the database directly (bypassing
     /// the validation done on push), then starts it.
     fn tamper(&mut self, change: impl FnOnce(&mut State)) -> anyhow::Result<()> {
         self.stop_hub();
         let path = self.hub_dir.join("hub.db");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async {
-            let db = nett_hub::db::Db::open(&path).await?;
+        in_db(&path, async |db| {
             let row = db.site().await?.context("the Hub has no site")?;
             let mut state = State::from_json(row.state.as_bytes())?;
             change(&mut state);
@@ -296,10 +333,21 @@ impl<'a> HubLab<'a> {
                 nett_hub::now(),
             )
             .await?;
-            anyhow::Ok(())
+            Ok(())
         })?;
         self.start_hub()
     }
+}
+
+/// Opens the Hub's database in `path` for `work`.
+fn in_db(
+    path: &Path,
+    work: impl AsyncFnOnce(nett_hub::db::Db) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async { work(nett_hub::db::Db::open(path).await?).await })
 }
 
 impl Drop for HubLab<'_> {
@@ -309,7 +357,7 @@ impl Drop for HubLab<'_> {
 }
 
 /// The install line from `nett site add` or `nett site invite`.
-fn join_token(output: &str) -> Option<&str> {
+pub(super) fn join_token(output: &str) -> Option<&str> {
     output
         .split_whitespace()
         .find(|word| word.starts_with(JOIN_PREFIX))

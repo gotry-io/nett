@@ -7,10 +7,10 @@ use nett_core::id::{CredentialId, DeviceId, NodeId};
 use nett_trust::admission::{AdmissionMaterial, AdmissionProofDoc, AdmissionProofKind};
 use nett_trust::anchors::TrustAnchorsDoc;
 use nett_trust::encoding::Timestamp;
-use nett_trust::keys::X25519PublicKey;
+use nett_trust::keys::{KeyKind, X25519PublicKey};
 use nett_trust::payload::{
     AccessRule, AccessRuleSet, Artifact, EdgeSources, MeshAddresses, Module, NodeAddresses,
-    NodePolicy, PayloadDoc, Role, RuleAction,
+    NodeKeys, NodePolicy, PayloadDoc, Role, RuleAction,
 };
 use nett_trust::signed::SignedPayload;
 use nett_trust::signing::{EnrollmentKeyPair, RecoveryKeyPair};
@@ -45,13 +45,26 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// A site with keys of the earlier kind, whose signatures take no time: what a member does with
+    /// verified material does not depend on the kind, which nett-trust's own tests cover.
     pub fn new(nodes: &[u8]) -> Self {
+        Self::of_kind(
+            nodes,
+            RecoveryKeyPair::generate_earlier().expect("recovery key"),
+        )
+    }
+
+    /// A site with hybrid keys, whose node policies hold the nodes' keys.
+    pub fn hybrid(nodes: &[u8]) -> Self {
+        Self::of_kind(nodes, RecoveryKeyPair::generate().expect("recovery key"))
+    }
+
+    fn of_kind(nodes: &[u8], recovery: RecoveryKeyPair) -> Self {
+        let kind = recovery.kind();
+        let key = |_| EnrollmentKeyPair::generate(kind).expect("enrollment key");
         Self {
-            recovery: RecoveryKeyPair::generate().expect("recovery key"),
-            enrollment: nodes
-                .iter()
-                .map(|n| (*n, EnrollmentKeyPair::generate().expect("enrollment key")))
-                .collect(),
+            recovery,
+            enrollment: nodes.iter().map(|n| (*n, key(n))).collect(),
         }
     }
 
@@ -70,7 +83,8 @@ impl Mesh {
                 edge: None,
             },
             serve: Vec::new(),
-            enrollment_public_key: self.enrollment[&n].public_key(),
+            keys: None,
+            enrollment_public_key: Some(self.enrollment[&n].public_key()),
         }
     }
 
@@ -81,10 +95,19 @@ impl Mesh {
     /// Admission material whose node policy payload expires at `expires_at`.
     pub fn material_expiring(
         &self,
-        policy: NodePolicy,
+        mut policy: NodePolicy,
         mesh: X25519PublicKey,
         expires_at: Timestamp,
     ) -> AdmissionMaterial {
+        let identity = X25519PublicKey::from_bytes([0xee; 32]);
+        let signed = self.recovery.kind() == KeyKind::Hybrid;
+        if signed {
+            policy.enrollment_public_key = None;
+            policy.keys = Some(NodeKeys {
+                mesh_public_key: mesh,
+                identity_public_key: identity,
+            });
+        }
         let n = self
             .enrollment
             .iter()
@@ -100,15 +123,17 @@ impl Mesh {
         .expect("canonical");
         AdmissionMaterial {
             policy: self.recovery.sign(payload).expect("sign"),
-            proof: self.enrollment[&n]
-                .sign_proof(&AdmissionProofDoc {
-                    v: 1,
-                    kind: AdmissionProofKind::AdmissionProof,
-                    node_id: policy.node_id,
-                    identity_public_key: X25519PublicKey::from_bytes([0xee; 32]),
-                    mesh_public_key: mesh,
-                })
-                .expect("proof"),
+            proof: (!signed).then(|| {
+                self.enrollment[&n]
+                    .sign_proof(&AdmissionProofDoc {
+                        v: 1,
+                        kind: AdmissionProofKind::AdmissionProof,
+                        node_id: policy.node_id,
+                        identity_public_key: identity,
+                        mesh_public_key: mesh,
+                    })
+                    .expect("proof")
+            }),
         }
     }
 
@@ -167,7 +192,7 @@ impl Mesh {
 
     /// Device `n` signed with a key that is not this site's recovery key.
     pub fn forged_device(&self, n: u8, relay: u8) -> DeviceDoc {
-        let other = RecoveryKeyPair::generate().expect("recovery key");
+        let other = RecoveryKeyPair::generate_earlier().expect("recovery key");
         DeviceDoc {
             credential: other
                 .sign(
@@ -232,6 +257,7 @@ impl Mesh {
                 recovery_key: self.recovery.doc(),
             },
             trust_update: None,
+            trust_handovers: vec![],
             members,
             revocations: vec![],
             paths: self

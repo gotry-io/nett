@@ -68,20 +68,24 @@ pub fn verify(bytes: &[u8], signature: &SignedPayload) -> Result<Verified, SiteE
     })
 }
 
-/// Whether `new` may take the place of the trust anchors `held`: the same list, or one the update
-/// in `state` made from it (design/auth.md section 11.2).
+/// Whether the trust anchors in `state` may take the place of `held`: the same list, or one that the
+/// handovers and the update in `state` lead to from it (design/auth.md section 11.2).
 pub fn follows(held: &TrustAnchorsDoc, state: &State) -> Result<(), SiteError> {
     if *held == state.trust_anchors {
         return Ok(());
     }
-    let update = state.trust_update.as_ref().ok_or_else(|| {
+    accept_update(
+        held,
+        &state.trust_anchors,
+        &state.trust_handovers,
+        state.trust_update.as_ref(),
+    )
+    .map(|_| ())
+    .map_err(|e| {
         SiteError::invalid(format!(
-            "the site's trust anchors (version {}) differ from the ones held here (version {}) \
-             without an update",
+            "the site's trust anchors (version {}) do not follow from the ones held here (version \
+             {}): {e}",
             state.trust_anchors.version, held.version
         ))
-    })?;
-    accept_update(held, &state.trust_anchors, update)
-        .map(|_| ())
-        .map_err(|e| SiteError::invalid(format!("the site's trust anchors: {e}")))
+    })
 }

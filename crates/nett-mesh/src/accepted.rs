@@ -179,7 +179,10 @@ mod tests {
         let (rules, signer) = a.access.in_effect().expect("rules");
         assert_eq!((rules.version, rules.rules.len()), (7, 1));
         assert_eq!(signer, a.routes.signer(&node_id(2)).expect("routes"));
-        assert!(matches!(signer, Signer::Passkey(_) | Signer::RecoveryKey));
+        assert!(matches!(
+            signer,
+            Signer::Passkey(_) | Signer::RecoveryKey(_)
+        ));
         assert_eq!(a.routes.version(&node_id(2)), Some(4));
         assert_eq!(a.devices.all().count(), 1);
         // The removed machine is still in the state this machine was given

@@ -17,8 +17,11 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 pub use crate::MAX_BACKUP_BYTES as MAX_BACKUP;
+use crate::derive::derive;
 use crate::encoding::{decode_b64, encode_b64};
 
+/// HKDF's salt for the private keys that a backup key's 32 bytes stand for.
+const KEY_SALT: &[u8] = b"nett hub backup key v2";
 const MAGIC_LEN: usize = 8;
 const NONCE_LEN: usize = 12;
 const X25519_LEN: usize = 32;
@@ -208,9 +211,9 @@ impl BackupKey {
             Kind::X25519Alone => (StaticSecret::from(*self.secret), None),
             Kind::Hybrid => {
                 let mut x25519 = Zeroizing::new([0u8; 32]);
-                derive(&self.secret[..], b"x25519", &mut x25519[..]);
+                derive(KEY_SALT, &self.secret[..], b"x25519", &mut x25519[..]);
                 let mut seed = Zeroizing::new([0u8; 64]);
-                derive(&self.secret[..], b"ml-kem-768", &mut seed[..]);
+                derive(KEY_SALT, &self.secret[..], b"ml-kem-768", &mut seed[..]);
                 (StaticSecret::from(*x25519), Some(kem::from_seed(seed)))
             }
         };
@@ -256,24 +259,6 @@ impl BackupKey {
             secret: Zeroizing::new(secret),
         })
     }
-}
-
-/// The length HKDF is to fill.
-struct Length(usize);
-
-impl hkdf::KeyType for Length {
-    fn len(&self) -> usize {
-        self.0
-    }
-}
-
-/// Fills `out` with the private key for `algorithm` that a backup key's 32 bytes stand for.
-fn derive(secret: &[u8], algorithm: &[u8], out: &mut [u8]) {
-    hkdf::Salt::new(hkdf::HKDF_SHA256, b"nett hub backup key v2")
-        .extract(secret)
-        .expand(&[algorithm], Length(out.len()))
-        .and_then(|okm| okm.fill(out))
-        .expect("HKDF output of at most 64 bytes");
 }
 
 /// The key a backup is encrypted with. `exchange` is everything public in the exchange, both

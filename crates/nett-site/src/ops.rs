@@ -9,7 +9,7 @@ use nett_core::id::{CredentialId, DeviceId, NodeId};
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_mesh::config::{AliasTarget, ObfsPadding, Reachability};
-use nett_trust::keys::{Ed25519PublicKey, X25519PublicKey};
+use nett_trust::keys::{EnrollmentPublicKey, X25519PublicKey};
 use nett_trust::payload::{MeshAddresses, PortRange, Protocol, ServedPort};
 
 use crate::SiteError;
@@ -97,7 +97,7 @@ impl State {
     pub fn await_enrollment(
         &mut self,
         name: &NodeName,
-        public_key: Ed25519PublicKey,
+        public_key: EnrollmentPublicKey,
         expires_at: i64,
     ) -> Result<(), SiteError> {
         let m = self.machine_mut(name)?;

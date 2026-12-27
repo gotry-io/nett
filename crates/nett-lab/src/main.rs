@@ -87,6 +87,9 @@ const USAGE: &str = "usage:
       soak.csv, rests 10 minutes and checks that memory stayed flat)
   nett-lab run signers --topology direct.toml --nett <path/to/nett> --out <dir>
       (a second signing computer links, signs with its own key and is removed; the mesh keeps working)
+  nett-lab run recovery-key --topology hub-restart.toml --nett <path/to/nett> --out <dir>
+      (the recovery key of a site with P-256 keys is replaced twice while one member is away; no
+      connection stops, and a Hub restored from an older backup follows)
   nett-lab run throughput --topology <direct.toml|relay-only.toml|relay-obfs-only.toml> --nett <path/to/release/nett> --out <dir> [--duration SECONDS] [--rate MBIT/S]
       (--rate limits the first node's link both ways)
       (iperf3 over the underlying network and the mesh; add --userspace a --userspace b to compare)
@@ -295,6 +298,7 @@ fn run() -> anyhow::Result<bool> {
                 )?,
                 "hub-restart" => scenario::hub_restart(&topology, &nett()?, &out, with_tailscale)?,
                 "signers" => scenario::signers(&topology, &nett()?, &out)?,
+                "recovery-key" => scenario::recovery_key(&topology, &nett()?, &out)?,
                 "devices" => scenario::devices(&topology, &nett()?, &out)?,
                 "gateway" => scenario::gateway(&topology, &nett()?, &out)?,
                 "gateway-forwarding" => scenario::gateway_forwarding(

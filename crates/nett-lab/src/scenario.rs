@@ -33,6 +33,7 @@ mod lossy_direct;
 mod machine_obfs;
 mod port_block;
 mod port_change;
+mod recovery_key;
 mod relay_proxy;
 mod serve;
 mod signers;
@@ -54,6 +55,7 @@ pub use lossy_direct::lossy_direct;
 pub use machine_obfs::{machine_obfs, obfs_restart};
 pub use port_block::relay_port_block;
 pub use port_change::port_change;
+pub use recovery_key::recovery_key;
 pub use relay_proxy::relay_proxy;
 pub use serve::serve;
 pub use signers::signers;
@@ -594,7 +596,7 @@ pub fn admission(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
         .map(|e| e["node_id"].as_str().map(str::to_owned))
         .collect();
     for negative in &generated.negatives {
-        let want = negative.node_id.as_ref().map(ToString::to_string);
+        let want = Some(negative.node_id.to_string());
         let found = rejected.iter().filter(|r| **r == want).count();
         report.check(
             &format!("rejected:{}", negative.case),
@@ -699,7 +701,7 @@ pub fn admission(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
             let missing: Vec<String> = generated
                 .negatives
                 .iter()
-                .filter_map(|n| n.node_id.as_ref().map(ToString::to_string))
+                .map(|n| n.node_id.to_string())
                 .filter(|id| !problems.contains(id))
                 .collect();
             report.check(

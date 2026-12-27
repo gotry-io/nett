@@ -1,6 +1,6 @@
 //! `nett site`: the signing tool on the user's own computer (design/site.md). The site directory
-//! (default `~/.config/nett`) holds the recovery key `recovery.pk8` and this computer's signing key
-//! `signer.pk8` (permissions `0600`, read only when signing) and the site state `state.json`, with
+//! (default `~/.config/nett`) holds the recovery key `recovery.key` and this computer's signing key
+//! `signer.key` (permissions `0600`, read only when signing) and the site state `state.json`, with
 //! a Hub a copy of the one the Hub holds; every modifying command lists what will be signed, signs
 //! after confirmation, and rewrites `nodes/<machine>/desired.json` for machines whose desired state
 //! changed. The site model, signing and composition live in `nett-site`; this module is only the
@@ -60,6 +60,9 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
   signer link <name>                   a new link code for a signing computer that has not
                                        linked yet
   signers [--json]                     list the signing computers
+  recovery-key [--recovery <file>]     replace the recovery key and sign everything again, for
+                                       example when it leaked, or for post-quantum keys on a
+                                       site made before 0.20. Needs the present recovery key
   backup-key                           replace the key the Hub's backups are sealed to, for
                                        example when it leaked; keep the new one offline
   add <name> [--keys \"<mesh key> <identity key>\"] [--public] [--ipv4 <address>]
@@ -224,6 +227,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
         }
         ["signer", "link", name] => return signer::link(&dir, &machine(name)?),
         ["signers"] => return signer::list(&dir, json),
+        ["recovery-key"] => return signer::replace(&dir, recovery, yes),
         ["backup-key"] => return backup_key(&dir, yes),
         ["status"] => return status(&dir, None, json),
         ["status", name] => return status(&dir, Some(&machine(name)?), json),
@@ -1010,9 +1014,9 @@ fn push_back(
 }
 
 /// The site state with the Hub's events recorded, and what they were; `None` when the site already
-/// has them. Only what the events changed is signed, which is narrowing: this runs before commands
-/// that ask nothing, so a node policy close to expiry waits for a modifying command (design/site.md
-/// section 7).
+/// has them. Only what the events changed is signed: narrowing, and the keys of a machine that joined
+/// with a token this site signed. This runs before commands that ask nothing, so a node policy close
+/// to expiry waits for a modifying command (design/site.md section 7).
 fn record(
     site: &SiteDir,
     stored: &State,
@@ -1084,12 +1088,13 @@ fn enroll(
     name: &NodeName,
     change: Change<'_>,
 ) -> anyhow::Result<()> {
-    let key = EnrollmentKeyPair::generate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let kind = SiteDir::open(dir)?.load()?.trust_anchors.kind();
+    let key = EnrollmentKeyPair::generate(kind).map_err(|e| anyhow::anyhow!("{e}"))?;
     let public_key = key.public_key();
     let expires_at = Timestamp::now().unix_seconds() + crate::hub::ENROLL_VALIDITY_SECS;
     let target = name.clone();
     let after = |state: &State| -> anyhow::Result<()> {
-        let token = crate::hub::enrollment_token(hub, state, name, key.seed())?;
+        let token = crate::hub::enrollment_token(hub, state, name, &key)?;
         crate::hub::print_enrollment(name, &token);
         Ok(())
     };
@@ -1098,6 +1103,11 @@ fn enroll(
         yes,
         Box::new(move |s| {
             change(s)?;
+            // Another computer may have replaced the recovery key since
+            ensure!(
+                s.trust_anchors.kind() == kind,
+                "the site got other keys meanwhile; run the command again"
+            );
             Ok(s.await_enrollment(&target, public_key, expires_at)?)
         }),
         Steps {
@@ -1129,9 +1139,19 @@ pub(crate) struct Steps<'a> {
     pub saved: Option<After<'a>>,
     /// With a Hub, runs after the machines confirmed.
     pub after: Option<After<'a>>,
-    /// Signs with the recovery key, as a change of the trust anchor list does (design/auth.md
-    /// section 11.2).
-    pub recovery: Option<&'a RecoveryKeyPair>,
+    pub signs: Signs<'a>,
+}
+
+/// The key a modifying command signs with.
+#[derive(Default)]
+pub(crate) enum Signs<'a> {
+    /// This computer's own, or the recovery key when it has none.
+    #[default]
+    Usual,
+    /// The recovery key, as a change of the trust anchor list needs (design/auth.md section 11.2).
+    Recovery(&'a RecoveryKeyPair),
+    /// The new recovery key, once the change has the present one sign the handover to it.
+    Handover(&'a RecoveryKeyPair),
 }
 
 /// How often a command starts again from the Hub's site when another computer pushed first.
@@ -1148,6 +1168,7 @@ pub(crate) fn modify(
     steps: Steps<'_>,
 ) -> anyhow::Result<()> {
     let site = SiteDir::open(dir)?;
+    signer::settle(&site, &site.load()?.trust_anchors)?;
     let hub = SiteHub::load(dir)?;
     let mut restarts = 0;
     loop {
@@ -1185,11 +1206,12 @@ fn modify_once(
         bail!("public machine `{name}` needs --ipv4 or --ipv6: other members dial it there");
     }
     let own;
-    let key: &dyn PayloadSigner = match steps.recovery {
-        Some(recovery) => recovery,
-        None => {
+    let (key, question): (&dyn PayloadSigner, _) = match steps.signs {
+        Signs::Recovery(recovery) => (recovery, "Sign with the recovery key"),
+        Signs::Handover(next) => (next, "Sign with both recovery keys"),
+        Signs::Usual => {
             own = site.key(&old.trust_anchors)?;
-            &own
+            (&own, "Sign")
         }
     };
     sign(&mut new, key, Timestamp::now(), steps.force)?;
@@ -1209,16 +1231,11 @@ fn modify_once(
     for line in &lines {
         outln!("{line}");
     }
-    confirm(
-        yes,
-        match (hub.is_some(), steps.recovery.is_some()) {
-            (true, true) => "Sign with the recovery key and push?",
-            (true, false) => "Sign and push?",
-            (false, _) => "Sign?",
-        },
-    )?;
+    let and_push = if hub.is_some() { " and push" } else { "" };
+    confirm(yes, &format!("{question}{and_push}?"))?;
     let Some(hub) = hub else {
         let written = save_with_outputs(site, &old, &new, &outputs)?;
+        site.settle_keys(&new.trust_anchors)?;
         if let Some(saved) = steps.saved {
             saved(&new)?;
         }
@@ -1235,6 +1252,7 @@ fn modify_once(
             ));
         }
     };
+    site.settle_keys(&new.trust_anchors)?;
     let written = write_files(site, &old, &new, &outputs)?;
     if let Some(saved) = steps.saved {
         saved(&new)?;
@@ -1311,7 +1329,7 @@ fn init(dir: &Path, origin: &str) -> anyhow::Result<()> {
     SiteDir::init(dir, origin)?;
     outln!(
         "Created a site in {}.
-recovery.pk8 signs everything in this network. Back it up offline now:
+{} signs everything in this network. Back it up offline now:
 without it, every machine has to leave and join again.
 
 Next, for each machine:
@@ -1321,7 +1339,8 @@ Next, for each machine:
   2. Here: nett site add <name> --keys \"<the printed line>\"
      (with --public --ipv4 <address> when other machines connect to it)
   3. Allow what may connect: nett site allow <from> <to> <ports>",
-        dir.display()
+        dir.display(),
+        nett_site::dir::RECOVERY_FILE
     );
     Ok(())
 }
@@ -1362,9 +1381,9 @@ fn status(dir: &Path, machine: Option<&NodeName>, json: bool) -> anyhow::Result<
     match SiteHub::load(dir)? {
         Some(hub) => match crate::hub::status(&hub, &state, machine, json) {
             Ok(()) => return Ok(()),
-            // When the Hub is unreachable, the machines in the site are still listed
+            // Without the Hub, the machines in the site are still listed
             Err(e) if machine.is_none() => {
-                errln!("Cannot reach the Hub: {e:#}\nShowing the site only.\n")
+                errln!("No report from the Hub: {e:#}\nShowing the site only.\n")
             }
             Err(e) => return Err(e),
         },

@@ -35,9 +35,10 @@ fn add_signer(site: &SiteDir, state: &mut State, computer: &str) -> SignerKey {
         id: new_signer_id().expect("id"),
         key: SignerKeyPair::generate().expect("key"),
     };
+    let recovery = recovery(site, state);
     signers::add(
         state,
-        &site.recovery().expect("recovery"),
+        &recovery,
         key.id.clone(),
         name(computer),
         key.key.public_key(),
@@ -86,7 +87,7 @@ fn add_pi(state: &mut State) {
 #[tokio::test]
 async fn a_signed_push_makes_the_next_revision() {
     let (_hub, app, token, site, mut state, _tmp) = linked("revisions", URL).await;
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     assert_eq!(fetch(&app, &token).await.revision, 0);
 
     let (status, body) = push_signed(&app, &token, &state, 1, &recovery).await;
@@ -158,7 +159,7 @@ async fn a_push_is_signed_by_a_key_the_anchors_name() {
 #[tokio::test]
 async fn a_second_computer_links_signs_and_leaves() {
     let (hub, app, token, site, mut state, _tmp) = linked("second", URL).await;
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     let laptop = add_laptop(&site, &mut state);
     let (status, body) = push_signed(&app, &token, &state, 1, &recovery).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -219,7 +220,7 @@ async fn a_second_computer_links_signs_and_leaves() {
 #[tokio::test]
 async fn the_first_token_belongs_to_the_signer_that_signs_with_it() {
     let (_hub, app, token, site, mut state, _tmp) = linked("first", URL).await;
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     // This computer adds itself
     let own = add_laptop(&site, &mut state);
     let (status, _) = push_signed(&app, &token, &state, 1, &recovery).await;
@@ -252,7 +253,7 @@ async fn the_first_token_belongs_to_the_signer_that_signs_with_it() {
 #[tokio::test]
 async fn a_restored_hub_takes_a_copy_ahead() {
     let (hub, app, token, site, mut state, _tmp) = linked("restored", URL).await;
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     let (status, body) = push_signed(&app, &token, &state, 1, &recovery).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
@@ -275,7 +276,7 @@ async fn a_restored_hub_takes_a_copy_ahead() {
 #[tokio::test]
 async fn a_link_code_goes_with_its_signer() {
     let (_hub, app, token, site, mut state, _tmp) = linked("code", URL).await;
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     let laptop = add_laptop(&site, &mut state);
     let (status, _) = push_signed(&app, &token, &state, 1, &recovery).await;
     assert_eq!(status, StatusCode::OK);

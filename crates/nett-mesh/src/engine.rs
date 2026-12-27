@@ -505,15 +505,12 @@ impl<D: DataPlane> Engine<D> {
         } else {
             match self.trust.saved().map(|saved| &saved.trust_anchors) {
                 Some(held) if *held != desired.trust_anchors => {
-                    let accepted = desired
-                        .trust_update
-                        .as_ref()
-                        .ok_or_else(|| "it carries no update for them".to_owned())
-                        .and_then(|update| {
-                            accept_update(held, &desired.trust_anchors, update)
-                                .map_err(|e| e.to_string())
-                        });
-                    match accepted {
+                    match accept_update(
+                        held,
+                        &desired.trust_anchors,
+                        &desired.trust_handovers,
+                        desired.trust_update.as_ref(),
+                    ) {
                         Ok(_) => {
                             anchors_updated = true;
                             None
@@ -521,7 +518,8 @@ impl<D: DataPlane> Engine<D> {
                         Err(why) => Some(format!(
                             "its trust anchors (version {}) do not replace the ones this node holds \
                              (version {}): {why}; trust anchors change only through an update the \
-                             recovery key signed, or after this node leaves the network",
+                             recovery key signed, a handover to a new recovery key that both \
+                             signed, or after this node leaves the network",
                             desired.trust_anchors.version, held.version
                         )),
                     }
@@ -621,7 +619,7 @@ impl<D: DataPlane> Engine<D> {
         }
     }
 
-    /// After a trust anchor update, what only a removed key signed stops counting before the
+    /// After a trust anchor update, what no key in the new list signed stops counting before the
     /// desired state applies its artifacts, those signed again among them (design/auth.md section
     /// 11.2). Device credentials need nothing here: each application verifies them all again.
     fn drop_untrusted(&mut self, desired: &DesiredMesh, events: &mut impl EventSink) {
@@ -3038,7 +3036,7 @@ mod tests {
         // 3: the mesh public key in the admission proof does not match the signature; 4: the address is outside
         // the mesh prefixes; 5: the node policy has no mesh module
         let mut bad_proof = mesh.material(3, 1);
-        bad_proof.proof.signature[0] ^= 1;
+        bad_proof.proof.as_mut().expect("proof").signature[0] ^= 1;
         let mut outside = mesh.policy(4, 1);
         outside.addresses.mesh.ipv4 = "100.99.0.4".parse().expect("ipv4");
         let mut no_mesh = mesh.policy(5, 1);
@@ -4185,7 +4183,7 @@ mod tests {
         .expect("accepted");
         // A rewritten desired state: signed by a different recovery key, with an attacker's member 3 added
         let attacker = Mesh::new(&[1, 2, 3]);
-        let forged = attacker.desired(
+        let mut forged = attacker.desired(
             1,
             vec![
                 attacker.material(1, 2),
@@ -4193,10 +4191,13 @@ mod tests {
                 attacker.material(3, 1),
             ],
         );
-        let reason = e
-            .apply(&validated(forged.clone()), &mut VecSink::default())
-            .expect_err("other trust anchors");
-        assert!(reason.contains("carries no update"), "{reason}");
+        for (version, why) in [(1, "not higher"), (2, "another recovery key")] {
+            forged.trust_anchors.version = version;
+            let reason = e
+                .apply(&validated(forged.clone()), &mut VecSink::default())
+                .expect_err("other trust anchors");
+            assert!(reason.contains(why), "{reason}");
+        }
         assert_eq!(peer_keys(&e), vec![2]);
         assert_eq!(version_of(&e, 2), Some(1));
         // Also rejected after a restart
@@ -4210,7 +4211,6 @@ mod tests {
         use crate::config::DesiredMeshDoc;
         use nett_trust::admission::AdmissionMaterial;
         use nett_trust::anchors::{SignerDoc, TrustAnchorsDoc};
-        use nett_trust::keys::Algorithm;
         use nett_trust::payload::PayloadDoc;
         use nett_trust::signed::SignedPayload;
         use nett_trust::signing::SignerKeyPair;
@@ -4226,7 +4226,7 @@ mod tests {
                     .map(|key| SignerDoc {
                         id: signer_id(),
                         name: "laptop".parse().expect("name"),
-                        alg: Algorithm::Es256,
+                        alg: key.alg(),
                         public_key: key.public_key(),
                     })
                     .into_iter()
@@ -4262,7 +4262,7 @@ mod tests {
         #[test]
         fn removing_a_signer_drops_what_only_it_signed() {
             let mesh = Mesh::new(&[1, 2, 3]);
-            let laptop = SignerKeyPair::generate().expect("key");
+            let laptop = SignerKeyPair::generate_earlier().expect("key");
             let backend = MemoryBackend::default();
             let mut e = engine_with(1, &backend);
             e.apply(
@@ -4330,7 +4330,7 @@ mod tests {
         #[test]
         fn only_the_recovery_key_changes_the_list() {
             let mesh = Mesh::new(&[1, 2]);
-            let laptop = SignerKeyPair::generate().expect("key");
+            let laptop = SignerKeyPair::generate_earlier().expect("key");
             let mut e = engine(1);
             let members = || vec![mesh.material(1, 1), mesh.material(2, 1)];
             e.apply(
@@ -4342,12 +4342,12 @@ mod tests {
                 &mut VecSink::default(),
             )
             .expect("the first list may come with its update");
-            let thief = SignerKeyPair::generate().expect("key");
+            let thief = SignerKeyPair::generate_earlier().expect("key");
             let mut list = anchors(&mesh, 3, Some(&laptop));
             list.signers.push(SignerDoc {
                 id: "sgn_01J9Z3K8Q2T7V4X6Y8A0B2C4D7".parse().expect("id"),
                 name: "thief".parse().expect("name"),
-                alg: Algorithm::Es256,
+                alg: thief.alg(),
                 public_key: thief.public_key(),
             });
             let reason = e
@@ -4361,6 +4361,144 @@ mod tests {
             assert!(
                 reason.contains("not signed by the recovery key"),
                 "{reason}"
+            );
+        }
+
+        /// The list of `mesh` at `version`, and the update for it that `sign` signs.
+        fn next(
+            mesh: &Mesh,
+            version: u64,
+            sign: impl Fn(Vec<u8>) -> SignedPayload,
+        ) -> (TrustAnchorsDoc, SignedPayload) {
+            let list = anchors(mesh, version, None);
+            let update = PayloadDoc::TrustUpdate {
+                v: 1,
+                anchors: list.clone(),
+            };
+            let signed = sign(update.to_canonical().expect("canonical"));
+            (list, signed)
+        }
+
+        #[test]
+        fn a_handover_replaces_every_signature_and_keeps_every_peer() {
+            let nodes = [1, 2, 3];
+            let (old, new) = (Mesh::new(&nodes), Mesh::hybrid(&nodes));
+            let members = |mesh: &Mesh, version| nodes.map(|n| mesh.material(n, version)).to_vec();
+            let rules = |mesh: &Mesh, version| {
+                mesh.sign(&mesh.rules_doc(version, vec![allow("100.88.0.2/32", "100.88.0.1/32")]))
+            };
+            let backend = MemoryBackend::default();
+            let mut e = engine_with(1, &backend);
+            let mut before = old.desired(1, members(&old, 4));
+            before.access_rules = Some(rules(&old, 7));
+            e.apply(&validated(before.clone()), &mut VecSink::default())
+                .expect("the first list");
+            let filter = e.dataplane.filter.clone();
+            e.dataplane.calls.clear();
+
+            let (list, handover) = next(&new, 2, |p| {
+                old.recovery.hand_over(&new.recovery, p).expect("sign")
+            });
+            let mut after = new.desired(1, members(&new, 5));
+            after.trust_anchors = list;
+            after.trust_handovers = vec![handover];
+            after.access_rules = Some(rules(&new, 8));
+            // A member the new key has not signed again would leave
+            let mut partial = after.clone();
+            partial.members[2] = old.material(3, 5);
+            let mut other = engine_with(1, &MemoryBackend::default());
+            other
+                .apply(&validated(before.clone()), &mut VecSink::default())
+                .expect("the first list");
+            let mut events = VecSink::default();
+            other
+                .apply(&validated(partial), &mut events)
+                .expect("the handover");
+            assert_eq!(peer_keys(&other), vec![2]);
+            assert_eq!(rejected(&events), [Some(node_id(3))]);
+
+            let mut events = VecSink::default();
+            e.apply(&validated(after.clone()), &mut events)
+                .expect("the handover");
+            assert!(rejected(&events).is_empty());
+            assert_eq!(peer_keys(&e), vec![2, 3]);
+            assert_eq!(version_of(&e, 2), Some(5));
+            assert_eq!(e.access.version(), Some(8));
+            // The filter in effect was never without the rules, so no connection noticed
+            assert_eq!(e.dataplane.filter, filter);
+            assert_eq!(
+                e.dataplane
+                    .calls
+                    .iter()
+                    .filter(|c| **c == "sync_peers")
+                    .count(),
+                1
+            );
+
+            // The replaced key signs nothing more, however high the version, also after a restart
+            for mut e in [e, engine_with(1, &backend)] {
+                let mut late = old.desired(1, members(&old, 9));
+                late.trust_anchors.version = 9;
+                let reason = e
+                    .apply(&validated(late), &mut VecSink::default())
+                    .expect_err("a list of the replaced key");
+                assert!(reason.contains("another recovery key"), "{reason}");
+                let mut mixed = after.clone();
+                mixed.members[1] = old.material(2, 9);
+                let mut events = VecSink::default();
+                e.apply(&validated(mixed), &mut events).expect("the list");
+                assert_eq!(rejected(&events), [Some(node_id(2))]);
+                assert_ne!(version_of(&e, 2), Some(9));
+            }
+        }
+
+        #[test]
+        fn a_node_that_was_away_follows_every_handover() {
+            let nodes = [1, 2];
+            let sites = [
+                Mesh::new(&nodes),
+                Mesh::hybrid(&nodes),
+                Mesh::hybrid(&nodes),
+            ];
+            let mut e = engine(1);
+            let first = &sites[0];
+            e.apply(
+                &validated(first.desired(1, vec![first.material(1, 1), first.material(2, 1)])),
+                &mut VecSink::default(),
+            )
+            .expect("the first list");
+
+            let handover = |i: usize, version| {
+                next(&sites[i], version, |p| {
+                    sites[i - 1]
+                        .recovery
+                        .hand_over(&sites[i].recovery, p)
+                        .expect("sign")
+                })
+                .1
+            };
+            let last = &sites[2];
+            let (list, update) = next(last, 6, |p| last.recovery.sign(p).expect("sign"));
+            let mut desired = last.desired(1, vec![last.material(1, 3), last.material(2, 3)]);
+            desired.trust_anchors = list;
+            desired.trust_update = Some(update);
+            let mut incomplete = desired.clone();
+            incomplete.trust_handovers = vec![handover(2, 4)];
+            e.apply(&validated(incomplete), &mut VecSink::default())
+                .expect_err("without the first handover");
+            assert_eq!(version_of(&e, 2), Some(1));
+
+            desired.trust_handovers = vec![handover(1, 2), handover(2, 4)];
+            let mut events = VecSink::default();
+            e.apply(&validated(desired), &mut events)
+                .expect("both handovers and the update");
+            assert_eq!(peer_keys(&e), vec![2]);
+            assert_eq!(version_of(&e, 2), Some(3));
+            assert!(
+                events
+                    .0
+                    .iter()
+                    .any(|event| matches!(event, Event::TrustAnchorsUpdated { version: 6, .. }))
             );
         }
     }

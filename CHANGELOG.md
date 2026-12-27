@@ -4,9 +4,30 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+This release connects to 0.19 and 0.18, so the machines, the Hub and the computers that sign the site
+can take it in any order. Replace a site's recovery key once all of them run it.
+
+- Site signatures are two in one: P-384 and SLH-DSA, and both have to hold. Neither a flaw in one of
+  the two methods nor a quantum computer is then enough to sign for your site. New sites start with
+  such keys; a site made before this release goes on as it is until `nett site recovery-key` replaces
+  its keys (ADR 0040).
+- `nett site recovery-key [--recovery <file>]` replaces the site's recovery key and signs everything
+  again; connections stay up. Use it to move a site to the new keys, or when the recovery key may have
+  leaked. With a Hub it waits until the Hub and every machine run 0.20 and names the ones that do not.
+  Afterwards store the new `recovery.key` offline. Another computer that signs the site needs
+  `nett site signer key` and `nett site signer add` once more, and a machine still waiting to join a
+  new token. An earlier `nett site`, Hub or machine cannot read the site from then on, so do not
+  install an earlier release by hand.
+- The recovery key and a computer's signing key are one line each, in `recovery.key` and `signer.key`.
+  Sites made before this release keep `recovery.pk8` and `signer.pk8` until their keys are replaced.
+- A site with keys of the earlier kind takes no new signing computer until then; the ones it has go on
+  signing.
+- `nett site signers` and, on a machine, `nett trust` show which kind of keys signs the site.
 - On Linux, access rules that become more than a few hundred filter rules on a machine could not be
   installed, and the machine went on refusing new connections; they can now. A rule set that the
   system refuses as a whole is reported as an error too.
+- When the Hub does not take a signing computer because its key was removed or replaced, `nett site`
+  says so and how to add it again.
 
 ## [0.19.3] - 2026-12-25
 

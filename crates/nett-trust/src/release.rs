@@ -13,9 +13,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use slh_dsa::Sha2_128s;
 
 use crate::encoding::Sha256Digest;
+use crate::keys::{SLH_DSA_SIGNATURE_LEN, verify_slh_dsa};
 
 /// The release public keys built into this program: the project's primary and backup keys of both
 /// kinds, or the keys given in `NETT_RELEASE_PUBLIC_KEYS` when it was built.
@@ -38,8 +38,6 @@ pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_PROGRAM_BYTES: usize = 16 * 1024 * 1024;
 /// Largest `.minisig2` accepted (one with nett's comments is about 11 KB).
 pub const MAX_MINISIG2_BYTES: usize = 16 * 1024;
-/// The bytes of an SLH-DSA-SHA2-128s signature (FIPS 205 table 2).
-const SLH_DSA_SIGNATURE_LEN: usize = 7856;
 /// The FIPS 205 context minisign signs with.
 pub(crate) const MINISIGN_CONTEXT: &[u8] = b"minisign";
 
@@ -279,14 +277,12 @@ impl ReleaseKeys {
     fn verify_slh_dsa(&self, sha256: &[u8; 32], minisig2: &str) -> Result<String, ReleaseError> {
         const KIND: SignatureKind = SignatureKind::SlhDsa;
         let sig = Minisig2::parse(minisig2)?;
-        let key = slh_dsa::VerifyingKey::<Sha2_128s>::try_from(&self.find(KIND, &sig.key_id)?[..])
-            .map_err(|_| ReleaseError::Key("not an SLH-DSA-SHA2-128s public key".into()))?;
-        let signature = slh_dsa::Signature::<Sha2_128s>::try_from(&sig.signature[..])
-            .map_err(|_| ReleaseError::BadSignature(KIND))?;
+        let key = self.find(KIND, &sig.key_id)?;
         let mut message = sha256.to_vec();
         message.extend_from_slice(sig.trusted_comment.as_bytes());
-        key.try_verify_with_context(&message, MINISIGN_CONTEXT, &signature)
-            .map_err(|_| ReleaseError::BadSignature(KIND))?;
+        if !verify_slh_dsa(key, MINISIGN_CONTEXT, &message, &sig.signature) {
+            return Err(ReleaseError::BadSignature(KIND));
+        }
         Ok(sig.trusted_comment)
     }
 

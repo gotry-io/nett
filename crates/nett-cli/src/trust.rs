@@ -11,6 +11,7 @@ use nett_mesh::accepted::{Accepted, read};
 use nett_mesh::limits::Limits;
 use nett_mesh::store::{STATE_DIR, TRUST_FILE};
 use nett_site::changes::ports_text;
+use nett_trust::keys::KeyKind;
 use nett_trust::payload::{MeshAddresses, Role, RuleAction};
 use nett_trust::signed::Signer;
 use serde_json::json;
@@ -65,7 +66,7 @@ fn readable(state: &Path) -> anyhow::Result<()> {
 /// The name in the trust anchors, which the recovery key signs, with the key's ID.
 fn signer_text(a: &Accepted, signer: &Signer) -> String {
     match signer {
-        Signer::RecoveryKey => "recovery key".to_owned(),
+        Signer::RecoveryKey(_) => "recovery key".to_owned(),
         Signer::Passkey(id) => format!("passkey {id}"),
         Signer::SigningKey(id) => a
             .anchors
@@ -170,6 +171,14 @@ fn text(a: &Accepted, limits: &Result<Limits, String>) -> String {
             ),
         ),
         ("trust anchors", format!("v{}", a.anchors.version)),
+        (
+            "signed with",
+            match a.anchors.kind() {
+                KeyKind::Hybrid => "P-384 and SLH-DSA (post-quantum)",
+                KeyKind::Earlier => "P-256",
+            }
+            .to_owned(),
+        ),
     ];
     if !signers.is_empty() {
         head.push(("signers", signers.join(", ")));
@@ -405,7 +414,7 @@ mod tests {
         state
             .allow(&side("mac"), &side("nas.routes"), Vec::new(), None)
             .expect("allow");
-        let recovery = site.recovery().expect("recovery");
+        let recovery = site.key(&state.trust_anchors).expect("recovery");
         nett_site::sign::sign(&mut state, &recovery, Timestamp::now(), &[]).expect("signed");
 
         let doc = desired(&state, &name("nas")).expect("ok").expect("signed");
@@ -436,6 +445,10 @@ mod tests {
         );
         assert!(listed.contains("Access rules v1, signed by recovery key"));
         assert!(listed.contains("mac   nas"), "{listed}");
+        assert_eq!(
+            row("signed with"),
+            "signed with|P-384 and SLH-DSA (post-quantum)"
+        );
         assert!(listed.contains("192.0.2.0/24 behind nas"), "{listed}");
         assert_eq!(row("192.0.2.0/24"), "192.0.2.0/24|nas|v1|recovery key");
         assert!(

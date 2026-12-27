@@ -2,12 +2,13 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use nett_core::name::NodeName;
-use nett_mesh::config::{Candidate, DesiredMesh, Reachability};
+use nett_mesh::config::{Candidate, DesiredMesh, MAX_DESIRED_BYTES, Reachability};
 use nett_mesh::event::VecSink;
 use nett_mesh::members::{MemberSet, OwnPolicy};
 use nett_trust::encoding::Timestamp;
 use nett_trust::keys::X25519PublicKey;
 use nett_trust::payload::{PortRange, Protocol};
+use nett_trust::signing::RecoveryKeyPair;
 
 use crate::changes::describe;
 use crate::compose::{connections, desired};
@@ -52,7 +53,18 @@ fn tcp(port: u16) -> PortRange {
 
 /// A site: public edge-vps, dial-only mac and nas.
 fn site(dir: &Path) -> (SiteDir, State) {
-    SiteDir::init(dir, "https://nett.invalid").expect("init");
+    let recovery = RecoveryKeyPair::generate().expect("recovery key");
+    site_of(dir, &recovery)
+}
+
+/// The same with a recovery key of the earlier kind, as a release before 0.20 made it.
+fn earlier_site(dir: &Path) -> (SiteDir, State) {
+    let recovery = RecoveryKeyPair::generate_earlier().expect("recovery key");
+    site_of(dir, &recovery)
+}
+
+fn site_of(dir: &Path, recovery: &RecoveryKeyPair) -> (SiteDir, State) {
+    SiteDir::init_with(dir, "https://nett.invalid", recovery).expect("init");
     let site = SiteDir::open(dir).expect("open");
     let mut state = site.load().expect("load");
     state
@@ -82,14 +94,14 @@ fn site(dir: &Path) -> (SiteDir, State) {
     (site, state)
 }
 
+fn recovery(site: &SiteDir, state: &State) -> RecoveryKeyPair {
+    site.recovery(&state.trust_anchors)
+        .expect("read")
+        .expect("the site's recovery key")
+}
+
 fn signed(site: &SiteDir, state: &mut State) {
-    sign(
-        state,
-        &site.recovery().expect("recovery"),
-        Timestamp::now(),
-        &[],
-    )
-    .expect("signed");
+    sign(state, &recovery(site, state), Timestamp::now(), &[]).expect("signed");
 }
 
 /// A machine's desired state is accepted by the mesh, and all its members can be verified.
@@ -122,7 +134,7 @@ fn the_site_relay_key_stays_out_of_debug_output() {
 
 #[test]
 fn initializing_a_site_leaves_existing_directory_entries_alone() {
-    for existing in ["recovery.pk8", "state.json"] {
+    for existing in ["recovery.key", "recovery.pk8", "state.json"] {
         let (_tmp, dir) = temp_dir("collision");
         std::fs::create_dir(&dir).expect("site");
         let path = dir.join(existing);
@@ -142,7 +154,7 @@ fn a_new_site_is_private() {
     SiteDir::init(&dir, "https://nett.invalid").expect("init");
     let mode = |p: PathBuf| std::fs::metadata(p).expect("exists").permissions().mode() & 0o777;
     assert_eq!(mode(dir.clone()), 0o700);
-    assert_eq!(mode(dir.join("recovery.pk8")), 0o600);
+    assert_eq!(mode(dir.join("recovery.key")), 0o600);
     assert_eq!(mode(dir.join("state.json")), 0o600);
     assert!(SiteDir::init(&dir, "https://nett.invalid").is_err());
     let site = SiteDir::open(&dir).expect("open");
@@ -409,7 +421,7 @@ fn edge_and_routes_selectors_need_their_part_and_go_with_it() {
 fn policies_close_to_expiry_are_signed_again() {
     let (_dir_tmp, dir) = temp_dir("expiry");
     let (site, mut state) = site(&dir);
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     let now = Timestamp::now();
     sign(&mut state, &recovery, now, &[]).expect("signed");
     let later =
@@ -564,7 +576,8 @@ fn advertised_routes_keep_counting_after_they_are_removed() {
 
 /// Makes `name` wait to join and returns the enrollment key.
 fn awaiting(state: &mut State, n: &str) -> nett_trust::signing::EnrollmentKeyPair {
-    let key = nett_trust::signing::EnrollmentKeyPair::generate().expect("enrollment key");
+    let key = nett_trust::signing::EnrollmentKeyPair::generate(state.trust_anchors.kind())
+        .expect("enrollment key");
     state
         .await_enrollment(&name(n), key.public_key(), 1_900_000_000)
         .expect("await");
@@ -587,8 +600,8 @@ fn joined(
         .expect("signed policy");
     nett_trust::admission::AdmissionMaterial {
         policy: policy.signed.clone(),
-        proof: key
-            .sign_proof(&nett_trust::admission::AdmissionProofDoc {
+        proof: Some(
+            key.sign_proof(&nett_trust::admission::AdmissionProofDoc {
                 v: nett_trust::admission::PROOF_V1,
                 kind: nett_trust::admission::AdmissionProofKind::AdmissionProof,
                 node_id: m.node_id.clone(),
@@ -596,6 +609,7 @@ fn joined(
                 mesh_public_key: k.mesh,
             })
             .expect("proof"),
+        ),
     }
 }
 
@@ -607,7 +621,7 @@ fn joined(
 fn every_policy_signed_again_before_it_expires_is_listed() {
     let (_dir_tmp, dir) = temp_dir("renewal-listed");
     let (site, mut state) = site(&dir);
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     state
         .add(
             name("box"),
@@ -641,7 +655,7 @@ fn every_policy_signed_again_before_it_expires_is_listed() {
 fn a_machine_waiting_to_join_gets_a_policy_with_its_enrollment_key() {
     let (_dir_tmp, dir) = temp_dir("pending");
     let (site, mut state) = site(&dir);
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     state
         .add(
             name("box"),
@@ -709,8 +723,8 @@ fn a_machine_waiting_to_join_gets_a_policy_with_its_enrollment_key() {
 #[test]
 fn a_recorded_enrollment_makes_the_machine_a_member_without_signing_again() {
     let (_dir_tmp, dir) = temp_dir("enrolled");
-    let (this_site, mut state) = site(&dir);
-    let recovery = this_site.recovery().expect("recovery");
+    let (site, mut state) = earlier_site(&dir);
+    let recovery = recovery(&site, &state);
     state
         .add(
             name("box"),
@@ -763,22 +777,60 @@ fn a_recorded_enrollment_makes_the_machine_a_member_without_signing_again() {
 
     // Material signed by another site, or meant for another node, is not accepted
     let (_other_dir_tmp, other_dir) = temp_dir("enrolled-other");
-    let (other_site, mut other) = site(&other_dir);
+    let (other_site, mut other) = earlier_site(&other_dir);
     other
         .add(name("box"), MachineOptions::default(), m.node_id.clone())
         .expect("add");
     let other_key = awaiting(&mut other, "box");
-    sign(
-        &mut other,
-        &other_site.recovery().expect("recovery"),
-        Timestamp::now(),
-        &[],
-    )
-    .expect("sign");
+    signed(&other_site, &mut other);
     let forged = joined(&other, "box", &other_key, keys(8));
     assert!(crate::updates::record_enrollment(&mut state.clone(), &forged).is_err());
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&other_dir).ok();
+}
+
+/// With hybrid keys the policy of a machine that joined takes the keys its proof showed, in the step
+/// that records it, which asks nothing: the one policy that step signs (design/site.md section 7)
+#[test]
+fn recording_an_enrollment_signs_the_machines_keys_and_nothing_else() {
+    let (_dir_tmp, dir) = temp_dir("enrolled-hybrid");
+    let (site, mut state) = site(&dir);
+    state
+        .add(
+            name("box"),
+            MachineOptions::default(),
+            new_node_id().expect("id"),
+        )
+        .expect("add");
+    let key = awaiting(&mut state, "box");
+    signed(&site, &mut state);
+    crate::updates::Updates {
+        enrolled: vec![joined(&state, "box", &key, keys(7))],
+        ..Default::default()
+    }
+    .apply(&mut state)
+    .expect("recorded");
+    let before = state.clone();
+    let recovery = recovery(&site, &state);
+    // Six days before every policy expires: recording signs none of them for that
+    let now = Timestamp::from_unix_seconds(
+        Timestamp::now().unix_seconds() + PAYLOAD_VALIDITY_SECS - 6 * 24 * 3600,
+    );
+    crate::sign::sign_changed(&mut state, &recovery, now).expect("sign");
+    for (n, m) in &state.machines {
+        let was = before.machines[n].policy.as_ref().expect("signed");
+        let is = m.policy.as_ref().expect("signed");
+        if *n == name("box") {
+            assert!(was.material.proof.is_some());
+            assert!(is.material.proof.is_none());
+            assert_eq!(is.version, was.version + 1);
+        } else {
+            assert!(is == was, "{n}");
+        }
+    }
+    let once = state.clone();
+    crate::sign::sign_changed(&mut state, &recovery, now).expect("sign");
+    assert_eq!(state, once);
 }
 
 #[test]
@@ -1924,6 +1976,63 @@ fn device_site(dir: &Path) -> (SiteDir, State) {
     (site, state)
 }
 
+/// The files that hold signed artifacts are bounded by their size, and most of it is signatures of
+/// 11 KB (design/mesh.md section 17, design/hub.md section 8.2)
+#[test]
+fn a_site_with_hybrid_signatures_fits_its_bounds() {
+    let (_dir_tmp, dir) = temp_dir("bounds");
+    let (site, mut state) = device_site(&dir);
+    // The one rule set is there from the start, so that what follows is what each one adds
+    state
+        .allow(&["phone".into()], &["mac".into()], vec![tcp(22)], None)
+        .expect("allow");
+    signed(&site, &mut state);
+    let site_bytes = |state: &State| serde_json::to_vec_pretty(state).expect("json").len();
+    let desired_bytes = |state: &State| {
+        let doc = desired(state, &name("mac")).expect("composed");
+        serde_json::to_vec_pretty(&doc).expect("json").len()
+    };
+    let (site0, desired0) = (site_bytes(&state), desired_bytes(&state));
+
+    let options = MachineOptions {
+        public: true,
+        ipv4: Some("203.0.113.77".parse().expect("ip")),
+        ipv6: Some("2001:db8:77::1".parse().expect("ip")),
+        keys: Some(keys(77)),
+        ..MachineOptions::default()
+    };
+    state
+        .add(name("one-more"), options, new_node_id().expect("id"))
+        .expect("add");
+    state
+        .allow(&["mac".into()], &["one-more".into()], vec![tcp(22)], None)
+        .expect("allow");
+    signed(&site, &mut state);
+    let (site1, desired1) = (site_bytes(&state), desired_bytes(&state));
+    let (member, desired_member) = (site1 - site0, desired1 - desired0);
+
+    state
+        .add_device(name("tablet"), new_device(0x78, None, None))
+        .expect("device");
+    state
+        .allow(&["tablet".into()], &["mac".into()], vec![tcp(22)], None)
+        .expect("allow");
+    signed(&site, &mut state);
+    let device = site_bytes(&state) - site1;
+    assert!(member > 11_000 && device > 11_000, "{member} {device}");
+
+    let bound = usize::try_from(MAX_DESIRED_BYTES).expect("fits");
+    let members = nett_mesh::config::MAX_MEMBERS;
+    assert!(
+        desired0 + members * desired_member < bound,
+        "{desired_member}"
+    );
+    assert!(site0 + members * member < bound, "{member}");
+    // The database holds the site twice, and the sealed bundle holds it in base64
+    let site = site0 + 100 * member + 50 * device;
+    assert!(site * 2 * 4 / 3 < nett_trust::MAX_BACKUP_BYTES, "{site}");
+}
+
 /// The devices a machine's desired state names, as the mesh verifies them.
 fn devices_of(state: &State, n: &str) -> nett_mesh::devices::Devices {
     let doc = desired(state, &name(n)).expect("composed").expect("signed");
@@ -2680,14 +2789,16 @@ fn a_choice_needs_a_path_that_offers_it() {
 }
 
 mod signing_computers {
+    use nett_trust::anchors::TrustAnchors;
     use nett_trust::signed::Signer;
-    use nett_trust::signing::{RecoveryKeyPair, SignerKey, SignerKeyPair};
+    use nett_trust::signing::{SignerKey, SignerKeyPair};
 
     use super::*;
     use crate::dir::new_signer_id;
     use crate::pushed;
     use crate::signers::{self, SiteKey};
 
+    /// The version of a machine's node policy, and who signed it by the site's trust anchors.
     fn policy_signer(state: &State, n: &str) -> (u64, Signer) {
         let p = state
             .machine(&name(n))
@@ -2695,7 +2806,13 @@ mod signing_computers {
             .policy
             .as_ref()
             .expect("signed");
-        (p.version, p.material.policy.named_signer())
+        let anchors = TrustAnchors::from_doc(&state.trust_anchors).expect("anchors");
+        let verified = p.material.policy.verify(&anchors).expect("verifies");
+        (p.version, verified.signer)
+    }
+
+    fn is_recovery(signer: &Signer) -> bool {
+        matches!(signer, Signer::RecoveryKey(_))
     }
 
     /// A site whose second computer, `laptop`, signs with its own key.
@@ -2705,14 +2822,8 @@ mod signing_computers {
         let key = SignerKeyPair::generate().expect("key");
         let public = signers::parse_key_line(&signers::key_line(&key.public_key())).expect("line");
         let id = new_signer_id().expect("id");
-        signers::add(
-            &mut state,
-            &site.recovery().expect("recovery"),
-            id.clone(),
-            name("laptop"),
-            public,
-        )
-        .expect("added");
+        let recovery = recovery(&site, &state);
+        signers::add(&mut state, &recovery, id.clone(), name("laptop"), public).expect("added");
         (site, state, SiteKey::Signer(SignerKey { id, key }))
     }
 
@@ -2742,7 +2853,7 @@ mod signing_computers {
             Signer::SigningKey(k.id.clone())
         );
         // What the recovery key signed before stays
-        assert_eq!(policy_signer(&state, "mac").1, Signer::RecoveryKey);
+        assert!(is_recovery(&policy_signer(&state, "mac").1));
         assert_eq!(admitted(&state, "mac").members().len(), 4);
         assert!(describe(&old, &state).iter().any(|l| l.starts_with("+ pi")));
 
@@ -2795,7 +2906,7 @@ mod signing_computers {
         let SiteKey::Signer(k) = &laptop else {
             unreachable!()
         };
-        let recovery = site.recovery().expect("recovery");
+        let recovery = recovery(&site, &state);
         let other = SignerKeyPair::generate().expect("key");
         assert!(
             signers::add(
@@ -2839,18 +2950,14 @@ mod signing_computers {
         let mac_before = policy_signer(&state, "mac");
         let old = state.clone();
 
-        let removed = signers::remove(
-            &mut state,
-            &site.recovery().expect("recovery"),
-            &name("laptop"),
-            Timestamp::now(),
-        )
-        .expect("removed");
+        let recovery = recovery(&site, &state);
+        let removed = signers::remove(&mut state, &recovery, &name("laptop"), Timestamp::now())
+            .expect("removed");
         assert_eq!(removed.name, name("laptop"));
         assert_eq!(state.trust_anchors.version, 3);
         assert!(state.trust_anchors.signers.is_empty());
         let (version, signer) = policy_signer(&state, "pi");
-        assert_eq!(signer, Signer::RecoveryKey);
+        assert!(is_recovery(&signer));
         assert!(version > pi_version);
         // What the recovery key signed is not signed again
         assert_eq!(policy_signer(&state, "mac"), mac_before);
@@ -2868,13 +2975,7 @@ mod signing_computers {
             "{lines:?}"
         );
         assert!(
-            signers::remove(
-                &mut state,
-                &site.recovery().expect("recovery"),
-                &name("laptop"),
-                Timestamp::now(),
-            )
-            .is_err()
+            signers::remove(&mut state, &recovery, &name("laptop"), Timestamp::now(),).is_err()
         );
     }
 
@@ -2954,6 +3055,300 @@ mod signing_computers {
         let (_other_tmp, other) = temp_dir("signer-key-site");
         let (_site, state) = site(&other);
         assert!(computer.key(&state.trust_anchors).is_err());
+    }
+}
+
+/// Replacing the recovery key (design/site.md section 3.2).
+mod handover {
+    use nett_trust::anchors::TrustAnchors;
+    use nett_trust::keys::{Algorithm, KeyKind};
+    use nett_trust::signed::SignedPayload;
+    use nett_trust::signing::{SignerKey, SignerKeyPair};
+    use nett_trust::update::MAX_HANDOVERS;
+
+    use super::*;
+    use crate::dir::{RECOVERY_FILE, SIGNER_FILE, new_signer_id};
+    use crate::pushed;
+    use crate::signers::{self, NewSigner, SiteKey};
+
+    fn artifacts(state: &State) -> Vec<(String, u64, &SignedPayload)> {
+        let mut all = Vec::new();
+        for (n, m) in &state.machines {
+            if let Some(p) = &m.policy {
+                all.push((format!("{n} policy"), p.version, &p.material.policy));
+            }
+            if let Some(p) = m.enrollment.as_ref().and_then(|e| e.policy.as_ref()) {
+                all.push((format!("{n} waiting policy"), p.version, &p.signed));
+            }
+            if let Some(r) = &m.routes_signed {
+                all.push((format!("{n} routes"), r.version, &r.signed));
+            }
+        }
+        if let Some(r) = &state.access_rules {
+            all.push(("rules".to_owned(), r.version, &r.signed));
+        }
+        all
+    }
+
+    /// The names of the artifacts the site's trust anchors do not verify.
+    fn unsigned(state: &State) -> Vec<String> {
+        let anchors = TrustAnchors::from_doc(&state.trust_anchors).expect("anchors");
+        artifacts(state)
+            .into_iter()
+            .filter(|(_, _, signed)| signed.verify(&anchors).is_err())
+            .map(|(what, _, _)| what)
+            .collect()
+    }
+
+    /// Adds a signing computer with a key of the earlier kind, as a release before 0.20 did.
+    fn add_earlier(
+        site: &SiteDir,
+        state: &mut State,
+        n: &str,
+    ) -> (nett_core::id::SignerId, SignerKeyPair) {
+        let key = SignerKeyPair::generate_earlier().expect("key");
+        let id = new_signer_id().expect("id");
+        let recovery = recovery(site, state);
+        signers::add(state, &recovery, id.clone(), name(n), key.public_key()).expect("added");
+        (id, key)
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .expect("the site directory")
+            .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+            .filter(|n| n.contains(".key") || n.contains(".pk8"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A site of the earlier kind as an existing user has it: `desk` is this computer, `laptop` the
+    /// other one, `nas` joined through the Hub with a proof, and `box` waits to join.
+    fn existing(dir: &Path) -> (SiteDir, State, nett_core::id::SignerId) {
+        let (site, mut state) = earlier_site(dir);
+        let (desk, key) = add_earlier(&site, &mut state, "desk");
+        std::fs::write(dir.join("signer.pk8"), &*key.to_file()).expect("signer.pk8");
+        let (laptop, laptop_key) = add_earlier(&site, &mut state, "laptop");
+        state
+            .allow(&["mac".into()], &["nas".into()], vec![tcp(22)], None)
+            .expect("allowed");
+        state
+            .set_routes(
+                &name("nas"),
+                vec!["192.168.2.0/24".parse().expect("prefix")],
+            )
+            .expect("routes");
+        let laptop = SignerKey {
+            id: laptop,
+            key: laptop_key,
+        };
+        sign(&mut state, &laptop, Timestamp::now(), &[]).expect("laptop signs");
+        state
+            .add(
+                name("box"),
+                MachineOptions::default(),
+                new_node_id().expect("id"),
+            )
+            .expect("add");
+        awaiting(&mut state, "box");
+        signed(&site, &mut state);
+        (site, state, desk)
+    }
+
+    #[test]
+    fn a_site_of_the_earlier_kind_gets_hybrid_keys() {
+        let (_tmp, dir) = temp_dir("handover");
+        let (site, mut state, desk) = existing(&dir);
+        let old = state.clone();
+        let present = recovery(&site, &state);
+        let (own, created) = site.ensure_signer_key().expect("own key");
+        assert!(created);
+        assert_eq!(
+            files(&dir),
+            ["recovery.pk8", "signer.key", "signer.pk8"],
+            "a new signing key does not touch the one in use"
+        );
+        assert!(matches!(
+            site.key(&old.trust_anchors).expect("key"),
+            SiteKey::Signer(k) if k.id == desk && k.key.alg() == Algorithm::Es256
+        ));
+        let next = site.next_recovery_key().expect("next");
+        assert_eq!(
+            site.next_recovery_key().expect("again").doc(),
+            next.doc(),
+            "an interrupted command goes on with the same key"
+        );
+        assert!(!site.settle_keys(&old.trust_anchors).expect("nothing yet"));
+        assert_eq!(files(&dir).len(), 4);
+
+        let own = NewSigner {
+            replaces: desk,
+            id: new_signer_id().expect("id"),
+            key: &own,
+        };
+        signers::replace_recovery_key(&mut state, &present, &next, Some(&own), Timestamp::now())
+            .expect("replaced");
+        assert_eq!(state.trust_anchors.version, 4);
+        assert_eq!(state.trust_anchors.kind(), KeyKind::Hybrid);
+        assert_eq!(state.trust_handovers.len(), 1);
+        assert!(state.trust_update.is_none());
+        let names: Vec<_> = state
+            .trust_anchors
+            .signers
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert_eq!(names, [&name("desk")]);
+        // Everything is signed again, each with a higher version than the machines hold
+        assert!(unsigned(&state).is_empty(), "{:?}", unsigned(&state));
+        let before = artifacts(&old);
+        assert_eq!(before.len(), 6);
+        for ((what, was, _), (_, now, _)) in before.iter().zip(artifacts(&state)) {
+            assert!(now > *was, "{what}: v{was} -> v{now}");
+        }
+        // Joined machines' policies hold their keys, and need no proof
+        for n in ["edge-vps", "mac", "nas"] {
+            let policy = state.machine(&name(n)).expect("machine").policy.as_ref();
+            assert!(policy.expect("signed").material.proof.is_none());
+            assert_eq!(admitted(&state, n).members().len(), 3);
+        }
+        // The token names the list of before
+        let waiting = state
+            .machine(&name("box"))
+            .expect("box")
+            .enrollment
+            .as_ref();
+        assert_eq!(waiting.expect("waits").expires_at, 0);
+
+        assert_eq!(
+            describe(&old, &state),
+            [
+                "~ trust anchors v3 -> v4, signed by the present and the new recovery key",
+                "~ the recovery key: a new one, P-384 and SLH-DSA; the present one stops counting, \
+                 and everything is signed again",
+                "~ signing computer desk: a new key, P-384 and SLH-DSA",
+                "- signing computer laptop: its key is of the earlier kind and stops signing; add \
+                 it again with the line `nett site signer key` prints there",
+                "~ box: its token to join stops working; `nett site invite box` prints a new one",
+                "~ edge-vps: node policy v1 -> v2, signed again with the new recovery key",
+                "~ mac: node policy v1 -> v2, signed again with the new recovery key",
+                "~ nas: node policy v1 -> v2, signed again with the new recovery key",
+                "~ nas.routes v1 -> v2, signed again with the new recovery key",
+                "Access rules v1 -> v2, signed again with the new recovery key",
+            ]
+        );
+
+        // Whoever holds the list of before follows, and this computer signs before and after the
+        // files are settled
+        pushed::follows(&old.trust_anchors, &state).expect("follows");
+        let signs = |site: &SiteDir| {
+            matches!(
+                site.key(&state.trust_anchors).expect("key"),
+                SiteKey::Signer(k) if k.id == own.id && k.key.alg() == Algorithm::Hybrid
+            )
+        };
+        assert!(signs(&site));
+        assert_eq!(recovery(&site, &state).doc(), next.doc());
+        assert!(site.settle_keys(&state.trust_anchors).expect("settled"));
+        assert_eq!(files(&dir), [RECOVERY_FILE, SIGNER_FILE]);
+        assert!(!site.settle_keys(&state.trust_anchors).expect("once"));
+        assert!(signs(&site));
+        assert_eq!(recovery(&site, &state).doc(), next.doc());
+
+        // A new token carries a key of the site's kind, and its policy is signed again
+        awaiting(&mut state, "box");
+        signed(&site, &mut state);
+        assert!(unsigned(&state).is_empty());
+    }
+
+    #[test]
+    fn a_hybrid_recovery_key_is_replaced_and_the_computers_stay() {
+        let (_tmp, dir) = temp_dir("handover-again");
+        let (site, mut state) = site(&dir);
+        let laptop = SignerKey {
+            id: new_signer_id().expect("id"),
+            key: SignerKeyPair::generate().expect("key"),
+        };
+        let present = recovery(&site, &state);
+        let public = laptop.key.public_key();
+        signers::add(
+            &mut state,
+            &present,
+            laptop.id.clone(),
+            name("laptop"),
+            public,
+        )
+        .expect("added");
+        sign(&mut state, &laptop, Timestamp::now(), &[]).expect("laptop signs");
+        let old = state.clone();
+        let next = site.next_recovery_key().expect("next");
+        // The handovers a site keeps are the last ones: older ones are for machines away longer
+        state.trust_handovers = (0..MAX_HANDOVERS)
+            .map(|_| state.trust_update.clone().expect("an update"))
+            .collect();
+        signers::replace_recovery_key(&mut state, &present, &next, None, Timestamp::now())
+            .expect("replaced");
+        assert_eq!(state.trust_handovers.len(), MAX_HANDOVERS);
+        assert_ne!(state.trust_handovers.last(), old.trust_update.as_ref());
+        assert_eq!(state.trust_anchors.signers, old.trust_anchors.signers);
+        assert!(unsigned(&state).is_empty());
+        // What the laptop signed still counts, so it stays
+        assert_eq!(state.machines, old.machines);
+        assert_eq!(
+            describe(&old, &state)[..2],
+            [
+                "~ trust anchors v2 -> v3, signed by the present and the new recovery key",
+                "~ the recovery key: a new one, P-384 and SLH-DSA; the present one stops counting, \
+                 and everything is signed again",
+            ]
+        );
+        assert!(site.settle_keys(&state.trust_anchors).expect("settled"));
+        assert_eq!(files(&dir), [RECOVERY_FILE]);
+        assert_eq!(recovery(&site, &state).doc(), next.doc());
+        // The key of before replaces nothing any more
+        let third = RecoveryKeyPair::generate().expect("key");
+        assert!(
+            signers::replace_recovery_key(&mut state, &present, &third, None, Timestamp::now())
+                .is_err()
+        );
+    }
+
+    /// With hybrid keys, a machine that joined through the Hub gets a policy with its keys at the
+    /// next change, and the proof it brought is needed only until then.
+    #[test]
+    fn a_joined_machines_policy_is_signed_again_with_its_keys() {
+        let (_tmp, dir) = temp_dir("enrolled-hybrid");
+        let (site, mut state) = site(&dir);
+        state
+            .add(
+                name("box"),
+                MachineOptions::default(),
+                new_node_id().expect("id"),
+            )
+            .expect("add");
+        let key = awaiting(&mut state, "box");
+        signed(&site, &mut state);
+        let material = joined(&state, "box", &key, keys(7));
+        crate::updates::record_enrollment(&mut state, &material).expect("recorded");
+        assert_eq!(admitted(&state, "mac").members().len(), 4);
+        let version = |s: &State| {
+            let p = s.machine(&name("box")).expect("box").policy.clone();
+            let p = p.expect("signed");
+            (p.version, p.material.proof.is_some())
+        };
+        assert_eq!(version(&state), (1, true));
+        let before = state.clone();
+        signed(&site, &mut state);
+        assert_eq!(version(&state), (2, false));
+        assert_eq!(admitted(&state, "mac").members().len(), 4);
+        assert_eq!(
+            describe(&before, &state),
+            ["~ box: node policy v1 -> v2, signed again with the keys it joined with"]
+        );
+        let after = state.clone();
+        signed(&site, &mut state);
+        assert_eq!(state, after);
     }
 }
 

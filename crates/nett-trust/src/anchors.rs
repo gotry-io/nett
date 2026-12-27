@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::canonical::{CanonicalError, to_canonical};
 use crate::encoding::Sha256Digest;
-use crate::keys::{Algorithm, AnchorKey, KeyError};
+use crate::keys::{Algorithm, AnchorKey, KeyError, KeyKind};
 
 /// Version of the list format.
 const FORMAT_V1: u64 = 1;
@@ -31,7 +31,7 @@ pub struct TrustAnchorsDoc {
     pub recovery_key: RecoveryKeyDoc,
 }
 
-/// A signing computer: its key is ES256 like the recovery key's.
+/// A signing computer: its key uses the algorithms of the recovery key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignerDoc {
@@ -89,6 +89,7 @@ pub struct TrustAnchors {
     passkeys: Vec<(PasskeyId, AnchorKey)>,
     signers: Vec<(SignerId, AnchorKey)>,
     recovery_key: AnchorKey,
+    recovery_key_id: Sha256Digest,
     fingerprint: [u8; 16],
 }
 
@@ -98,6 +99,11 @@ impl TrustAnchorsDoc {
     pub fn token_fingerprint(&self) -> Result<String, AnchorsError> {
         let anchors = TrustAnchors::from_doc(self)?;
         Ok(crate::encoding::encode_b64(&anchors.fingerprint()))
+    }
+
+    /// The kind of all keys in the list.
+    pub fn kind(&self) -> KeyKind {
+        self.recovery_key.alg.kind()
     }
 }
 
@@ -112,8 +118,16 @@ impl TrustAnchors {
         if !origin_matches_rp_id(&doc.origin, &doc.rp_id) {
             return Err(AnchorsError::Origin);
         }
+        // One key that signs with one algorithm would make the others in the list as weak as it is
+        let kind = doc.kind();
         let mut passkeys: Vec<(PasskeyId, AnchorKey)> = Vec::with_capacity(doc.passkeys.len());
         for pk in doc.passkeys {
+            if kind == KeyKind::Hybrid {
+                return Err(AnchorsError::PasskeyKey {
+                    id: pk.id,
+                    source: KeyError::PasskeyAmongHybrid,
+                });
+            }
             if passkeys.iter().any(|(id, _)| *id == pk.id) {
                 return Err(AnchorsError::DuplicatePasskey(pk.id));
             }
@@ -133,7 +147,7 @@ impl TrustAnchors {
             if doc.signers[..i].iter().any(|o| o.name == signer.name) {
                 return Err(AnchorsError::DuplicateSigner(signer.name.to_string()));
             }
-            if signer.alg != Algorithm::Es256 {
+            if signer.alg != doc.recovery_key.alg {
                 return Err(AnchorsError::SignerKey {
                     id: signer.id.clone(),
                     source: KeyError::SignerAlgorithm,
@@ -147,7 +161,7 @@ impl TrustAnchors {
             })?;
             signers.push((signer.id.clone(), key));
         }
-        if doc.recovery_key.alg != Algorithm::Es256 {
+        if doc.recovery_key.alg == Algorithm::EdDsa {
             return Err(AnchorsError::RecoveryKey(KeyError::RecoveryAlgorithm));
         }
         let recovery_key = AnchorKey::from_b64(doc.recovery_key.alg, &doc.recovery_key.public_key)
@@ -160,6 +174,7 @@ impl TrustAnchors {
             rp_id_hash: Sha256Digest::of(doc.rp_id.as_bytes()),
             passkeys,
             signers,
+            recovery_key_id: Sha256Digest::of(recovery_key.as_bytes()),
             recovery_key,
             fingerprint,
         })
@@ -197,6 +212,16 @@ impl TrustAnchors {
 
     pub(crate) fn recovery_key(&self) -> &AnchorKey {
         &self.recovery_key
+    }
+
+    /// The SHA-256 of the recovery key's bytes.
+    pub fn recovery_key_id(&self) -> Sha256Digest {
+        self.recovery_key_id
+    }
+
+    /// The kind of all keys in the list.
+    pub fn kind(&self) -> KeyKind {
+        self.recovery_key.alg().kind()
     }
 
     pub(crate) fn signer(&self, id: &SignerId) -> Option<&AnchorKey> {
@@ -289,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_key_must_be_es256() {
+    fn recovery_key_must_sign_payloads() {
         let mut v = doc();
         v["recovery_key"] =
             json!({ "alg": "EdDSA", "public_key": crate::encoding::encode_b64(&[1u8; 32]) });
@@ -348,7 +373,7 @@ mod tests {
                             .parse()
                             .expect("id"),
                         name: name.parse().expect("name"),
-                        alg: Algorithm::Es256,
+                        alg: key.alg(),
                         public_key: key.public_key(),
                     })
                     .collect(),
@@ -364,10 +389,74 @@ mod tests {
         }
 
         #[test]
-        fn signers_are_es256_unique_and_bounded() {
-            let recovery = RecoveryKeyPair::generate().expect("key");
-            let a = SignerKeyPair::generate().expect("key");
-            let b = SignerKeyPair::generate().expect("key");
+        fn all_keys_in_a_list_are_of_one_kind() {
+            let earlier = RecoveryKeyPair::generate_earlier().expect("key");
+            let hybrid = RecoveryKeyPair::generate().expect("key");
+            let earlier_signer = SignerKeyPair::generate_earlier().expect("key");
+            let hybrid_signer = SignerKeyPair::generate().expect("key");
+            for (recovery, signer, kind) in [
+                (&earlier, &earlier_signer, KeyKind::Earlier),
+                (&hybrid, &hybrid_signer, KeyKind::Hybrid),
+            ] {
+                let doc = list(recovery, 2, &[("mac", signer)]);
+                assert_eq!(doc.kind(), kind);
+                assert_eq!(
+                    TrustAnchors::from_doc(&doc).map(|a| a.kind()).ok(),
+                    Some(kind)
+                );
+            }
+            for (recovery, signer) in [(&hybrid, &earlier_signer), (&earlier, &hybrid_signer)] {
+                assert!(matches!(
+                    TrustAnchors::from_doc(&list(recovery, 2, &[("mac", signer)])),
+                    Err(AnchorsError::SignerKey {
+                        source: KeyError::SignerAlgorithm,
+                        ..
+                    })
+                ));
+            }
+
+            // A passkey makes one signature
+            let mut with_passkey = list(&hybrid, 2, &[]);
+            with_passkey.passkeys = vec![PasskeyDoc {
+                id: "pk_01J9Z3K8Q2T7V4X6Y8A0B2C4D6".parse().expect("id"),
+                alg: Algorithm::EdDsa,
+                public_key: crate::encoding::encode_b64(&[1u8; 32]),
+            }];
+            assert!(matches!(
+                TrustAnchors::from_doc(&with_passkey),
+                Err(AnchorsError::PasskeyKey {
+                    source: KeyError::PasskeyAmongHybrid,
+                    ..
+                })
+            ));
+            with_passkey.recovery_key = earlier.doc();
+            assert!(TrustAnchors::from_doc(&with_passkey).is_ok());
+        }
+
+        #[test]
+        fn a_hybrid_key_has_both_its_halves() {
+            let doc = RecoveryKeyPair::generate().expect("key").doc();
+            assert_eq!(
+                serde_json::to_value(doc.alg).expect("json"),
+                "ES384+SLH-DSA-SHA2-128s"
+            );
+            let bytes = crate::encoding::decode_b64(&doc.public_key).expect("base64url");
+            assert_eq!(bytes.len(), 97 + 32);
+            for len in [97, 65, 128, 130] {
+                let mut other = bytes.clone();
+                other.resize(len, 0);
+                assert!(matches!(
+                    AnchorKey::new(Algorithm::Hybrid, other),
+                    Err(KeyError::Length { .. })
+                ));
+            }
+        }
+
+        #[test]
+        fn signers_are_unique_and_bounded() {
+            let recovery = RecoveryKeyPair::generate_earlier().expect("key");
+            let a = SignerKeyPair::generate_earlier().expect("key");
+            let b = SignerKeyPair::generate_earlier().expect("key");
             assert!(
                 TrustAnchors::from_doc(&list(&recovery, 2, &[("mac", &a), ("laptop", &b)])).is_ok()
             );
@@ -390,7 +479,7 @@ mod tests {
                 Err(AnchorsError::SignerKey { .. })
             ));
             let keys: Vec<SignerKeyPair> = (0..=MAX_SIGNERS)
-                .map(|_| SignerKeyPair::generate().expect("key"))
+                .map(|_| SignerKeyPair::generate_earlier().expect("key"))
                 .collect();
             let names: Vec<String> = (0..=MAX_SIGNERS).map(|i| format!("pc{i}")).collect();
             let mut many = list(&recovery, 2, &[]);
@@ -400,7 +489,7 @@ mod tests {
                         .parse()
                         .expect("id"),
                     name: name.parse().expect("name"),
-                    alg: Algorithm::Es256,
+                    alg: key.alg(),
                     public_key: key.public_key(),
                 });
             }

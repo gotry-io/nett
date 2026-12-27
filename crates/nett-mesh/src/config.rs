@@ -42,9 +42,12 @@ pub struct DesiredMeshDoc {
     pub prefixes: MeshPrefixes,
     pub trust_anchors: TrustAnchorsDoc,
     /// The trust anchor update that made `trust_anchors`, signed by the recovery key; absent while
-    /// the list is the site's first (design/auth.md section 11.2).
+    /// the list is the site's first or the one the last handover made (design/auth.md section 11.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_update: Option<SignedPayload>,
+    /// The handovers that replaced the recovery key, oldest first, for a node that missed some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_handovers: Vec<SignedPayload>,
     pub members: Vec<AdmissionMaterial>,
     pub revocations: Vec<Revocation>,
     pub paths: Vec<PathDoc>,
@@ -455,6 +458,7 @@ pub struct DesiredMesh {
     /// (design/mesh.md section 4.2).
     pub trust_anchors: TrustAnchorsDoc,
     pub trust_update: Option<SignedPayload>,
+    pub trust_handovers: Vec<SignedPayload>,
     pub members: Vec<AdmissionMaterial>,
     pub revocations: Vec<Revocation>,
     pub paths: BTreeMap<NodeId, PeerPathConfig>,
@@ -729,6 +733,7 @@ impl DesiredMesh {
             anchors: TrustAnchors::from_doc(&doc.trust_anchors)?,
             trust_anchors: doc.trust_anchors,
             trust_update: doc.trust_update,
+            trust_handovers: doc.trust_handovers,
             members: doc.members,
             revocations: doc.revocations,
             paths,

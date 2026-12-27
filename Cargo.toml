@@ -89,19 +89,20 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 
-# An SLH-DSA signature hashes about two million times: seconds in an unoptimized build, and the tests
-# sign programs. Its generic code is compiled in nett-trust, so that is optimized too
+# An SLH-DSA signature hashes about two million times: two seconds in an unoptimized build, and the
+# tests sign programs and whole sites. Its generic code is compiled in nett-trust, so that is
+# optimized too; it keeps its own overflow checks and debug assertions
 [profile.dev.package]
-nett-trust.opt-level = 1
-slh-dsa.opt-level = 1
-sha2.opt-level = 1
-digest.opt-level = 1
-block-buffer.opt-level = 1
-hybrid-array.opt-level = 1
-crypto-common.opt-level = 1
-typenum.opt-level = 1
+nett-trust.opt-level = 3
+slh-dsa = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+sha2 = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+digest = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+block-buffer = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+hybrid-array = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+crypto-common = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+typenum = { opt-level = 3, debug-assertions = false, overflow-checks = false }
 # Asked before every block which SHA-256 instructions the CPU has
-cpufeatures.opt-level = 1
+cpufeatures = { opt-level = 3, debug-assertions = false, overflow-checks = false }
 
 [profile.release]
 lto = "fat"

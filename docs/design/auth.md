@@ -11,7 +11,7 @@ This document defines: the trust model, each kind of identity and its credential
 ## 2. Trust model
 
 ```
-The user's recovery key <- the root; never changes for a site; kept offline or on one of the user's computers
+The user's recovery key <- the root; changes only by a handover the old and the new key sign; kept offline or on one of the user's computers
    │ signs every update of
    ▼
 Trust anchor list (recovery key, signing computers' keys; passkeys added later) ──► written to every node
@@ -56,7 +56,7 @@ Principle: **the Hub is a middleman, not a root of trust**. Every operation that
 
 ### 4.1 Initialization
 
-1. On the user's computer, `nett site init` generates the **recovery key** (a P-256 signing key pair) and the trust anchor list, saves them in the site directory, and prompts the user to keep an offline copy (site.md section 8);
+1. On the user's computer, `nett site init` generates the **recovery key** (a hybrid signing key, section 10.3) and the trust anchor list, saves them in the site directory, and prompts the user to keep an offline copy (site.md section 8);
 2. After the Hub is installed, `nett-hub init` prints a one-time **link code** in the terminal: it contains the Hub address, the Hub identity public key, and a 256-bit random secret, is valid for 1 hour, and can be used only once;
 3. On the user's computer, `nett site link <link code>` verifies the Hub's TLS certificate, proves itself with the random secret, hands the trust anchor list to the Hub, and receives the site's `owner` token in return (hub.md section 3.1);
 4. After linking completes, the link code is invalidated; linking again requires running a command on the Hub host to reset it.
@@ -72,11 +72,12 @@ The **backup key** (X25519 and ML-KEM-768, used to encrypt Hub backups, see sect
 | A signing computer is damaged or lost, and another one remains | On another signing computer, remove it with the recovery key (`nett site signer remove`, site.md section 3.1): its key stops counting and its Hub token is deleted |
 | The only signing computer is damaged or lost | Restore its site directory from a backup (site.md section 8), with the offline copy of the recovery key when it held the recovery key |
 | A passkey is lost (after the Web console is added) | Delete it with a trust anchor update signed by the recovery key (section 11.2), and register a new one |
+| The recovery key has leaked | Replace it with `nett site recovery-key` (site.md section 3.2) at once: it needs the key itself, and whoever has the key can do the same first |
 | The recovery key is also lost | Online recovery is impossible: artifacts signed by the old trust anchors can no longer be verified, and the mesh can only be rebuilt. Reset on the Hub host, run `nett leave` as root on every node (section 8.3), and join the new mesh |
 
-The recovery key can sign all authorizations, so a leak hands over full control: it is kept in the site directory (`0600`) of the computer that created the site, with an offline copy, and once that computer has a signing key of its own it is needed only to add or remove a signing computer, so it can live offline (section 11.2). **Signing is done on the user's computer by the signing tool, and the private key is never sent to the Hub.** Once the Web console is added, the recovery key can also log in to the console: the browser signs a challenge issued by the Hub, again without sending the private key.
+The recovery key can sign all authorizations, so a leak hands over full control: it is kept in the site directory (`0600`) of the computer that created the site, with an offline copy, and once that computer has a signing key of its own it is needed only to add or remove a signing computer or to replace the recovery key itself, so it can live offline (section 11.2). **Signing is done on the user's computer by the signing tool, and the private key is never sent to the Hub.** Once the Web console is added, the recovery key can also log in to the console: the browser signs a challenge issued by the Hub, again without sending the private key.
 
-**Presentation**: the recovery key is the file `recovery.pk8` (PKCS#8). The backup private key is the one line in `backup.key`: `nett-backup2-` followed by 32 bytes in base64url, from which its two private keys are derived (hub.md section 8.2). Neither has a checksum, so copy them as files or by pasting.
+**Presentation**: the recovery key is the one line in `recovery.key`: `nett-recovery-` followed by its two private keys in base64url (section 10.5); the recovery key of a site that has not moved to a hybrid one is the file `recovery.pk8` (PKCS#8). The backup private key is the one line in `backup.key`: `nett-backup2-` followed by 32 bytes in base64url, from which its two private keys are derived (hub.md section 8.2). Neither has a checksum, so copy them as files or by pasting.
 
 ## 5. Login and sessions
 
@@ -140,7 +141,7 @@ Rules:
 nett_enr_<encoded content>
 ```
 
-When a token is created, the **signing tool** assigns the node ID and mesh address and generates a one-time enrollment signing key pair (Ed25519, hub.md section 6). The encoded content contains:
+When a token is created, the **signing tool** assigns the node ID and mesh address and generates a one-time enrollment secret, from which two signing key pairs are derived, Ed25519 and SLH-DSA (section 10.5, hub.md section 6). The encoded content contains:
 
 | Field | Purpose |
 |---|---|
@@ -148,7 +149,7 @@ When a token is created, the **signing tool** assigns the node ID and mesh addre
 | Node ID | Assigned when the token is created; written into the initial node policy and the admission proof |
 | Hub identity public key (32 bytes) | The Noise IK handshake needs the full public key; also prevents connecting to an impostor Hub |
 | Trust anchor list fingerprint (128 bits) | Prevents the Hub from delivering forged trust anchors at enrollment |
-| Enrollment private key | The 32-byte Ed25519 seed; proves the holder obtained the user's authorization; the Hub never sees it |
+| Enrollment secret | 32 bytes, from which the enrollment private keys are derived; proves the holder obtained the user's authorization; the Hub never sees it. On a site with keys of the earlier kind it is the Ed25519 seed itself, and the token says which of the two it is |
 | Expiry time | 30 minutes after creation; the Hub checks it at enrollment |
 | Hub certificate fingerprint | Only when the Hub uses a self-signed certificate: TLS verifies against it (hard rule 11) |
 
@@ -162,15 +163,15 @@ node                                              Hub
  │ Generate the node identity key (X25519) and mesh key; private keys stay on this machine only
  │ ── Noise IK handshake (using the Hub public key from the token) ──►│
  │ ── Hello: node ID + admission proof + capabilities ───────────────►│ Verify the admission proof with the enrollment public key in the policy;
- │    admission proof = signature by the enrollment private key over  │ the identity public key in the proof = the handshake identity public key;
+ │    admission proof = signatures by the enrollment private keys over│ the identity public key in the proof = the handshake identity public key;
  │    { node ID, identity public key, mesh public key }               │ check the token is unused and unexpired
  │ ◄── Welcome ─────────────────────────────────────│
  │ ◄── Desired state (trust anchor list, admission material including this node) ─│
  │ Verify the trust anchor list fingerprint matches the token; check the node ID
- │ Discard the enrollment private key; save the desired state and Hub configuration → the mesh verifies with the trust anchors and applies → report
+ │ Discard the enrollment secret; save the desired state and Hub configuration → the mesh verifies with the trust anchors and applies → report
 ```
 
-The signed policy plus the admission proof is the node's **admission material**: the Hub distributes it to the other members, and they use it to independently verify this node's mesh public key (ADR 0014, mesh.md section 4.1).
+The signed policy plus the admission proof is the node's **admission material**: the Hub distributes it to the other members, and they use it to independently verify this node's mesh public key (ADR 0014, mesh.md section 4.1). When a signing computer next runs a command, it records the two public keys and signs a new version of the policy that holds them: from then on that policy alone is the admission material (ADR 0040). On a site with keys of the earlier kind the proof stays.
 
 ### 8.3 Regular connection
 
@@ -225,7 +226,7 @@ Values of `kind`: `change_approval` (change approval), `enrollment_policy` (the 
 
 | Artifact `kind` | Content | Verified by |
 |---|---|---|
-| `node_policy` | Node ID, version, modules, roles (`subnet_router` for a smart gateway, `edge`; the `edge` role states how to recognize traffic sent by Edge), mesh address and Edge address, enrollment public key | That node; mesh members (admission) |
+| `node_policy` | Node ID, version, modules, roles (`subnet_router` for a smart gateway, `edge`; the `edge` role states how to recognize traffic sent by Edge), mesh address and Edge address, and either the node's mesh and identity public keys or, until a signing computer signed them, the enrollment public key | That node; mesh members (admission) |
 | `device_credential` | Device ID, credential ID, public key, mesh addresses (devices.md section 4) | Mesh members, the relay among them |
 | `advertised_routes` | Node ID, prefix list, version | Mesh members |
 | `access_rule_set` | The whole access rule set, written as the **result after selector expansion** (member IDs, addresses, ports), not as labels; version | Mesh members |
@@ -248,11 +249,12 @@ Passkey signing is added with the Web console (ADR 0024). Items 1-5 below apply 
   6. **The expiry time constrains approval**: the Hub executes a change set only before the payload expires; for artifacts that directly change a node's own privileges (that node's own `node_policy`), the node checks that the payload has not expired when it first accepts it. Artifacts describing mesh members and access scope (other members' admission material, `device_credential`, `advertised_routes`, `access_rule_set`) are distributed long after approval to newly joined or reinstalled nodes, so verifiers do not check their expiry time. Voiding an approval that was canceled or expired unexecuted is added with change sets (ADR 0024);
   7. For versioned artifacts, the version is greater than the version currently in effect and also greater than the version in the revocation (section 10.4). An artifact identical to the version currently in effect (for example the full snapshot the Hub resends after reconnecting) is treated as idempotent and acknowledged directly, without changing any narrowing already in effect.
 - Allowed algorithms: ES256, EdDSA;
+- A passkey makes one signature, so a list of hybrid keys names none (section 11.1): with the Web console, a second signature has to come beside the passkey's (ADR 0040);
 - The signature counter of synced passkeys is unreliable and is not used as a verification condition.
 
 ### 10.3 Recovery key and signer signatures
 
-The recovery key and a signing computer's key (ADR 0036) sign the signed payload directly with ECDSA P-256, without going through WebAuthn, on the user's computer by the signing tool (site.md). A signer's signature names the signer's ID in the trust anchors; nodes verify both with the same payload format. A signer's key signs every kind except `trust_update`, which only the recovery key signs (section 11.2).
+The recovery key and a signing computer's key (ADR 0036) sign the signed payload directly, without going through WebAuthn, on the user's computer by the signing tool (site.md). They are **hybrid keys**: a P-384 and an SLH-DSA-SHA2-128s key pair made together for this purpose, which always sign together, and a signature counts only when both halves hold (ADR 0040). A site created before 0.20 has keys of the earlier kind, ECDSA P-256 alone, until the user moves it (section 11.2). The trust anchor list names the algorithm; the signature says nothing about it. A signer's signature names the signer's ID in the trust anchors; nodes verify both with the same payload format. A signer's key signs every kind except `trust_update`, which only the recovery key signs (section 11.2).
 
 ### 10.4 Revocation and initial sync
 
@@ -270,16 +272,20 @@ The byte-level format of signed payloads, admission proofs, and trust anchor lis
 - **Canonical JSON**: a subset of RFC 8785; numbers are only integers from 0 to 2⁵³−1, with no floating point. The verifier first confirms that the received bytes are exactly the canonical form of the parse result (duplicate keys, extra whitespace, and non-canonical escapes all fail), then verifies the signature; verification and storage both use only the received bytes, without re-serializing.
 - **Unrecognized content is rejected as a whole**: if a payload contains an unrecognized field, `kind`, or artifact kind, the entire payload is not accepted. Nodes of an older version accept artifacts of a new kind only after upgrading.
 - **Field formats**: public keys and signatures use unpadded base64url; hashes are written as `sha256:` followed by 64 lowercase hexadecimal characters; times are written as `YYYY-MM-DDTHH:MM:SSZ` (UTC, second precision).
-- **Public keys**: ES256 uses an uncompressed SEC1 point (65 bytes); EdDSA uses an Ed25519 public key (32 bytes); mesh public keys and identity public keys are X25519 public keys (32 bytes).
+- **Public keys**: `ES384+SLH-DSA-SHA2-128s`, a hybrid key, uses an uncompressed SEC1 point of P-384 (97 bytes) followed by the SLH-DSA public key (32 bytes); ES256 uses an uncompressed SEC1 point (65 bytes); EdDSA uses an Ed25519 public key (32 bytes); mesh public keys and identity public keys are X25519 public keys (32 bytes). An enrollment public key is an Ed25519 public key followed by an SLH-DSA public key (64 bytes), or an Ed25519 public key alone on a site with keys of the earlier kind.
 - **Signatures**:
 
   | Signer | Signed content | Signature format |
   |---|---|---|
   | passkey | `authenticatorData ‖ SHA-256(clientDataJSON)` (section 10.2) | ASN.1 DER for ES256; 64 bytes for EdDSA |
-  | recovery key, signer | The bytes of the signed payload, ECDSA P-256 with SHA-256 (section 10.3) | 64-byte `r ‖ s` (WebCrypto output format) |
-  | enrollment private key | The bytes of the admission proof payload, Ed25519 | 64 bytes |
+  | recovery key, signer | The context `nett site signature` and the bytes of the signed payload, ECDSA P-384 with SHA-384 and SLH-DSA-SHA2-128s (section 10.3) | 96-byte `r ‖ s` followed by the 7856 bytes of SLH-DSA |
+  | enrollment private keys | The context `nett admission proof` and the bytes of the admission proof payload, Ed25519 and SLH-DSA-SHA2-128s | 64 bytes followed by 7856 bytes |
+  | recovery key, signer of the earlier kind | The bytes of the signed payload, ECDSA P-256 with SHA-256 | 64-byte `r ‖ s` (WebCrypto output format) |
+  | enrollment private key of the earlier kind | The bytes of the admission proof payload, Ed25519 | 64 bytes |
 
-- **Transport form of a signed artifact**: the bytes of the signed payload plus one signature. A passkey signature carries the ID of that passkey in the trust anchors, plus `authenticatorData`, `clientDataJSON`, and the signature; a signer's signature carries the signer's ID and the signature; a recovery key signature is just the signature itself.
+  SLH-DSA takes the context as FIPS 205 defines it (section 10.2 there); the classical half signs the context, one zero byte and the payload bytes. SLH-DSA signs with fresh randomness each time, so two signatures of the same payload differ: whether two artifacts are the same is always decided by what they sign, never by their signatures.
+- **Private keys**: `recovery.key` and `signer.key` are one line each, `nett-recovery-` or `nett-signer-` followed by, in base64url, the P-384 key as PKCS#8 and the three 16-byte seeds of the SLH-DSA key (FIPS 205 section 9.1). The enrollment private keys are derived from the 32-byte secret with HKDF-SHA256, salt `nett enrollment key v2`: with the label `ed25519` the 32-byte seed, with `slh-dsa-sha2-128s` the three seeds.
+- **Transport form of a signed artifact**: the bytes of the signed payload plus one signature. A passkey signature carries the ID of that passkey in the trust anchors, plus `authenticatorData`, `clientDataJSON`, and the signature; a signer's signature carries the signer's ID and the signature; a recovery key signature is just the signature itself; a handover (section 11.2) carries the signature of the old recovery key and that of the new one.
 - **Node policy artifact**, with fields matching the `node-policies` resource (api-resources.md section 5.2):
 
   ```json
@@ -290,9 +296,11 @@ The byte-level format of signed payloads, admission proofs, and trust anchor lis
     "modules": ["mesh"],
     "roles": ["subnet_router"],
     "addresses": { "mesh": { "ipv4": "100.88.0.2", "ipv6": "fd…::2" } },
-    "enrollment_public_key": "…"
+    "keys": { "mesh_public_key": "…", "identity_public_key": "…" }
   }
   ```
+
+  A policy has either `keys` or `enrollment_public_key`, never both and never neither: the second is what a machine that is waiting to join, or that a signing computer has not signed again since it joined, has instead, and every member on a site with keys of the earlier kind.
 
   With the `edge` role there are two more items: `edge` states how to recognize traffic sent by Edge (`containers`: the prefixes of the containers Edge runs in), and `addresses.edge` is the Edge address; without that role neither item appears.
 
@@ -329,7 +337,7 @@ The byte-level format of signed payloads, admission proofs, and trust anchor lis
   { "kind": "advertised_routes", "node_id": "node_…", "version": 1, "routes": ["192.0.2.10/32"] }
   ```
 
-- **Admission proof**: the signature by the enrollment private key over the following payload, distributed together with the payload bytes:
+- **Admission proof**: the signature by the enrollment private keys over the following payload, distributed together with the payload bytes and the policy that has the enrollment public key; a policy with `keys` has no proof beside it:
 
   ```json
   {
@@ -341,7 +349,7 @@ The byte-level format of signed payloads, admission proofs, and trust anchor lis
   }
   ```
 
-- **Trust anchor update**: the whole new trust anchor list (section 11.1), signed by the recovery key:
+- **Trust anchor update**: the whole new trust anchor list (section 11.1), signed by the recovery key, or by the old and the new one when it changes the recovery key:
 
   ```json
   { "v": 1, "kind": "trust_update", "anchors": { "v": 1, "version": 2, "rp_id": "…", "origin": "…", "passkeys": [], "signers": […], "recovery_key": { … } } }
@@ -366,19 +374,23 @@ The byte-level format of signed payloads, admission proofs, and trust anchor lis
   "version": 3,
   "rp_id": "hub.example.com",
   "origin": "https://hub.example.com",
-  "passkeys": [ { "id": "pk_…", "alg": "ES256", "public_key": "…" } ],
-  "signers": [ { "id": "sgn_…", "name": "laptop", "alg": "ES256", "public_key": "…" } ],
-  "recovery_key": { "alg": "ES256", "public_key": "…" }
+  "passkeys": [],
+  "signers": [ { "id": "sgn_…", "name": "laptop", "alg": "ES384+SLH-DSA-SHA2-128s", "public_key": "…" } ],
+  "recovery_key": { "alg": "ES384+SLH-DSA-SHA2-128s", "public_key": "…" }
 }
 ```
 
-- `signers` are the signing computers (ADR 0036): an ID assigned when the signer is added, a name under the rules for machine names (site.md section 4) and unique among signers, and an ES256 public key. Without signers the item does not appear, so a list without them keeps its form and fingerprint; at most 16 signers;
-- The recovery key is the same in every version of a site's list.
+- `alg` decides how a signature by the key is verified. All keys in one list are hybrid, or all are of the earlier kind (`ES256`, and for passkeys also `EdDSA`): a hybrid list with one key that signs alone would be as weak as that key;
+- `signers` are the signing computers (ADR 0036): an ID assigned when the signer is added, a name under the rules for machine names (site.md section 4) and unique among signers, and a public key. Without signers the item does not appear, so a list without them keeps its form and fingerprint; at most 16 signers;
+- The recovery key stays the same from one version to the next, except in a handover (section 11.2).
 
 ### 11.2 Updates
 
 - Adding or removing a signer is a trust anchor update: a new version of the list, one higher, as a `trust_update` payload signed by **the recovery key**. Signers sign every other kind, but never an update: with one key allowed to change the list, two updates cannot fork (ADR 0036);
-- The recovery key never changes for a site. A node therefore checks an update against the recovery key it pinned: it accepts an update whose list has a higher version than the one it holds and the same recovery key, signed by that key, and the latest update alone is enough however many the node missed. A list of a lower version is refused, so an old list cannot bring back a removed signer;
+- A node checks an update against the recovery key it pinned: it accepts an update whose list has a higher version than the one it holds and the same recovery key, signed by that key, and the latest update alone is enough however many the node missed. A list of a lower version is refused, so an old list cannot bring back a removed signer;
+- **A handover** changes the recovery key (`nett site recovery-key`, site.md section 3.2): an update of the same form whose list names the new recovery key, signed by **the old and the new recovery key**, as The Update Framework requires of a new root (ADR 0040). A node checks the old key's signature first, against the key it pinned, then the new key's, against the list itself. From then on only the new key counts: what the old one signed stops counting like what a removed signer signed, and the command signs everything again and delivers it with the handover;
+- **A node that was away catches up in order**: the desired state carries the site's handovers, oldest first, beside the latest update. The node accepts each one that its list leads to and that has a higher version, then the latest update. A site keeps its last 8 handovers; a machine that missed more enrolls again;
+- A handover to hybrid keys leaves out the signers with keys of the earlier kind, and a node that holds a hybrid list refuses any list of the earlier kind, whoever signed it;
 - **Removing a signer signs again first**: the command that removes it signs again, with the recovery key and a higher version, every artifact the removed key signed (node policies, the access rule set, advertised routes, device credentials) and delivers them with the update. A node that accepts the update stops counting every artifact in effect that no key in the new list signed: a member whose node policy it was is removed, an access rule set or advertised routes stop applying, a device credential stops being used. These only lower privileges, and the artifacts signed again, in the same desired state, take their place. Tailscale's `tailscale lock remove` likewise signs again with the remover's key before it removes a key (v1.106.5, `cmd/tailscale/cli/tailnet-lock.go`);
 - Passkeys and a change of the console address are updates of the same kind, added with the Web console (ADR 0024): since passkeys are bound to the domain, they are registered again after a move to a new domain, and the new passkeys are added after registering at the new address.
 
@@ -415,6 +427,7 @@ The trust anchors for release packages are independent of the user's trust ancho
 | Hub identity key replacement | Not built yet |
 | Signed payloads: `enrollment_policy`, `trust_update`, `site_state` | M1 |
 | Distribution and update of the trust anchor list; signing computers, each with its own key (ADR 0036) | M1 |
+| Hybrid site keys, replacing the recovery key, public keys in the node policy (ADR 0040) | M2 |
 | Release signatures and downgrade protection | M1 |
 | Artifacts: `node_policy`, `device_credential`, `advertised_routes`, `access_rule_set` | M1 |
 | `nett trust`, which lists what a node has accepted | M1 |

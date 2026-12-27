@@ -8,9 +8,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use nett_core::id::NodeId;
 use nett_core::name::NodeName;
 use nett_hub::db::Db;
 use nett_hub::hub::Hub;
+use nett_mesh::config::DesiredMeshDoc;
 use nett_proto::api::LinkResponse;
 use nett_site::dir::{SiteDir, new_node_id};
 use nett_site::ops::MachineOptions;
@@ -19,6 +21,7 @@ use nett_site::state::{NodeKeys, State};
 use nett_trust::encoding::Timestamp;
 use nett_trust::keys::X25519PublicKey;
 use nett_trust::payload::{PortRange, Protocol};
+use nett_trust::signing::RecoveryKeyPair;
 use tower::ServiceExt as _;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -63,7 +66,12 @@ pub fn tcp(port: u16) -> PortRange {
 
 /// The site: public edge-vps (identity key 1), dial-only mac (2) and nas (3), signed.
 pub fn site(dir: &Path) -> (SiteDir, State) {
-    SiteDir::init(dir, "https://nett.invalid").expect("init");
+    site_of(dir, &RecoveryKeyPair::generate().expect("recovery key"))
+}
+
+/// The same site with this recovery key.
+pub fn site_of(dir: &Path, recovery: &RecoveryKeyPair) -> (SiteDir, State) {
+    SiteDir::init_with(dir, "https://nett.invalid", recovery).expect("init");
     let site = SiteDir::open(dir).expect("open");
     let mut state = site.load().expect("load");
     state
@@ -95,13 +103,14 @@ pub fn site(dir: &Path) -> (SiteDir, State) {
 }
 
 pub fn resign(site: &SiteDir, state: &mut State) {
-    sign(
-        state,
-        &site.recovery().expect("recovery"),
-        Timestamp::now(),
-        &[],
-    )
-    .expect("signed");
+    sign(state, &recovery(site, state), Timestamp::now(), &[]).expect("signed");
+}
+
+/// The recovery key of `site`, as the trust anchors in `state` name it.
+pub fn recovery(site: &SiteDir, state: &State) -> RecoveryKeyPair {
+    site.recovery(&state.trust_anchors)
+        .expect("read")
+        .expect("the site's recovery key")
 }
 
 /// The release key the Hubs of these tests trust, generated once per test run.
@@ -227,7 +236,7 @@ pub async fn push(
 ) -> (StatusCode, Vec<u8>) {
     let (_, held) = call(app, "GET", "/api/v1/site", Some(token), vec![]).await;
     let held: nett_proto::api::SiteResponse = serde_json::from_slice(&held).expect("site");
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(site, state);
     push_signed(app, token, state, held.revision + 1, &recovery).await
 }
 
@@ -258,20 +267,25 @@ pub fn push_body(
     .expect("json")
 }
 
-/// A linked Hub: returns the Hub, router, owner token and site, and the guard of their directory.
-pub async fn linked(
-    name: &str,
-    url: &str,
-) -> (
+pub type Linked = (
     Arc<Hub>,
     axum::Router,
     String,
     SiteDir,
     State,
     tempfile::TempDir,
-) {
+);
+
+/// A linked Hub: returns the Hub, router, owner token and site, and the guard of their directory.
+pub async fn linked(name: &str, url: &str) -> Linked {
+    let recovery = RecoveryKeyPair::generate().expect("recovery key");
+    linked_of(name, url, &recovery).await
+}
+
+/// The same with a site that has this recovery key.
+pub async fn linked_of(name: &str, url: &str, recovery: &RecoveryKeyPair) -> Linked {
     let (_dir_tmp, dir) = temp_dir(name);
-    let (site, state) = site(&dir.join("site"));
+    let (site, state) = site_of(&dir.join("site"), recovery);
     let hub = hub(&dir, url).await;
     let app = nett_hub::api::router(hub.clone());
     let (status, body) = call(
@@ -287,6 +301,12 @@ pub async fn linked(
         .expect("token")
         .token;
     (hub, app, token, site, state, _dir_tmp)
+}
+
+/// The desired state the Hub sends a member.
+pub fn desired(site: &nett_hub::hub::Site, node: &NodeId) -> DesiredMeshDoc {
+    let bytes = site.desired(node).expect("composed").expect("a member");
+    serde_json::from_slice(&bytes).expect("desired state")
 }
 
 pub const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");

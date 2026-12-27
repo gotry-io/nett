@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use crate::anchors::TrustAnchorsDoc;
 use crate::canonical::{CanonicalError, parse_canonical, to_canonical};
 use crate::encoding::{Sha256Digest, Timestamp};
-use crate::keys::{Ed25519PublicKey, X25519PublicKey};
+use crate::keys::{EnrollmentPublicKey, X25519PublicKey};
 use nett_core::id::{ChangeId, CredentialId, DeviceId, NodeId};
 use nett_core::prefix::IpPrefix;
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,21 @@ pub struct NodePolicy {
     /// (ADR 0028), in increasing order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serve: Vec<ServedPort>,
-    pub enrollment_public_key: Ed25519PublicKey,
+    /// The node's public keys, once a signing computer has signed them: the policy is then the
+    /// whole admission material (ADR 0040).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<NodeKeys>,
+    /// Without `keys`, what the admission proof that has them is verified with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_public_key: Option<EnrollmentPublicKey>,
+}
+
+/// A node's public keys: its mesh key (WireGuard) and its identity key (Noise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeKeys {
+    pub mesh_public_key: X25519PublicKey,
+    pub identity_public_key: X25519PublicKey,
 }
 
 /// A port a node serves to its services on loopback (ADR 0028).
@@ -303,6 +317,10 @@ pub enum PayloadError {
          in increasing order"
     )]
     Serve(NodeId),
+    #[error(
+        "payload: node policy for {0} must have either the node's keys or its enrollment public key"
+    )]
+    Keys(NodeId),
     #[error("payload: access rule set: {0}")]
     AccessRules(&'static str),
     #[error("payload: carries more than one access rule set")]
@@ -436,6 +454,17 @@ impl Payload {
             })
     }
 
+    /// The payload's node policy when it has exactly one.
+    pub fn only_node_policy(&self) -> Option<(&Sha256Digest, &NodePolicy)> {
+        let mut policies = self
+            .artifacts()
+            .filter_map(|(hash, artifact)| match artifact {
+                Artifact::NodePolicy(policy) => Some((hash, policy)),
+                _ => None,
+            });
+        policies.next().filter(|_| policies.next().is_none())
+    }
+
     pub fn access_rule_set(&self) -> Option<(&Sha256Digest, &AccessRuleSet)> {
         self.artifacts()
             .find_map(|(hash, artifact)| match artifact {
@@ -487,6 +516,9 @@ impl NodePolicy {
         }
         if !self.addresses.mesh.is_unicast() {
             return Err(PayloadError::Address(self.node_id.clone()));
+        }
+        if self.keys.is_some() == self.enrollment_public_key.is_some() {
+            return Err(PayloadError::Keys(self.node_id.clone()));
         }
         // An empty list is written as no field at all, which the round trip already enforces
         let serve_ok = self.serve.len() <= MAX_SERVED_PORTS
@@ -692,6 +724,64 @@ pub(crate) mod tests {
         ] {
             let err = Payload::parse(&bytes(&v)).expect_err(want);
             assert!(format!("{err:?}").starts_with(want), "{err:?}");
+        }
+    }
+
+    fn keys_value() -> Value {
+        json!({
+            "mesh_public_key": crate::encoding::encode_b64(&[2u8; 32]),
+            "identity_public_key": crate::encoding::encode_b64(&[1u8; 32]),
+        })
+    }
+
+    #[test]
+    fn a_policy_has_the_nodes_keys_or_its_enrollment_key() {
+        let mut with_keys = policy_value();
+        let fields = with_keys.as_object_mut().expect("object");
+        fields.remove("enrollment_public_key");
+        fields.insert("keys".into(), keys_value());
+        let p = Payload::parse(&bytes(&payload_value(vec![with_keys.clone()]))).expect("valid");
+        let (_, policy) = p.only_node_policy().expect("policy");
+        assert_eq!(
+            policy.keys,
+            Some(NodeKeys {
+                mesh_public_key: X25519PublicKey::from_bytes([2; 32]),
+                identity_public_key: X25519PublicKey::from_bytes([1; 32]),
+            })
+        );
+
+        let mut both = policy_value();
+        both["keys"] = keys_value();
+        let mut neither = policy_value();
+        let fields = neither.as_object_mut().expect("object");
+        fields.remove("enrollment_public_key");
+        for bad in [both, neither] {
+            assert!(matches!(
+                Payload::parse(&bytes(&payload_value(vec![bad]))),
+                Err(PayloadError::Keys(_))
+            ));
+        }
+        let mut null = with_keys;
+        null["enrollment_public_key"] = Value::Null;
+        assert!(matches!(
+            Payload::parse(&bytes(&payload_value(vec![null]))),
+            Err(PayloadError::NonCanonicalFields)
+        ));
+    }
+
+    #[test]
+    fn an_enrollment_key_has_one_or_two_halves() {
+        for (len, ok) in [
+            (32, true),
+            (64, true),
+            (31, false),
+            (33, false),
+            (96, false),
+        ] {
+            let mut v = policy_value();
+            v["enrollment_public_key"] = json!(crate::encoding::encode_b64(&vec![9u8; len]));
+            let parsed = Payload::parse(&bytes(&payload_value(vec![v])));
+            assert_eq!(parsed.is_ok(), ok, "{len} bytes");
         }
     }
 

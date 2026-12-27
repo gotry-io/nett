@@ -905,14 +905,14 @@ async fn send_desired(hub: &Hub, node: &NodeId, out: &mut Outbox) -> Result<(), 
     let Some(site) = hub.site().await else {
         return Ok(());
     };
-    let Some(mesh) = site.desired.get(node) else {
+    let Some(mesh) = site.desired(node)? else {
         return Ok(());
     };
     let endpoints = serde_json::to_vec(&[&hub.url]).map_err(|e| e.to_string())?;
     let mut partitions = vec![
         Partition {
             kind: PartitionKind::Mesh as i32,
-            content: mesh.clone(),
+            content: mesh,
         },
         Partition {
             kind: PartitionKind::HubEndpoints as i32,

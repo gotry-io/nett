@@ -229,7 +229,7 @@ pub struct BackupFetch {
     #[prost(bytes = "vec", tag = "1")]
     pub have: ::prost::alloc::vec::Vec<u8>,
 }
-/// Hub → node: the encrypted backup, when the node does not hold it yet; at most 4 MiB, sent in
+/// Hub → node: the encrypted backup, when the node does not hold it yet; at most 7 MiB, sent in
 /// chunks
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Backup {

@@ -26,7 +26,8 @@ use nett_site::state::{AddressSource, Learned, LearnedIp, NodeKeys, State};
 use nett_site::updates::Updates;
 use nett_trust::admission::{AdmissionProofDoc, AdmissionProofKind, PROOF_V1};
 use nett_trust::anchors::TrustAnchors;
-use nett_trust::signing::EnrollmentKeyPair;
+use nett_trust::keys::KeyKind;
+use nett_trust::signing::{EnrollmentKeyPair, RecoveryKeyPair};
 use x25519_dalek::StaticSecret;
 
 use common::*;
@@ -59,7 +60,7 @@ fn pending(
     state: &mut State,
     expires_at: i64,
 ) -> (NodeId, EnrollmentKeyPair) {
-    let key = EnrollmentKeyPair::generate().expect("enrollment key");
+    let key = EnrollmentKeyPair::generate(state.trust_anchors.kind()).expect("enrollment key");
     let id = new_node_id().expect("id");
     state
         .add(name("box"), MachineOptions::default(), id.clone())
@@ -85,7 +86,8 @@ fn token(
         anchors: anchors(state),
         tls_fingerprint: Some(Bytes32(cert_fingerprint())),
         enroll: Some(Enroll {
-            key: Secret32::new(*key.seed()),
+            key: Secret32::new(*key.secret()),
+            post_quantum: state.trust_anchors.kind() == KeyKind::Hybrid,
             expires_at,
         }),
     }
@@ -103,7 +105,17 @@ fn refused(e: &EnrollError) -> Option<&str> {
 
 #[tokio::test]
 async fn a_new_machine_joins_through_the_hub_once() {
-    let (hub, app, owner, site, mut state, _linked_tmp) = linked("enroll", URL).await;
+    joins_once(&RecoveryKeyPair::generate().expect("key")).await;
+}
+
+/// On a site whose recovery key has not been replaced yet, as on a site with hybrid keys.
+#[tokio::test]
+async fn a_new_machine_joins_a_site_of_the_earlier_kind() {
+    joins_once(&RecoveryKeyPair::generate_earlier().expect("key")).await;
+}
+
+async fn joins_once(recovery: &RecoveryKeyPair) {
+    let (hub, app, owner, site, mut state, _linked_tmp) = linked_of("enroll", URL, recovery).await;
     let expires = nett_hub::now() + 1800;
     let (box_id, key) = pending(&site, &mut state, expires);
     assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
@@ -134,8 +146,7 @@ async fn a_new_machine_joins_through_the_hub_once() {
         .expect("mac")
         .node_id
         .clone();
-    let mac_doc: DesiredMeshDoc =
-        serde_json::from_slice(&current.desired[&mac]).expect("mac desired");
+    let mac_doc = desired(&current, &mac);
     assert_eq!(mac_doc.members.len(), 4);
     let generation = current.generation;
 
@@ -173,16 +184,12 @@ async fn a_new_machine_joins_through_the_hub_once() {
     let applied = updates.apply(&mut state).expect("recorded");
     assert_eq!(applied.joined, vec![name("box")]);
     resign(&site, &mut state);
-    assert_eq!(
-        state
-            .machine(&name("box"))
-            .expect("box")
-            .policy
-            .as_ref()
-            .map(|p| p.version),
-        Some(1),
-        "the policy signed for the token stays"
-    );
+    // The policy signed for the token stays, or with hybrid keys is signed again with the machine's
+    let policy = state.machine(&name("box")).expect("box").policy.as_ref();
+    let policy = policy.expect("signed");
+    let kept = recovery.kind() == KeyKind::Earlier;
+    assert_eq!(policy.version, if kept { 1 } else { 2 });
+    assert_eq!(policy.material.proof.is_some(), kept);
     assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
     assert!(hub.db.updates().await.expect("updates").is_empty());
     assert_eq!(hub.site().await.expect("site").state, state);
@@ -253,7 +260,7 @@ async fn expired_forged_and_borrowed_enrollments_are_refused() {
         .expect("await");
     resign(&site, &mut state);
     assert_eq!(push(&app, &owner, &site, &state).await.0, StatusCode::OK);
-    let stranger = EnrollmentKeyPair::generate().expect("key");
+    let stranger = EnrollmentKeyPair::generate(KeyKind::Hybrid).expect("key");
     let m = attempt(proof(&stranger, identity_public)).await;
     assert!(m.contains("enrollment key"), "{m}");
     let m = attempt(proof(
@@ -310,7 +317,7 @@ async fn a_machine_that_leaves_is_removed_from_every_member() {
         .expect("mac")
         .node_id
         .clone();
-    let mac_doc: DesiredMeshDoc = serde_json::from_slice(&current.desired[&mac]).expect("desired");
+    let mac_doc = desired(&current, &mac);
     assert_eq!(mac_doc.members.len(), 2, "edge-vps and mac");
     assert_eq!(mac_doc.revocations.len(), 1);
     // It can no longer connect
@@ -357,7 +364,7 @@ async fn learned_public_addresses_reach_the_other_members() {
     let vps = state.machine(&name("vps")).expect("vps").node_id.clone();
     let mac = state.machine(&name("mac")).expect("mac").node_id.clone();
     let candidates = |hub_site: &nett_hub::hub::Site| {
-        let doc: DesiredMeshDoc = serde_json::from_slice(&hub_site.desired[&mac]).expect("desired");
+        let doc = desired(hub_site, &mac);
         doc.paths
             .into_iter()
             .find(|p| p.peer == vps)

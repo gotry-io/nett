@@ -825,6 +825,7 @@ jobs:
               Scenario 35: a machine that restarts tells its peers through the Hub, and each pair agrees on a new key and is connected again within 2 seconds | hub-restart --topology crates/nett-lab/topologies/hub-restart.toml
               Relays through the Hub: the pair moves to the other relay together when theirs stops, onto the LAN, to TLS without UDP, and back (design/hub.md section 9) | hub-relay --topology crates/nett-lab/topologies/hub-relay.toml
               Several signing computers: a second computer links and signs with its own key, and removing it signs again what it signed while the mesh keeps working (ADR 0036) | signers --topology crates/nett-lab/topologies/direct.toml
+              A new recovery key: a site with keys of the earlier kind moves to hybrid ones and replaces the key again under traffic, a machine that was off follows both, and a restored Hub catches up (design/site.md section 9) | recovery-key --topology crates/nett-lab/topologies/hub-restart.toml
           - group: handshake
             title: WireGuard handshake
             scenarios: |

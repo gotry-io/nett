@@ -1,5 +1,5 @@
 //! A new machine joins via the Hub (design/hub.md section 6): signs the admission proof with the
-//! enrollment private key from the token, connects to the Hub with this machine's identity key, and
+//! enrollment key from the token, connects to the Hub with this machine's identity key, and
 //! after receiving the first desired state checks that it belongs to the site and node the token
 //! names. `sudo nett install <token>` and the lab tools both call this; writing files and
 //! installing the service are done by the caller.
@@ -11,6 +11,7 @@ use nett_mesh::config::DesiredMeshDoc;
 use nett_mesh::key::PrivateKey;
 use nett_proto::token::JoinToken;
 use nett_trust::admission::{AdmissionProofDoc, AdmissionProofKind, PROOF_V1};
+use nett_trust::keys::KeyKind;
 use nett_trust::signing::EnrollmentKeyPair;
 use x25519_dalek::StaticSecret;
 
@@ -59,7 +60,12 @@ pub async fn enroll(dir: &Path, token: &JoinToken, now: i64) -> Result<Enrolled,
         PrivateKey::load(&dir.join(nett_mesh::key::IDENTITY_KEY_FILE)).map_err(|e| invalid(&e))?;
     let mesh =
         PrivateKey::load(&dir.join(nett_mesh::key::MESH_KEY_FILE)).map_err(|e| invalid(&e))?;
-    let proof = EnrollmentKeyPair::from_seed(&secret.key.0)
+    let kind = if secret.post_quantum {
+        KeyKind::Hybrid
+    } else {
+        KeyKind::Earlier
+    };
+    let proof = EnrollmentKeyPair::from_secret(&secret.key.0, kind)
         .and_then(|key| {
             key.sign_proof(&AdmissionProofDoc {
                 v: PROOF_V1,

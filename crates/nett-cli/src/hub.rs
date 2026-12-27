@@ -29,8 +29,10 @@ use nett_site::pushed;
 use nett_site::state::State;
 use nett_site::updates::Updates;
 use nett_trust::encoding::Timestamp;
+use nett_trust::keys::KeyKind;
+use nett_trust::release::Version;
 use nett_trust::signed::SignedPayload;
-use nett_trust::signing::PayloadSigner;
+use nett_trust::signing::{EnrollmentKeyPair, PayloadSigner};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{key_values, table};
@@ -42,6 +44,8 @@ pub const INSTALL_SCRIPT: &str = "curl -fsSL https://nett.gotry.io/install.sh | 
 /// Validity period of an enrollment token (design/auth.md section 8.1).
 const ENROLL_MINUTES: i64 = 30;
 pub const ENROLL_VALIDITY_SECS: i64 = ENROLL_MINUTES * 60;
+/// Release 0.20 is the first that reads a site with hybrid keys (ADR 0040).
+const HYBRID_SINCE: u64 = 20;
 /// Upper bound for waiting for the machines to confirm after a push (design/hub.md section 3.2).
 const WAIT_APPLIED: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(300);
@@ -107,9 +111,29 @@ fn request<T: for<'de> Deserialize<'de>>(
     token: Option<&str>,
     body: Option<Vec<u8>>,
 ) -> anyhow::Result<T> {
-    let bytes = block_on(call(target, method, path, token, body))??;
+    let bytes = block_on(call(target, method, path, token, body))?.map_err(|e| {
+        let e = anyhow::Error::from(e);
+        if token.is_some() {
+            explain_refused_token(e)
+        } else {
+            e
+        }
+    })?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("the Hub's answer to {method} {path} is not valid"))
+}
+
+/// Says what to do when the Hub does not take this computer's token: it holds one for each signing
+/// key the trust anchors name (design/hub.md section 3.1).
+fn explain_refused_token(e: anyhow::Error) -> anyhow::Error {
+    if status_of(&e) != Some(401) {
+        return e;
+    }
+    e.context(
+        "the Hub does not take this computer: its signing key was removed from the site or replaced \
+         (`nett site signer key` prints the line that adds it again), or the Hub was set up anew \
+         (`nett site link`)",
+    )
 }
 
 pub(crate) fn rules_text(state: &State) -> String {
@@ -150,7 +174,18 @@ pub fn link(dir: &Path, code: &str) -> anyhow::Result<()> {
         secret: code.secret,
         trust_anchors: Some(serde_json::to_value(&state.trust_anchors)?),
     })?;
-    let reply: LinkResponse = request(&target, "POST", LINK_PATH, None, Some(body))?;
+    let reply: LinkResponse =
+        request(&target, "POST", LINK_PATH, None, Some(body)).map_err(|e| {
+            // A Hub before 0.20 reads no hybrid key; the code is still good, since it was not used
+            if status_of(&e) == Some(400) && state.trust_anchors.kind() == KeyKind::Hybrid {
+                e.context(
+                "the Hub does not take this site's trust anchors; a site with post-quantum keys \
+                 needs nett-hub 0.20 or later",
+            )
+            } else {
+                e
+            }
+        })?;
     let hub = SiteHub {
         url: code.url,
         hub_key: code.hub_key,
@@ -190,7 +225,9 @@ pub fn link(dir: &Path, code: &str) -> anyhow::Result<()> {
 
 /// `nett site link` on another signing computer (design/hub.md section 3.1): proves itself with
 /// the secret, fetches the site, and keeps it only when its trust anchor list has the fingerprint
-/// the code names, holds this computer's key, and a key in it signed the site state.
+/// the code names, holds this computer's key, and a key in it signed the site state. A computer that
+/// signed this site before the recovery key was replaced has a copy of it, which the site takes the
+/// place of when it follows from the copy.
 fn link_signer(dir: &Path, code: LinkCode) -> anyhow::Result<()> {
     let site = SiteDir::open_for_signer(dir)?;
     let key = site.signer_key()?.with_context(|| {
@@ -200,7 +237,12 @@ fn link_signer(dir: &Path, code: LinkCode) -> anyhow::Result<()> {
             dir.display()
         )
     })?;
-    if dir.join(nett_site::dir::STATE_FILE).exists() {
+    let copy = dir
+        .join(nett_site::dir::STATE_FILE)
+        .exists()
+        .then(|| anyhow::Ok((site.load()?.trust_anchors, site.copy_revision()?)))
+        .transpose()?;
+    if copy.is_some() && SiteHub::load(dir)?.is_none_or(|hub| hub.url != code.url) {
         bail!(
             "{} already holds a site; link another signing computer from an empty site directory \
              (--dir)",
@@ -241,7 +283,27 @@ fn link_signer(dir: &Path, code: LinkCode) -> anyhow::Result<()> {
     let me = nett_site::signers::find_by_key(anchors, &key.public_key())
         .context("the site's trust anchors do not name this computer's key")?;
     let name = me.name.clone();
+    if let Some((held, revision)) = copy {
+        pushed::follows(&held, &verified.state)
+            .and_then(|()| {
+                (verified.revision >= revision)
+                    .then_some(())
+                    .ok_or_else(|| {
+                        nett_site::SiteError::invalid(format!(
+                            "its revision {} is before {revision}, the one here",
+                            verified.revision
+                        ))
+                    })
+            })
+            .with_context(|| {
+                format!(
+                    "the Hub's site is not a later one of the site in {}",
+                    dir.display()
+                )
+            })?;
+    }
     site.save_copy(text.as_bytes(), Some(&signature))?;
+    site.settle_keys(anchors)?;
     hub.save(dir)?;
     outln!(
         "Linked to {} as signing computer {name}. The site has {} machines, {}.",
@@ -411,29 +473,70 @@ pub(crate) fn fetch_status(hub: &SiteHub) -> anyhow::Result<StatusResponse> {
 /// Refuses when the Hub runs a release that cannot read a site with a post-quantum backup key, as
 /// those before 0.19 cannot (ADR 0040); `remedy` says what to do then.
 pub fn require_backup_kind(hub: &SiteHub, remedy: &str) -> anyhow::Result<()> {
-    use nett_trust::release::Version;
-    const SINCE: Version = Version {
-        major: 0,
-        minor: 19,
-        patch: 0,
-    };
     let running = fetch_status(hub)
         .context("reading the Hub's version; a change needs the Hub")?
         .hub_version;
-    // A build of the sources before that release carries the version before it
-    let needed = SINCE.min(env!("CARGO_PKG_VERSION").parse()?);
     ensure!(
-        running.parse::<Version>().is_ok_and(|v| v >= needed),
+        runs(&running, 19)?,
         "the Hub runs nett-hub {running}, which cannot read a site with a post-quantum backup key; \
          {remedy}"
     );
     Ok(())
 }
 
+/// Whether `running` is a release 0.`minor` or later, the first that reads what this command is about
+/// to make.
+fn runs(running: &str, minor: u64) -> anyhow::Result<bool> {
+    let since = Version {
+        major: 0,
+        minor,
+        patch: 0,
+    };
+    // A build of the sources before that release carries the version before it
+    let needed = since.min(env!("CARGO_PKG_VERSION").parse()?);
+    Ok(running.parse::<Version>().is_ok_and(|v| v >= needed))
+}
+
+/// Refuses while the Hub or a member runs a release that cannot read a site with hybrid keys, as
+/// those before 0.20 cannot, or while a member's release is not known (design/site.md section 3.2):
+/// such a machine would keep the configuration it has, and take no change after this one.
+pub fn require_hybrid(hub: &SiteHub, state: &State) -> anyhow::Result<()> {
+    let status = fetch_status(hub).context("reading which releases run; a change needs the Hub")?;
+    let older = cannot_read_hybrid(&status, state)?;
+    ensure!(
+        older.is_empty(),
+        "the new recovery key needs nett 0.20 or later on the Hub and on every machine:\n  {}\n\
+         `nett site upgrade` upgrades them, and `nett site remove` removes a machine that is gone. \
+         Nothing was changed",
+        older.join("\n  ")
+    );
+    Ok(())
+}
+
+/// What the Hub and the members that cannot read a site with hybrid keys run, a line each.
+fn cannot_read_hybrid(status: &StatusResponse, state: &State) -> anyhow::Result<Vec<String>> {
+    let mut older = Vec::new();
+    if !runs(&status.hub_version, HYBRID_SINCE)? {
+        older.push(format!("the Hub runs {}", status.hub_version));
+    }
+    for (name, _) in state.machines.iter().filter(|(_, m)| m.keys.is_some()) {
+        let reported = status
+            .machines
+            .iter()
+            .find(|m| m.name == name.as_str())
+            .and_then(|m| m.nett_version.as_deref());
+        match reported {
+            None => older.push(format!("{name} has never connected to the Hub")),
+            Some(v) if !runs(v, HYBRID_SINCE)? => older.push(format!("{name} runs {v}")),
+            Some(_) => {}
+        }
+    }
+    Ok(older)
+}
+
 /// The release the Hub holds, when the Hub or a machine runs an older one, and the command that
 /// approves it (design/hub.md section 3.4).
 fn available(reply: &StatusResponse) -> Option<String> {
-    use nett_trust::release::Version;
     let release: Version = reply.release.as_deref()?.parse().ok()?;
     let older = |v: &str| v.parse::<Version>().is_ok_and(|v| v < release);
     let hub = older(&reply.hub_version);
@@ -545,7 +648,6 @@ impl UpgradePlan {
 /// The release the Hub holds and the versions it knows (design/release.md section 7).
 /// `unchecked` says why it may not be the latest.
 pub fn upgrade_plan(hub: &SiteHub, unchecked: Option<&str>) -> anyhow::Result<UpgradePlan> {
-    use nett_trust::release::Version;
     let status = fetch_status(hub).context("reading the release the Hub holds")?;
     let hub_version = status.hub_version.parse::<Version>().ok();
     let release: Version = status
@@ -695,13 +797,13 @@ pub fn join_token(hub: &SiteHub, state: &State, name: &NodeName) -> anyhow::Resu
     machine_token(hub, state, &m.node_id, None)
 }
 
-/// Enrollment token for a new machine (design/hub.md section 6): adds the enrollment private key
+/// Enrollment token for a new machine (design/hub.md section 6): adds the enrollment secret
 /// and an expiry time, valid for 30 minutes, usable once.
 pub fn enrollment_token(
     hub: &SiteHub,
     state: &State,
     name: &NodeName,
-    seed: &[u8; 32],
+    key: &EnrollmentKeyPair,
 ) -> anyhow::Result<String> {
     let m = state.machine(name)?;
     let pending = m
@@ -709,7 +811,8 @@ pub fn enrollment_token(
         .as_ref()
         .with_context(|| format!("{name} is not waiting to join"))?;
     let enroll = Enroll {
-        key: Secret32::new(*seed),
+        key: Secret32::new(*key.secret()),
+        post_quantum: key.public_key().kind() == KeyKind::Hybrid,
         expires_at: pending.expires_at,
     };
     machine_token(hub, state, &m.node_id, Some(enroll))
@@ -1705,6 +1808,72 @@ mod tests {
         );
     }
 
+    /// A site gets hybrid keys once the Hub and every member run a release that reads them; a machine
+    /// waiting to join has none yet (design/site.md section 3.2).
+    #[test]
+    fn hybrid_keys_wait_for_every_member() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let dir = tmp.path().join("site");
+        SiteDir::init(&dir, "https://nett.invalid").expect("init");
+        let mut state = SiteDir::open(&dir).expect("open").load().expect("load");
+        for (n, key) in [
+            ("mac", Some(1)),
+            ("nas", Some(2)),
+            ("vps", Some(3)),
+            ("box", None),
+        ] {
+            let public = nett_trust::keys::X25519PublicKey::from_bytes;
+            let options = nett_site::ops::MachineOptions {
+                keys: key.map(|k| nett_site::state::NodeKeys {
+                    mesh: public([k; 32]),
+                    identity: public([k + 100; 32]),
+                }),
+                ..Default::default()
+            };
+            let id = nett_site::dir::new_node_id().expect("id");
+            state
+                .add(n.parse().expect("name"), options, id)
+                .expect("add");
+        }
+        let status = |hub: &str, machines: [Option<&str>; 3]| StatusResponse {
+            hub_version: hub.into(),
+            hub_upgrade: None,
+            release: None,
+            url: "https://hub.example.com".into(),
+            generation: 1,
+            machines: ["mac", "nas", "vps"]
+                .into_iter()
+                .zip(machines)
+                .map(|(name, version)| {
+                    serde_json::from_value(serde_json::json!({
+                        "name": name, "node_id": "", "address": "", "online": true,
+                        "nett_version": version,
+                    }))
+                    .expect("machine")
+                })
+                .collect(),
+            backup: None,
+        };
+        // This build carries the version before 0.20 until that release
+        let current = env!("CARGO_PKG_VERSION");
+        let asked = |s: &StatusResponse| cannot_read_hybrid(s, &state).expect("read");
+        assert!(
+            asked(&status(
+                current,
+                [Some(current), Some("1.0.0"), Some(current)]
+            ))
+            .is_empty()
+        );
+        assert_eq!(
+            asked(&status("0.18.2", [Some("0.19.2"), None, Some(current)])),
+            [
+                "the Hub runs 0.18.2",
+                "mac runs 0.19.2",
+                "nas has never connected to the Hub"
+            ]
+        );
+    }
+
     /// What the Hub holds decides what happens to this computer's copy: a site ahead of the copy
     /// replaces it, a Hub restored from a backup keeps it and is told what it lacks, and a Hub that
     /// went back by itself is an error (design/hub.md sections 4 and 8.2).
@@ -1714,7 +1883,9 @@ mod tests {
         let dir = tmp.path().join("site");
         SiteDir::init(&dir, "https://nett.invalid").expect("init");
         let site = SiteDir::open(&dir).expect("open");
-        let key = site.recovery().expect("recovery");
+        let key = site
+            .key(&site.load().expect("load").trust_anchors)
+            .expect("key");
         let signed = |revision: u64| {
             let mut state = site.load().expect("load");
             state.next_rule = u32::try_from(revision).expect("small");
@@ -1839,6 +2010,27 @@ mod tests {
         let (result, _) = checked(vec![answered(409)], 100);
         let error = format!("{:#}", result.expect_err("refused"));
         assert!(error.contains("Upgrades are off"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_token_says_how_to_come_back() {
+        let answered = |status| {
+            explain_refused_token(
+                HttpError::Status {
+                    url: "https://hub.example.com".into(),
+                    status,
+                    title: "Unauthorized".into(),
+                    detail: String::new(),
+                }
+                .into(),
+            )
+        };
+        let refused = answered(401);
+        assert!(format!("{refused:#}").contains("nett site signer key"));
+        // Callers still see what the Hub answered
+        assert_eq!(status_of(&refused), Some(401));
+        assert!(hub_failed(&refused));
+        assert!(!format!("{:#}", answered(503)).contains("signer key"));
     }
 
     #[test]

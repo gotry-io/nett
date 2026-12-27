@@ -216,7 +216,7 @@ async fn a_link_request_that_does_not_arrive_is_given_up() {
 #[tokio::test]
 async fn a_site_request_without_the_token_is_refused_before_its_body_is_read() {
     let (_hub, app, token, site, state, _linked_tmp) = linked("token-first", URL).await;
-    let recovery = site.recovery().expect("recovery");
+    let recovery = recovery(&site, &state);
     let read = Arc::new(AtomicBool::new(false));
     // The site, in a body that notes when the Hub asks for it
     let body = || {
@@ -451,8 +451,8 @@ async fn forged_or_older_artifacts_are_refused_whole() {
 
     // Another site's trust anchor
     let (_other_tmp, other) = temp_dir("forged-other");
-    let (_, foreign) = common::site(&other);
-    let (status, body) = push(&app, &token, &site, &foreign).await;
+    let (other_site, foreign) = common::site(&other);
+    let (status, body) = push(&app, &token, &other_site, &foreign).await;
     assert_eq!(status, StatusCode::CONFLICT, "other trust anchors");
     assert!(String::from_utf8_lossy(&body).contains("trust anchors"));
 }
@@ -521,8 +521,7 @@ async fn device_credentials_are_verified_and_revocations_kept() {
     let current = hub.site().await.expect("site");
     for machine in ["edge-vps", "mac"] {
         let node = &state.machine(&name(machine)).expect("machine").node_id;
-        let doc: nett_mesh::config::DesiredMeshDoc =
-            serde_json::from_slice(&current.desired[node]).expect("desired");
+        let doc: nett_mesh::config::DesiredMeshDoc = desired(&current, node);
         let composed = nett_site::compose::desired(&state, &name(machine))
             .expect("composed")
             .expect("signed");

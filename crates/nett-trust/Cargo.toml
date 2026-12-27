@@ -29,6 +29,6 @@ zeroize.workspace = true
 
 [features]
 # Generating signatures: the signing tool, enrollment on new machines, lab tools and tests
-signing = ["dep:zeroize"]
+signing = ["dep:zeroize", "slh-dsa/zeroize"]
 # Sealing and opening the Hub's backups (design/hub.md section 8.2)
 backup = ["dep:x25519-dalek", "dep:zeroize"]

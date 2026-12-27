@@ -6,17 +6,17 @@
 //! a narrowed permission.
 
 use nett_core::id::NodeId;
-use nett_core::id::SignerId;
 use nett_core::prefix::IpPrefix;
 use nett_trust::admission::{AdmissionMaterial, AdmissionProofDoc, AdmissionProofKind};
+use nett_trust::anchors::TrustAnchors;
 use nett_trust::encoding::Timestamp;
-use nett_trust::keys::Ed25519PublicKey;
+use nett_trust::keys::{EnrollmentPublicKey, KeyKind};
 use nett_trust::payload::{
     AccessRule, AccessRuleSet, AdvertisedRoutes, Artifact, DeviceCredential, EdgeSources,
-    MeshAddresses, Module, NodeAddresses, NodePolicy, Payload, PayloadDoc, Role, RuleAction,
-    ServedPort,
+    MeshAddresses, Module, NodeAddresses, NodeKeys, NodePolicy, Payload, PayloadDoc, Role,
+    RuleAction, ServedPort,
 };
-use nett_trust::signed::{SignedPayload, Signer};
+use nett_trust::signed::SignedPayload;
 use nett_trust::signing::{EnrollmentKeyPair, PayloadSigner};
 use serde::Serialize;
 
@@ -34,7 +34,7 @@ pub const RESIGN_BEFORE_SECS: i64 = 7 * 24 * 3600;
 /// public key.
 #[derive(Serialize)]
 struct PendingInput {
-    enrollment_key: Ed25519PublicKey,
+    enrollment_key: EnrollmentPublicKey,
     roles: Vec<Role>,
     edge_sources: Option<EdgeSources>,
     mesh: MeshAddresses,
@@ -56,17 +56,18 @@ pub fn sign(
     sign_with(state, key, now, force, Some(RESIGN_BEFORE_SECS), &|_| false)
 }
 
-/// Signs again, with `key` and a higher version, every artifact the signer `removed` signed, as
-/// removing it from the trust anchors needs (design/auth.md section 11.2), together with what a
-/// modifying command signs.
+/// Signs again, with `key` and a higher version, every artifact that no key in the site's trust
+/// anchors signed, as a new list without a signer or with another recovery key needs
+/// (design/auth.md section 11.2), together with what a modifying command signs.
 pub fn sign_again(
     state: &mut State,
     key: &(impl PayloadSigner + ?Sized),
     now: Timestamp,
-    removed: &SignerId,
 ) -> Result<(), SiteError> {
-    let by_removed = |s: &SignedPayload| s.named_signer() == Signer::SigningKey(removed.clone());
-    sign_with(state, key, now, &[], Some(RESIGN_BEFORE_SECS), &by_removed)
+    let anchors = TrustAnchors::from_doc(&state.trust_anchors)
+        .map_err(|e| SiteError::invalid(format!("the site's trust anchors: {e}")))?;
+    let no_longer = |s: &SignedPayload| s.verify(&anchors).is_err();
+    sign_with(state, key, now, &[], Some(RESIGN_BEFORE_SECS), &no_longer)
 }
 
 /// Signs only the artifacts in the site that changed: what recording the Hub's events needs
@@ -98,11 +99,15 @@ fn sign_with(
         ));
     }
     let expires_at = Timestamp::from_unix_seconds(now.unix_seconds() + PAYLOAD_VALIDITY_SECS);
+    let kind = state.trust_anchors.kind();
     for m in state.machines.values_mut() {
         if let Some(input) = policy_input(m) {
             let hash = hash_of(&input)?;
             let keep = m.policy.as_ref().is_some_and(|p| {
                 p.input == hash
+                    // A machine that joined through the Hub brought a proof: with hybrid keys its
+                    // policy is signed again to hold the keys itself, and is all the others need
+                    && (kind == KeyKind::Earlier || p.material.proof.is_none())
                     && !force.contains(&m.node_id)
                     && !renew_within.is_some_and(|within| expiring(&p.material, now, within))
                     && !again(&p.material.policy)
@@ -112,7 +117,7 @@ fn sign_with(
                 m.policy = Some(SignedPolicy {
                     version,
                     input: hash,
-                    material: sign_node(key, &m.node_id, version, input, expires_at)?,
+                    material: sign_node(key, kind, &m.node_id, version, input, expires_at)?,
                 });
             }
         } else if let Some(e) = &m.enrollment {
@@ -146,7 +151,8 @@ fn sign_with(
                         input.mesh,
                         input.edge,
                         input.serve,
-                        input.enrollment_key,
+                        None,
+                        Some(input.enrollment_key),
                         expires_at,
                     )?)
                     .map_err(SiteError::sign)?;
@@ -248,7 +254,8 @@ fn node_policy_payload(
     mesh: MeshAddresses,
     edge: Option<MeshAddresses>,
     serve: Vec<ServedPort>,
-    enrollment_public_key: Ed25519PublicKey,
+    keys: Option<NodeKeys>,
+    enrollment_public_key: Option<EnrollmentPublicKey>,
     expires_at: Timestamp,
 ) -> Result<Vec<u8>, SiteError> {
     PayloadDoc::EnrollmentPolicy {
@@ -261,6 +268,7 @@ fn node_policy_payload(
             edge: edge_sources,
             addresses: NodeAddresses { mesh, edge },
             serve,
+            keys,
             enrollment_public_key,
         })],
         expires_at,
@@ -269,16 +277,25 @@ fn node_policy_payload(
     .map_err(SiteError::sign)
 }
 
-/// Signs the node policy with `key` and the admission proof with an enrollment key used only once
-/// (design/local-signing.md section 3).
+/// Signs the node policy of a machine whose keys the site has. With hybrid keys the policy holds them
+/// (ADR 0040); with keys of the earlier kind, which machines of any release read, an enrollment key
+/// used only once signs an admission proof of them (design/local-signing.md section 3).
 fn sign_node(
     key: &(impl PayloadSigner + ?Sized),
+    kind: KeyKind,
     node_id: &NodeId,
     version: u64,
     input: PolicyInput,
     expires_at: Timestamp,
 ) -> Result<AdmissionMaterial, SiteError> {
-    let enrollment = EnrollmentKeyPair::generate().map_err(SiteError::sign)?;
+    let keys = NodeKeys {
+        mesh_public_key: input.mesh_key,
+        identity_public_key: input.identity_key,
+    };
+    let enrollment = match kind {
+        KeyKind::Earlier => Some(EnrollmentKeyPair::generate(kind).map_err(SiteError::sign)?),
+        KeyKind::Hybrid => None,
+    };
     let payload = node_policy_payload(
         node_id,
         version,
@@ -287,19 +304,23 @@ fn sign_node(
         input.mesh,
         input.edge,
         input.serve,
-        enrollment.public_key(),
+        enrollment.is_none().then_some(keys),
+        enrollment.as_ref().map(EnrollmentKeyPair::public_key),
         expires_at,
     )?;
     Ok(AdmissionMaterial {
         policy: key.sign_payload(payload).map_err(SiteError::sign)?,
         proof: enrollment
-            .sign_proof(&AdmissionProofDoc {
-                v: 1,
-                kind: AdmissionProofKind::AdmissionProof,
-                node_id: node_id.clone(),
-                identity_public_key: input.identity_key,
-                mesh_public_key: input.mesh_key,
+            .map(|enrollment| {
+                enrollment.sign_proof(&AdmissionProofDoc {
+                    v: 1,
+                    kind: AdmissionProofKind::AdmissionProof,
+                    node_id: node_id.clone(),
+                    identity_public_key: keys.identity_public_key,
+                    mesh_public_key: keys.mesh_public_key,
+                })
             })
+            .transpose()
             .map_err(SiteError::sign)?,
     })
 }

@@ -9,8 +9,8 @@ use serde::Serialize;
 
 use crate::SiteError;
 
-/// Inputs that generate the node policy and admission proof; when their hash is unchanged, the
-/// existing signature is reused.
+/// Inputs that generate the node policy, and the admission proof beside it when it has one; when
+/// their hash is unchanged, the existing signature is reused.
 #[derive(Serialize)]
 pub(super) struct PolicyInput {
     pub(super) mesh_key: X25519PublicKey,

@@ -619,14 +619,14 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 ## 13. The user's key signs what the user was shown
 
-**Holds**: a new version of an artifact that no change calls for is signed only by a modifying command, which lists what it signs and asks first (site.md section 7). A step that asks nothing signs only what it has to: the artifacts changed by what it records, which is narrowing (hub.md section 4).
+**Holds**: a new version of an artifact that no change calls for is signed only by a modifying command, which lists what it signs and asks first (site.md section 7). A step that asks nothing signs only what it has to: the artifacts changed by what it records, which is narrowing, or the keys of a machine that joined with a token the user signed (hub.md section 4).
 
 **Breaks when** a step that asks nothing calls the signing a modifying command uses, and so signs everything that command would: a command that only shows the site signs every node policy close to expiry again and pushes a new generation to every machine; when a modifying command signs an artifact the listing has no line for (the node policy of a machine waiting to join, signed again close to expiry).
 
 **Where it holds**
 
 - A modifying command signs the artifacts its change touches and a new version of each member's node policy less than 7 days from expiry, lists them and asks before it saves or pushes; the node policy of a machine waiting to join is signed only when it changes (site.md section 7);
-- The fetch from the Hub that starts every `nett site` command signs only the artifacts its recording changed: the access rule set, when a machine that left took rules with it (hub.md section 4).
+- The fetch from the Hub that starts every `nett site` command signs only the artifacts its recording changed: the access rule set, when a machine that left took rules with it, and with hybrid keys the node policy of a machine that joined, which then holds the keys its proof showed (hub.md section 4).
 
 **Guards**
 
@@ -634,6 +634,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-site:every_policy_signed_again_before_it_expires_is_listed`
 - `nett-site:a_policy_without_served_ports_keeps_its_stored_input_digest`
 - `nett-site:a_recorded_enrollment_makes_the_machine_a_member_without_signing_again`
+- `nett-site:recording_an_enrollment_signs_the_machines_keys_and_nothing_else`
 
 **Not yet guarded**: the line of a kind of signed artifact added later. The listing compares each kind it knows, and each kind signed today has its line; a new kind needs one, with a test like the one above that the site is otherwise as it was.
 
@@ -660,7 +661,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: what a program's bounds let it hold at once (connections, sockets) is sized from the use it serves and fits in the limits the system and the service manager give its process, and a limit the program may raise itself is raised before the bound is needed rather than inherited from a default sized for other programs. At a full bound, a connection nett carries for another program waits for a place instead of being refused (hard rule 14).
 
-**Breaks when** a bound is sized on its own, or fails what arrives beyond it. launchd starts a service with 256 open files, fewer than the connections of the served ports need at two descriptors each: a daemon that keeps that limit runs out well below its bound and resets each connection beyond that unread, as when a web page loads a hundred files at once. A bound that closes each connection beyond it fails the same way at a busier moment: the reverse proxy in front of the port answers the request with an error, where waiting only makes the page load more slowly. A queue in front of the bound that is shorter than it loses what the bound would hold: in a burst longer than the queue, such as the 128 of the standard library, some connections are open on the member and absent on the gateway until the member sends again or closes them.
+**Breaks when** a bound is sized on its own, or fails what arrives beyond it. launchd starts a service with 256 open files, fewer than the connections of the served ports need at two descriptors each: a daemon that keeps that limit runs out well below its bound and resets each connection beyond that unread, as when a web page loads a hundred files at once. A bound in bytes is sized for what it held when it was set, and what goes in grows: with signatures of 11 KB, a Hub backup limited to 4 MiB would have stopped at about 130 signed artifacts. A bound that closes each connection beyond it fails the same way at a busier moment: the reverse proxy in front of the port answers the request with an error, where waiting only makes the page load more slowly. A queue in front of the bound that is shorter than it loses what the bound would hold: in a burst longer than the queue, such as the 128 of the standard library, some connections are open on the member and absent on the gateway until the member sends again or closes them.
 
 **Where it holds**
 
@@ -668,6 +669,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Served ports forward 1024 connections at once, and one beyond waits until another closes; the relay's public entry and the Hub refuse a connection over their bound at once, since their clients are nett's own programs, which retry (architecture.md section 13.2).
 - A smart gateway without nftables forwards 1024 connections at once, within the same bound as served ports, and drops the first packet of one beyond, so the member's TCP sends it again until a place frees (mesh.md section 10.2).
 - nett asks for a listen queue as long as the bound for a served port and for the forwarding port, so a burst of handshakes the bound lets through waits in it, up to the system's own cap (4096 by default on Linux, 128 on macOS); behind a shorter queue the system answers the burst with SYN cookies and drops a final ACK that finds the queue full, and the client stays connected to nothing until it sends again (architecture.md section 13.2).
+- A bound on what holds signed artifacts is sized for hybrid signatures, 11 KB each: the desired state and the trust store hold 256 members, and a Hub backup, which holds the site twice, 100 members and 50 devices (mesh.md section 17, hub.md section 8.2).
 - A set of access rules goes to nftables as one transaction whatever its size: the send buffer grows to hold it, and only its last change asks for an acknowledgement, so that the kernel's answers fit in the receive buffer. A refusal of any part, or of the whole when it is committed, is an error, and new connections stay refused (mesh.md section 12).
 
 **Guards**
@@ -680,6 +682,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
 - `nett-mesh:a_full_table_makes_new_connections_wait`
 - `nett-mesh:the_listen_queue_holds_as_many_handshakes_as_the_bound`
+- `nett-site:a_site_with_hybrid_signatures_fits_its_bounds`
 - `nett-mesh:a_batch_holds_only_when_nothing_in_it_was_refused`
 - `lab:access` (a machine whose access rules become 3840 filter rules, close to the most it takes)
 - `lab:gateway-forwarding` (1100 connections at once through the gateway, each forwarded)
@@ -697,6 +700,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A backup key of the earlier kind stays in use, and what was sealed to it opens, until `nett site backup-key` replaces it. The new kind reaches only a Hub that knows it (hub.md section 8.2);
 - A field an earlier release does not know goes beside what it reads: the SLH-DSA signature in a `ProgramPart` of its own, and beside the program on the website rather than in the release manifest, which refuses unknown fields (release.md section 7);
 - The records of an upgrade written by another version are read, by the program that takes over and by the one that takes back (release.md section 7);
+- A site keeps keys of the earlier kind, and every program reads both kinds, until `nett site recovery-key` replaces them. The new kind reaches only a Hub and machines that know it: the command asks the Hub which release each one runs, and changes nothing while one is older or has never connected (site.md section 3.2). A token for a site with earlier keys has the form earlier releases read;
 - What machines ask each other anew is a message of its own, which an earlier release ignores, and the asker goes on without the answer (mesh.md section 7.2);
 - What the command line asks a Hub anew is a request of its own, which a Hub on an earlier release answers with 404, and the command goes on with what that Hub holds (release.md section 7).
 
@@ -704,6 +708,11 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - `nett-site:a_site_of_an_earlier_release_is_read_and_written_back_the_same` (a file 0.18.0 wrote)
 - `nett-trust:a_backup_of_an_earlier_release_still_opens` (a backup 0.18.0 sealed)
+- `nett-trust:a_hybrid_site_of_0_20_is_still_read` (key files, a handover, a token's secret and admission material 0.20.0 made)
+- `nett-cli:hybrid_keys_wait_for_every_member`
+- `nett-proto:the_enrollment_key_round_trips_and_stays_out_of_debug_output`
+- `nett-hub:a_new_machine_joins_a_site_of_the_earlier_kind`
+- `lab:recovery-key`
 - `nett-trust:the_public_key_round_trips_in_the_site_state`
 - `nett-hub:replacing_the_backup_key_changes_what_opens_the_next_backup`
 - `nett-node:files_written_by_another_version_are_read`

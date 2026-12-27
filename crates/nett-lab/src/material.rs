@@ -20,15 +20,13 @@ use nett_mesh::config::{
     PathDoc, ProbeToken, Reachability, RelayDoc, RelayMemberDoc,
 };
 use nett_site::state::DEFAULT_RELAY_PROXIED_PORT;
-use nett_trust::admission::{
-    AdmissionMaterial, AdmissionProof, AdmissionProofDoc, AdmissionProofKind,
-};
+use nett_trust::admission::{AdmissionMaterial, AdmissionProofDoc, AdmissionProofKind};
 use nett_trust::anchors::TrustAnchorsDoc;
 use nett_trust::encoding::Timestamp;
-use nett_trust::keys::X25519PublicKey;
+use nett_trust::keys::{KeyKind, X25519PublicKey};
 use nett_trust::payload::{
     AccessRule, AccessRuleSet, AdvertisedRoutes, Artifact, EdgeSources, MeshAddresses, Module,
-    NodeAddresses, NodePolicy, PayloadDoc, Role, RuleAction, ServedPort,
+    NodeAddresses, NodeKeys, NodePolicy, PayloadDoc, Role, RuleAction, ServedPort,
 };
 use nett_trust::revocation::Revocation;
 use nett_trust::signed::SignedPayload;
@@ -111,9 +109,8 @@ pub struct LabNode {
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Negative {
     pub case: String,
-    /// The node expected to be rejected; empty when the format is so broken that the node ID cannot
-    /// be read.
-    pub node_id: Option<NodeId>,
+    /// The node expected to be rejected.
+    pub node_id: NodeId,
 }
 
 pub struct Generated {
@@ -197,13 +194,18 @@ struct Signer<'a> {
     recovery: &'a RecoveryKeyPair,
 }
 
+/// Where a member's public keys are (design/auth.md section 10.5).
+#[derive(Clone, Copy)]
+enum Keys<'a> {
+    /// In its node policy, as the site signs them.
+    InPolicy(X25519PublicKey),
+    /// In an admission proof the enrollment key in the node policy signs, as when a machine has
+    /// joined through the Hub.
+    InProof(X25519PublicKey, &'a EnrollmentKeyPair),
+}
+
 impl Signer<'_> {
-    fn material(
-        &self,
-        policy: &NodePolicy,
-        enrollment: &EnrollmentKeyPair,
-        mesh_key: X25519PublicKey,
-    ) -> anyhow::Result<AdmissionMaterial> {
+    fn material(&self, policy: &NodePolicy, keys: Keys<'_>) -> anyhow::Result<AdmissionMaterial> {
         let payload = PayloadDoc::EnrollmentPolicy {
             v: 1,
             artifacts: vec![Artifact::NodePolicy(policy.clone())],
@@ -212,17 +214,21 @@ impl Signer<'_> {
             expires_at: Timestamp::from_unix_seconds(0),
         }
         .to_canonical()?;
+        let proof = match keys {
+            Keys::InPolicy(_) => None,
+            Keys::InProof(mesh_key, enrollment) => {
+                Some(enrollment.sign_proof(&AdmissionProofDoc {
+                    v: 1,
+                    kind: AdmissionProofKind::AdmissionProof,
+                    node_id: policy.node_id.clone(),
+                    identity_public_key: mesh_key,
+                    mesh_public_key: mesh_key,
+                })?)
+            }
+        };
         Ok(AdmissionMaterial {
             policy: self.recovery.sign(payload)?,
-            proof: enrollment.sign_proof(&AdmissionProofDoc {
-                v: 1,
-                kind: AdmissionProofKind::AdmissionProof,
-                node_id: policy.node_id.clone(),
-                // There is no nett-node in lab runs; the identity public key only needs to be a
-                // valid X25519 public key
-                identity_public_key: mesh_key,
-                mesh_public_key: mesh_key,
-            })?,
+            proof,
         })
     }
 
@@ -307,7 +313,7 @@ fn policy(
     roles: &[String],
     edge: Option<(MeshAddresses, &[IpPrefix])>,
     serve: &[u16],
-    enrollment: &EnrollmentKeyPair,
+    keys: Keys<'_>,
 ) -> NodePolicy {
     let mut serve: Vec<ServedPort> = serve.iter().copied().map(ServedPort::tcp).collect();
     serve.sort_unstable();
@@ -336,7 +342,19 @@ fn policy(
             edge: edge.map(|(a, _)| a),
         },
         serve,
-        enrollment_public_key: enrollment.public_key(),
+        keys: match keys {
+            // There is no nett-node in lab runs; the identity public key only needs to be a valid
+            // X25519 public key
+            Keys::InPolicy(mesh_key) => Some(NodeKeys {
+                mesh_public_key: mesh_key,
+                identity_public_key: mesh_key,
+            }),
+            Keys::InProof(..) => None,
+        },
+        enrollment_public_key: match keys {
+            Keys::InPolicy(_) => None,
+            Keys::InProof(_, enrollment) => Some(enrollment.public_key()),
+        },
     }
 }
 
@@ -348,7 +366,10 @@ pub fn generate(
 ) -> anyhow::Result<Generated> {
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let recovery = RecoveryKeyPair::generate()?;
-    write_private(&out.join("recovery.pk8"), recovery.pkcs8())?;
+    write_private(
+        &out.join(nett_site::dir::RECOVERY_FILE),
+        &recovery.to_file(),
+    )?;
     let signer = Signer {
         recovery: &recovery,
     };
@@ -373,7 +394,6 @@ pub fn generate(
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let (private, public) = wireguard_keypair()?;
         write_private(&dir.join(nett_mesh::key::MESH_KEY_FILE), private.as_bytes())?;
-        let enrollment = EnrollmentKeyPair::generate()?;
         let addresses = mesh_addresses(topo, index)?;
         let edge = node
             .edge
@@ -401,9 +421,12 @@ pub fn generate(
             &roles,
             edge_policy,
             &node.serve,
-            &enrollment,
+            Keys::InPolicy(public),
         );
-        materials.insert(node.name.clone(), signer.material(&p, &enrollment, public)?);
+        materials.insert(
+            node.name.clone(),
+            signer.material(&p, Keys::InPolicy(public))?,
+        );
         if negatives && i == 1 {
             let older = policy(
                 node_id.clone(),
@@ -412,9 +435,9 @@ pub fn generate(
                 &roles,
                 edge_policy,
                 &node.serve,
-                &enrollment,
+                Keys::InPolicy(public),
             );
-            lower_version_of_second = Some(signer.material(&older, &enrollment, public)?);
+            lower_version_of_second = Some(signer.material(&older, Keys::InPolicy(public))?);
         }
         // Only dial-only members use the TLS transport (design/mesh.md section 5.3)
         let tls = node.reachability == nett_mesh::config::Reachability::DialOnly
@@ -445,7 +468,7 @@ pub fn generate(
         let (members, revocations, mut list) = negative_examples(topo, &signer)?;
         list.push(Negative {
             case: "lower-version".into(),
-            node_id: Some(nodes[1].node_id.clone()),
+            node_id: nodes[1].node_id.clone(),
         });
         let mut members = members;
         members.extend(lower_version_of_second.clone());
@@ -682,7 +705,7 @@ pub fn generate(
             // A member is a peer only with a connection: each negative gets one, so only admission
             // verification keeps it off the data plane. Its address is unused
             // (documentation-reserved, outside the lab's networks)
-            for id in negative_list.iter().filter_map(|n| n.node_id.clone()) {
+            for id in negative_list.iter().map(|n| n.node_id.clone()) {
                 if !paths.iter().any(|p| p.peer == id) {
                     paths.push(PathDoc {
                         peer: id,
@@ -710,6 +733,7 @@ pub fn generate(
             },
             trust_anchors: anchors.clone(),
             trust_update: None,
+            trust_handovers: vec![],
             members,
             revocations: node_revocations,
             paths,
@@ -738,8 +762,9 @@ pub fn generate(
     })
 }
 
-/// Negative cases: wrong signature, unknown trust anchor, missing admission proof, admission proof
-/// that does not match the mesh public key, node ID that has been revoked. Each negative case is a
+/// Negative cases: one half of the signature wrong, the other half wrong, unknown trust anchor,
+/// missing admission proof, admission proof that does not match the mesh public key, node ID that has
+/// been revoked. Each negative case is a
 /// member that exists only in the desired state, using a later address in the mesh prefixes.
 fn negative_examples(
     topo: &Topology,
@@ -749,7 +774,8 @@ fn negative_examples(
     let mut list = Vec::new();
     let mut revocations = Vec::new();
     let cases = [
-        "bad-signature",
+        "bad-ecdsa-half",
+        "bad-slh-dsa-half",
         "unknown-anchor",
         "missing-proof",
         "proof-mismatch",
@@ -758,8 +784,9 @@ fn negative_examples(
     for (k, case) in cases.iter().enumerate() {
         let index = 200 + u8::try_from(k).context("case index")?;
         let node_id = lab_node_id(u32::from(index));
-        let enrollment = EnrollmentKeyPair::generate()?;
+        let enrollment = EnrollmentKeyPair::generate(KeyKind::Hybrid)?;
         let mesh_key = X25519PublicKey::from_bytes([index; 32]);
+        let keys = Keys::InProof(mesh_key, &enrollment);
         let p = policy(
             node_id.clone(),
             1,
@@ -767,36 +794,30 @@ fn negative_examples(
             &[],
             None,
             &[],
-            &enrollment,
+            keys,
         );
-        let mut material = signer.material(&p, &enrollment, mesh_key)?;
-        let mut expected = Some(node_id.clone());
+        let mut material = signer.material(&p, keys)?;
         match *case {
-            "bad-signature" => {
+            half @ ("bad-ecdsa-half" | "bad-slh-dsa-half") => {
                 if let nett_trust::signed::PayloadSignature::Recovery { signature } =
                     &mut material.policy.signature
                 {
-                    signature[10] ^= 0x01;
+                    // The P-384 signature comes first, 96 bytes (design/auth.md section 10.5)
+                    signature[if half == "bad-ecdsa-half" { 10 } else { 1000 }] ^= 0x01;
                 }
             }
             "unknown-anchor" => {
                 let stranger = RecoveryKeyPair::generate()?;
                 material.policy = stranger.sign(material.policy.payload.clone())?;
             }
-            "missing-proof" => {
-                material.proof = AdmissionProof {
-                    payload: vec![],
-                    signature: [0; 64],
-                };
-                expected = None;
-            }
+            "missing-proof" => material.proof = None,
             "proof-mismatch" => {
                 // After the admission proof is signed, swap the mesh public key in it
                 let original = mesh_key.to_string();
                 let replaced = X25519PublicKey::from_bytes([index ^ 0xff; 32]).to_string();
-                let text =
-                    String::from_utf8(material.proof.payload.clone()).context("proof utf-8")?;
-                material.proof.payload = text.replace(&original, &replaced).into_bytes();
+                let proof = material.proof.as_mut().context("a proof")?;
+                let text = String::from_utf8(proof.payload.clone()).context("proof utf-8")?;
+                proof.payload = text.replace(&original, &replaced).into_bytes();
             }
             "revoked" => revocations.push(Revocation::Node {
                 node_id: node_id.clone(),
@@ -806,7 +827,7 @@ fn negative_examples(
         members.push(material);
         list.push(Negative {
             case: (*case).to_owned(),
-            node_id: expected,
+            node_id,
         });
     }
     Ok((members, revocations, list))

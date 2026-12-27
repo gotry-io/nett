@@ -195,7 +195,7 @@ message BackupFetch {
   bytes have = 1;
 }
 
-// Hub → node: the encrypted backup, when the node does not hold it yet; at most 4 MiB, sent in
+// Hub → node: the encrypted backup, when the node does not hold it yet; at most 7 MiB, sent in
 // chunks
 message Backup {
   bytes sha256 = 1;

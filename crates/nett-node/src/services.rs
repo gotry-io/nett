@@ -243,13 +243,9 @@ mod tests {
                 .expect("signed")
         };
         let sign = |state: &mut nett_site::state::State| {
-            nett_site::sign::sign(
-                state,
-                &site.recovery().expect("key"),
-                nett_trust::encoding::Timestamp::now(),
-                &[],
-            )
-            .expect("signed");
+            let key = site.key(&state.trust_anchors).expect("key");
+            nett_site::sign::sign(state, &key, nett_trust::encoding::Timestamp::now(), &[])
+                .expect("signed");
         };
         sign(&mut state);
         assert_eq!(Wants::of(&desired(&state, "vps")), Wants::default());

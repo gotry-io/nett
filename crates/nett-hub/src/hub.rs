@@ -52,7 +52,6 @@ struct SignedPush {
 pub struct Site {
     pub generation: u64,
     pub state: State,
-    pub desired: HashMap<NodeId, Vec<u8>>,
     /// A machine's identity public key → node ID: used to recognize a node when it connects.
     pub by_identity: HashMap<[u8; 32], NodeId>,
     pub revoked: HashSet<NodeId>,
@@ -60,15 +59,10 @@ pub struct Site {
 
 impl Site {
     fn build(generation: u64, state: State) -> Result<Self, String> {
-        let mut desired = HashMap::new();
         let mut by_identity = HashMap::new();
         for (name, m) in &state.machines {
-            if let Some(doc) =
-                nett_site::compose::desired(&state, name).map_err(|e| e.to_string())?
-            {
-                let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
-                desired.insert(m.node_id.clone(), bytes);
-            }
+            // A push that leaves a machine without a desired state is refused as a whole
+            nett_site::compose::desired(&state, name).map_err(|e| e.to_string())?;
             if let Some(keys) = m.keys {
                 by_identity.insert(*keys.identity.as_bytes(), m.node_id.clone());
             }
@@ -77,10 +71,23 @@ impl Site {
         Ok(Self {
             generation,
             state,
-            desired,
             by_identity,
             revoked,
         })
+    }
+
+    /// The desired state of a member, the content of its desired state file; `None` for a machine
+    /// without one. Composed when it is sent: each machine's holds every member's signed artifacts,
+    /// about 12 KB each on a site with hybrid keys, so that keeping all of them would take 29 MB at
+    /// 50 members (hard rule 14).
+    pub fn desired(&self, node: &NodeId) -> Result<Option<Vec<u8>>, String> {
+        let Some(name) = self.state.name_of(node) else {
+            return Ok(None);
+        };
+        nett_site::compose::desired(&self.state, name)
+            .map_err(|e| e.to_string())?
+            .map(|doc| serde_json::to_vec(&doc).map_err(|e| e.to_string()))
+            .transpose()
     }
 }
 
@@ -639,7 +646,7 @@ impl Hub {
                             row.enrolled.as_deref().unwrap_or(""),
                         )
                         .ok()
-                        .and_then(|a| proof_keys(&a))
+                        .and_then(|a| proof_keys(a.proof.as_ref()?))
                         .is_some_and(|keys| keys == k)
                     })
                 });
@@ -653,7 +660,7 @@ impl Hub {
             .await?
             .apply(&mut state)
             .map_err(|e| PushError::Rejected(e.to_string()))?;
-        verify(&held, current.as_ref().map(|s| &s.state), &state).map_err(PushError::Rejected)?;
+        let state = checked(held.clone(), current.clone(), state).await?;
         let generation = self
             .commit_push(&mut current, state, &signed, &held, token_id, now)
             .await?;
@@ -789,7 +796,7 @@ impl Hub {
         if state == site.state {
             return Ok(());
         }
-        verify(anchors, Some(&site.state), &state).map_err(PushError::Rejected)?;
+        let state = checked(anchors.clone(), current.clone(), state).await?;
         self.commit(current, state, now).await.map(|_| ())
     }
 
@@ -847,17 +854,17 @@ impl Hub {
             .policy
             .as_ref()
             .ok_or_else(|| refuse(format!("`{name}` has no signed node policy yet")))?;
-        let material = AdmissionMaterial {
-            policy: policy.signed.clone(),
-            proof,
-        };
         // The handshake's identity public key is the one in the proof: even if the token falls into
         // someone else's hands, it cannot impersonate any identity other than this machine's
-        if proof_keys(&material).is_none_or(|k| k.identity.as_bytes() != identity) {
+        if proof_keys(&proof).is_none_or(|k| k.identity.as_bytes() != identity) {
             return Err(refuse(
                 "the admission proof is not for the identity key of this connection".into(),
             ));
         }
+        let material = AdmissionMaterial {
+            policy: policy.signed.clone(),
+            proof: Some(proof),
+        };
         let mut check = site.state.clone();
         nett_site::updates::record_enrollment(&mut check, &material)
             .map_err(|e| refuse(e.to_string()))?;
@@ -950,10 +957,10 @@ impl Hub {
     }
 }
 
-/// The public key in the admission proof (the signature is not verified: verification is in
+/// The public keys in an admission proof (the signature is not verified: verification is in
 /// `record_enrollment`).
-fn proof_keys(material: &AdmissionMaterial) -> Option<NodeKeys> {
-    let value = nett_trust::canonical::parse_canonical(&material.proof.payload).ok()?;
+fn proof_keys(proof: &AdmissionProof) -> Option<NodeKeys> {
+    let value = nett_trust::canonical::parse_canonical(&proof.payload).ok()?;
     let doc: AdmissionProofDoc = serde::Deserialize::deserialize(&value).ok()?;
     Some(NodeKeys {
         mesh: doc.mesh_public_key,
@@ -961,9 +968,24 @@ fn proof_keys(material: &AdmissionMaterial) -> Option<NodeKeys> {
     })
 }
 
+/// Returns `new` once [`verify`] accepts it in place of `old`: on a thread of its own, since it
+/// verifies two signatures for each artifact in the site.
+async fn checked(
+    anchors: TrustAnchorsDoc,
+    old: Option<Arc<Site>>,
+    new: State,
+) -> Result<State, PushError> {
+    tokio::task::spawn_blocking(move || {
+        verify(&anchors, old.as_deref().map(|s| &s.state), &new).map(|()| new)
+    })
+    .await
+    .map_err(|e| PushError::Rejected(format!("verifying the site state: {e}")))?
+    .map_err(PushError::Rejected)
+}
+
 /// Whether a pushed site state can be accepted: its trust anchors are the ones the Hub holds, or
-/// the update in it makes them from those (design/auth.md section 11.2), and every signed artifact
-/// in it verifies against them.
+/// the handovers and the update in it lead to them from those (design/auth.md section 11.2), and
+/// every signed artifact in it verifies against them.
 pub fn verify(anchors: &TrustAnchorsDoc, old: Option<&State>, new: &State) -> Result<(), String> {
     nett_site::pushed::follows(anchors, new).map_err(|e| e.to_string())?;
     new.check().map_err(|e| e.to_string())?;

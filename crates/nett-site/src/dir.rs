@@ -1,5 +1,5 @@
-//! Site directory (design/site.md section 8): the recovery key `recovery.pk8`, this computer's
-//! signing key `signer.pk8`, the site state `state.json` (with a Hub, this computer's copy, signed
+//! Site directory (design/site.md section 8): the recovery key `recovery.key`, this computer's
+//! signing key `signer.key`, the site state `state.json` (with a Hub, this computer's copy, signed
 //! as `state.sig`), and, without a Hub, each machine's desired state `nodes/<machine>/desired.json`.
 //! The directory is `0700` and files are `0600`, written to a temporary file first and then
 //! published; only one modifying command runs at a time.
@@ -13,9 +13,10 @@ use nett_core::file::{WriteMode, read_bounded, write_atomic};
 use nett_core::name::NodeName;
 use nett_core::prefix::IpPrefix;
 use nett_mesh::config::{DESIRED_FILE, DesiredMeshDoc, MAX_DESIRED_BYTES, MeshPrefixes};
-use nett_trust::anchors::{TrustAnchors, TrustAnchorsDoc};
+use nett_trust::anchors::{SignerDoc, TrustAnchors, TrustAnchorsDoc};
+use nett_trust::keys::KeyKind;
 use nett_trust::signed::SignedPayload;
-use nett_trust::signing::{RecoveryKeyPair, SignerKey, SignerKeyPair};
+use nett_trust::signing::{PayloadSigner as _, RecoveryKeyPair, SignerKey, SignerKeyPair};
 
 use nett_trust::backup::{BackupKey, BackupPublicKey};
 
@@ -26,9 +27,14 @@ use crate::state::State;
 pub const STATE_FILE: &str = "state.json";
 /// The signature of the copy in `state.json`, as the Hub holds it (design/hub.md section 4).
 pub const STATE_SIG_FILE: &str = "state.sig";
-pub const RECOVERY_FILE: &str = "recovery.pk8";
+pub const RECOVERY_FILE: &str = "recovery.key";
+/// The key that is to replace it, until the site names it (design/site.md section 3.2).
+const NEXT_RECOVERY_FILE: &str = "recovery.key.new";
 /// This computer's signing key (ADR 0036).
-pub const SIGNER_FILE: &str = "signer.pk8";
+pub const SIGNER_FILE: &str = "signer.key";
+/// The same two of the earlier kind, on a site whose recovery key has not been replaced yet.
+const EARLIER_RECOVERY_FILE: &str = "recovery.pk8";
+const EARLIER_SIGNER_FILE: &str = "signer.pk8";
 /// The private key the Hub's backups are sealed to (design/hub.md section 8.2).
 pub const BACKUP_FILE: &str = "backup.key";
 /// The key that is to replace it, until the Hub has accepted its public key, and the ones replaced
@@ -51,9 +57,19 @@ pub struct SiteDir {
 }
 
 impl SiteDir {
-    /// Creates a site: the recovery key, a trust anchor list containing only it, and the mesh
+    /// Creates a site: a new recovery key, a trust anchor list containing only it, and the mesh
     /// prefixes (the IPv6 one is a random ULA `/48`).
     pub fn init(path: &Path, origin: &str) -> Result<(), SiteError> {
+        let recovery = RecoveryKeyPair::generate().map_err(SiteError::sign)?;
+        Self::init_with(path, origin, &recovery)
+    }
+
+    /// Creates a site with this recovery key: tests make one of the earlier kind.
+    pub fn init_with(
+        path: &Path,
+        origin: &str,
+        recovery: &RecoveryKeyPair,
+    ) -> Result<(), SiteError> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -62,7 +78,7 @@ impl SiteDir {
         // Tightened even if the directory already exists: it holds the recovery key
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| SiteError::io(format!("setting permissions of {}", path.display()), e))?;
-        for name in [STATE_FILE, RECOVERY_FILE] {
+        for name in [STATE_FILE, RECOVERY_FILE, EARLIER_RECOVERY_FILE] {
             let file = path.join(name);
             match std::fs::symlink_metadata(&file) {
                 Ok(_) => {
@@ -83,7 +99,6 @@ impl SiteDir {
                     "--origin must look like https://<host>, got {origin}"
                 ))
             })?;
-        let recovery = RecoveryKeyPair::generate().map_err(SiteError::sign)?;
         let trust_anchors = TrustAnchorsDoc {
             v: 1,
             version: 1,
@@ -99,12 +114,11 @@ impl SiteDir {
             ipv4: MESH_IPV4.parse().expect("built-in prefix"),
             ipv6: random_ula()?,
         };
-        write_file(
-            path,
-            RECOVERY_FILE,
-            recovery.pkcs8(),
-            WriteMode::CreatePrivate,
-        )?;
+        let file = match recovery.kind() {
+            KeyKind::Hybrid => RECOVERY_FILE,
+            KeyKind::Earlier => EARLIER_RECOVERY_FILE,
+        };
+        write_file(path, file, &recovery.to_file(), WriteMode::CreatePrivate)?;
         let state = State::new(trust_anchors, prefixes);
         write_file(
             path,
@@ -239,22 +253,22 @@ impl SiteDir {
         }
     }
 
-    /// This computer's signing key, when it has one.
+    /// This computer's signing key for a site with hybrid keys, when it has one.
     pub fn signer_key(&self) -> Result<Option<SignerKeyPair>, SiteError> {
-        let path = self.path.join(SIGNER_FILE);
-        let Some(pkcs8) = read_bounded(&path, 4096)
-            .map_err(|e| SiteError::io(format!("reading {}", path.display()), e))?
-            .map(zeroize::Zeroizing::new)
-        else {
-            return Ok(None);
-        };
-        SignerKeyPair::from_pkcs8(&pkcs8)
-            .map(Some)
+        self.signer_key_in(SIGNER_FILE)
+    }
+
+    fn signer_key_in(&self, name: &str) -> Result<Option<SignerKeyPair>, SiteError> {
+        let path = self.path.join(name);
+        read_key(&path)?
+            .map(|content| SignerKeyPair::from_file(&content))
+            .transpose()
             .map_err(|e| SiteError::invalid(format!("{}: {e}", path.display())))
     }
 
     /// Creates this computer's signing key when it has none; returns the key and whether it was
-    /// created. A second command creating it at the same moment reads the first one's key.
+    /// created. A second command creating it at the same moment reads the first one's key. A key of
+    /// the earlier kind stays beside it for as long as the site names that one.
     pub fn ensure_signer_key(&self) -> Result<(SignerKeyPair, bool), SiteError> {
         if let Some(key) = self.signer_key()? {
             return Ok((key, false));
@@ -263,7 +277,7 @@ impl SiteDir {
         match write_file(
             &self.path,
             SIGNER_FILE,
-            key.pkcs8(),
+            &key.to_file(),
             WriteMode::CreatePrivate,
         ) {
             Ok(()) => Ok((key, true)),
@@ -277,19 +291,32 @@ impl SiteDir {
         }
     }
 
+    /// The signing computer `anchors` name that is this one, with its key.
+    pub fn own_signer<'a>(
+        &self,
+        anchors: &'a TrustAnchorsDoc,
+    ) -> Result<Option<(&'a SignerDoc, SignerKeyPair)>, SiteError> {
+        for name in [SIGNER_FILE, EARLIER_SIGNER_FILE] {
+            if let Some(key) = self.signer_key_in(name)?
+                && let Some(doc) = find_by_key(anchors, &key.public_key())
+            {
+                return Ok(Some((doc, key)));
+            }
+        }
+        Ok(None)
+    }
+
     /// The key this computer signs with for a site whose trust anchors are `anchors`: its own when
     /// they name it, otherwise the recovery key (design/site.md section 7).
     pub fn key(&self, anchors: &TrustAnchorsDoc) -> Result<SiteKey, SiteError> {
-        if let Some(key) = self.signer_key()?
-            && let Some(doc) = find_by_key(anchors, &key.public_key())
-        {
+        if let Some((doc, key)) = self.own_signer(anchors)? {
             return Ok(SiteKey::Signer(SignerKey {
                 id: doc.id.clone(),
                 key,
             }));
         }
-        if self.path.join(RECOVERY_FILE).exists() {
-            return self.recovery().map(SiteKey::Recovery);
+        if let Some(key) = self.recovery(anchors)? {
+            return Ok(SiteKey::Recovery(key));
         }
         Err(SiteError::invalid(format!(
             "{} holds neither a signing key the site names nor its recovery key, so this computer \
@@ -298,10 +325,74 @@ impl SiteDir {
         )))
     }
 
-    /// Recovery key: read only when signing, cleared from memory right after use.
-    pub fn recovery(&self) -> Result<RecoveryKeyPair, SiteError> {
-        recovery_at(&self.path.join(RECOVERY_FILE))
+    /// The recovery key `anchors` name, when it is in the directory: read only when signing, cleared
+    /// from memory right after use.
+    pub fn recovery(
+        &self,
+        anchors: &TrustAnchorsDoc,
+    ) -> Result<Option<RecoveryKeyPair>, SiteError> {
+        for name in [RECOVERY_FILE, NEXT_RECOVERY_FILE, EARLIER_RECOVERY_FILE] {
+            let path = self.path.join(name);
+            if path.exists() {
+                let key = recovery_at(&path)?;
+                if key.named_in(anchors) {
+                    return Ok(Some(key));
+                }
+            }
+        }
+        Ok(None)
     }
+
+    /// The key that is to replace the recovery key: created once and kept as `recovery.key.new`, so
+    /// that a replacement started again goes on with the same key.
+    pub fn next_recovery_key(&self) -> Result<RecoveryKeyPair, SiteError> {
+        let path = self.path.join(NEXT_RECOVERY_FILE);
+        if path.exists() {
+            return recovery_at(&path);
+        }
+        let key = RecoveryKeyPair::generate().map_err(SiteError::sign)?;
+        write_file(
+            &self.path,
+            NEXT_RECOVERY_FILE,
+            &key.to_file(),
+            WriteMode::CreatePrivate,
+        )?;
+        Ok(key)
+    }
+
+    /// Settles the key files after a handover, once the site here names the new recovery key
+    /// (design/site.md section 3.2): `recovery.key.new` takes its place, and keys of the earlier
+    /// kind, which count for nothing on a site with hybrid keys, are deleted. Returns whether a new
+    /// recovery key took its place.
+    pub fn settle_keys(&self, anchors: &TrustAnchorsDoc) -> Result<bool, SiteError> {
+        let next = self.path.join(NEXT_RECOVERY_FILE);
+        let settled = next.exists() && recovery_at(&next)?.named_in(anchors);
+        if settled {
+            let current = self.path.join(RECOVERY_FILE);
+            std::fs::rename(&next, &current).map_err(|e| {
+                SiteError::io(
+                    format!("moving {} to {}", next.display(), current.display()),
+                    e,
+                )
+            })?;
+            sync_dir(&self.path)?;
+        }
+        if anchors.kind() == KeyKind::Hybrid {
+            for name in [EARLIER_RECOVERY_FILE, EARLIER_SIGNER_FILE] {
+                let path = self.path.join(name);
+                nett_core::file::remove(&path)
+                    .map_err(|e| SiteError::io(format!("deleting {}", path.display()), e))?;
+            }
+        }
+        Ok(settled)
+    }
+}
+
+/// The content of a key file; `None` when there is none.
+fn read_key(path: &Path) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, SiteError> {
+    Ok(read_bounded(path, 4096)
+        .map_err(|e| SiteError::io(format!("reading {}", path.display()), e))?
+        .map(zeroize::Zeroizing::new))
 }
 
 /// Puts the key from [`SiteDir::next_backup_key`] in place of the backup key of the site directory
@@ -340,14 +431,11 @@ pub fn replace_backup_key(path: &Path) -> Result<bool, SiteError> {
     Ok(keep)
 }
 
-/// The recovery key in `path`: `recovery.pk8` of a site directory or an offline copy of it.
+/// The recovery key in `path`: a file of a site directory or an offline copy of it.
 pub fn recovery_at(path: &Path) -> Result<RecoveryKeyPair, SiteError> {
-    let pkcs8 = zeroize::Zeroizing::new(
-        read_bounded(path, 4096)
-            .map_err(|e| SiteError::io(format!("reading {}", path.display()), e))?
-            .ok_or_else(|| SiteError::invalid(format!("{} does not exist", path.display())))?,
-    );
-    RecoveryKeyPair::from_pkcs8(&pkcs8)
+    let content = read_key(path)?
+        .ok_or_else(|| SiteError::invalid(format!("{} does not exist", path.display())))?;
+    RecoveryKeyPair::from_file(&content)
         .map_err(|e| SiteError::invalid(format!("{}: {e}", path.display())))
 }
 

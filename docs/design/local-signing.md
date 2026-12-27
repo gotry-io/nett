@@ -25,13 +25,12 @@ Candidate paths, relays and transports are the same as in the prototype (mesh.md
 
 | Key | Where generated | Storage |
 |---|---|---|
-| Recovery key (ECDSA P-256), the only trust anchor | `nett site init`, the user's own computer | Private key file in the site directory, mode `0600`, read only when signing; keep an offline backup |
+| Recovery key (P-384 and SLH-DSA, auth.md section 10.3), the only trust anchor | `nett site init`, the user's own computer | Private key file in the site directory, mode `0600`, read only when signing; keep an offline backup |
 | The node's mesh private key (X25519) and identity private key (X25519) | `nett keys`, on the node itself | On the node itself, mode `0600`, never leaving the node (hard rule 10); only the public keys are given to the signing tool |
-| Enrollment key (Ed25519, auth.md section 8) | `nett site add`, one per node | Not stored: discarded after the admission proof is signed |
 
 - The trust anchor list (auth.md section 11.1) contains only the recovery key, with no passkey. The console address (`origin`) can be set with `nett site init --origin`; when it is not yet known it is `https://nett.invalid`, and a trust anchor update that changes it to the console address is added with the Web console (auth.md section 11.2);
 - The recovery key is equivalent to the console's recovery key: leaking it hands over all control; losing it means no new authorizations can be issued, the trust anchor can only be rebuilt, and all nodes must enroll again. Keep the site directory on an encrypted volume and keep an offline backup of the private key file;
-- The admission proof is signed by the enrollment private key over the node ID, identity public key and mesh public key; the node policy is bound to the enrollment public key and signed by the recovery key. The artifact formats are the same as when enrolling through the Hub, and other members verify along the same chain (mesh.md section 4.1).
+- The node policy holds the node's identity and mesh public keys and is signed by the recovery key, as it is for a machine that joined through a Hub once a signing computer has signed again; other members verify along the same chain (mesh.md section 4.1).
 
 ## 4. Site
 

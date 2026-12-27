@@ -593,6 +593,7 @@ pub fn desired(state: &State, name: &NodeName) -> Result<Option<DesiredMeshDoc>,
         prefixes: state.prefixes,
         trust_anchors: state.trust_anchors.clone(),
         trust_update: state.trust_update.clone(),
+        trust_handovers: state.trust_handovers.clone(),
         members: state
             .machines
             .values()

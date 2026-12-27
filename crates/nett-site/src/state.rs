@@ -19,10 +19,11 @@ use nett_mesh::lan::LanAddress;
 use nett_trust::admission::AdmissionMaterial;
 use nett_trust::anchors::TrustAnchorsDoc;
 use nett_trust::encoding::Sha256Digest;
-use nett_trust::keys::{Ed25519PublicKey, X25519PublicKey};
+use nett_trust::keys::{EnrollmentPublicKey, X25519PublicKey};
 use nett_trust::payload::{MAX_SERVED_PORTS, MeshAddresses, PortRange, ServedPort};
 use nett_trust::release::Version;
 use nett_trust::signed::SignedPayload;
+use nett_trust::update::MAX_HANDOVERS;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::SiteError;
@@ -45,9 +46,12 @@ pub struct State {
     pub v: u32,
     pub trust_anchors: TrustAnchorsDoc,
     /// The update that made `trust_anchors`, signed by the recovery key; absent while the list is
-    /// the site's first (design/auth.md section 11.2).
+    /// the site's first or the one the last handover made (design/auth.md section 11.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_update: Option<SignedPayload>,
+    /// The handovers that replaced the recovery key, oldest first: the latest [`MAX_HANDOVERS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_handovers: Vec<SignedPayload>,
     /// Mesh prefixes: fixed when the site is created, cannot change afterwards.
     pub prefixes: MeshPrefixes,
     /// Default WireGuard port of `public` machines.
@@ -198,7 +202,7 @@ pub struct Machine {
     /// WireGuard port of a `public` machine itself; the site default port when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// The machine's public key: without a Hub, given by `add --keys`; for a machine that joined
+    /// The machine's public keys: without a Hub, given by `add --keys`; for a machine that joined
     /// through the Hub, taken from its admission proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<NodeKeys>,
@@ -226,7 +230,7 @@ pub struct Machine {
     /// Ports forwarded to the machine's services on `127.0.0.1` (ADR 0028), in increasing order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serve: Vec<ServedPort>,
-    /// Signed node policy and admission proof.
+    /// Signed node policy, with the admission proof when the policy does not hold the keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<SignedPolicy>,
     /// Signed advertised routes.
@@ -321,8 +325,8 @@ impl Machine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enrollment {
-    pub public_key: Ed25519PublicKey,
-    /// Expiry time of the token (Unix seconds).
+    pub public_key: EnrollmentPublicKey,
+    /// Expiry time of the token (Unix seconds); 0 once the list it names was handed over.
     pub expires_at: i64,
     /// The signed initial node policy: exists only after signing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -426,8 +430,8 @@ pub struct Edge {
 #[serde(deny_unknown_fields)]
 pub struct SignedPolicy {
     pub version: u64,
-    /// Hash of the inputs that generate the node policy and admission proof: when unchanged, the
-    /// existing signature is reused.
+    /// Hash of the inputs that generate the node policy, and the admission proof beside it when it
+    /// has one: when unchanged, the existing signature is reused.
     pub input: Sha256Digest,
     pub material: AdmissionMaterial,
 }
@@ -555,6 +559,7 @@ impl State {
             v: FORMAT_V1,
             trust_anchors,
             trust_update: None,
+            trust_handovers: Vec::new(),
             prefixes,
             listen_port: DEFAULT_LISTEN_PORT,
             next_host: 1,
@@ -675,6 +680,11 @@ impl State {
     /// the site state (design/site.md section 7).
     pub fn check(&self) -> Result<(), SiteError> {
         let in_mesh = |ip| self.prefixes.ipv4.contains(ip) || self.prefixes.ipv6.contains(ip);
+        if self.trust_handovers.len() > MAX_HANDOVERS {
+            return Err(SiteError::invalid(format!(
+                "a site keeps at most {MAX_HANDOVERS} handovers of its recovery key"
+            )));
+        }
         if self.machines.len() > MAX_MEMBERS {
             return Err(SiteError::invalid(format!(
                 "a site holds at most {MAX_MEMBERS} machines"

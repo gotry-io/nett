@@ -1,5 +1,5 @@
-//! Mesh admission: trust anchors → signed node policy containing the mesh module → admission proof
-//! (design/mesh.md section 4.1, ADR 0014).
+//! Mesh admission: trust anchors → signed node policy containing the mesh module → the node's public
+//! keys, in the policy itself or in an admission proof (design/mesh.md section 4.1, ADR 0014).
 
 use std::collections::BTreeMap;
 
@@ -9,16 +9,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::anchors::TrustAnchors;
 use crate::canonical::{CanonicalError, parse_canonical, to_canonical};
-use crate::encoding::{Sha256Digest, Timestamp, b64, b64_fixed};
-use crate::keys::X25519PublicKey;
-use crate::payload::{MeshAddresses, Module, Role, ServedPort};
+use crate::encoding::{Sha256Digest, Timestamp, b64};
+use crate::keys::{KeyKind, X25519PublicKey};
+use crate::payload::{MeshAddresses, Module, NodeKeys, Role, ServedPort};
 use crate::revocation::Revocations;
 use crate::signed::{SignatureError, SignedPayload, Signer};
 
 /// Version of the admission proof payload format.
 pub const PROOF_V1: u64 = 1;
 
-/// The admission proof payload: the enrollment private key's signature over the node ID, identity
+/// The admission proof payload: the enrollment private keys' signature over the node ID, identity
 /// public key and mesh public key (design/auth.md sections 8.2, 10.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,22 +44,25 @@ impl AdmissionProofDoc {
     }
 }
 
-/// The transport form of an admission proof: the payload bytes and an Ed25519 signature.
+/// The transport form of an admission proof: the payload bytes and the signature by the enrollment
+/// private keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdmissionProof {
     #[serde(with = "b64")]
     pub payload: Vec<u8>,
-    #[serde(with = "b64_fixed")]
-    pub signature: [u8; 64],
+    #[serde(with = "b64")]
+    pub signature: Vec<u8>,
 }
 
-/// One member's admission material: the signed node policy plus the admission proof.
+/// One member's admission material: the signed node policy, and the admission proof unless the
+/// policy has the node's keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdmissionMaterial {
     pub policy: SignedPayload,
-    pub proof: AdmissionProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<AdmissionProof>,
 }
 
 /// A member that passed admission verification.
@@ -78,8 +81,8 @@ pub struct Member {
     pub signer: Signer,
     /// Hash of the node policy artifact.
     pub policy_hash: Sha256Digest,
-    /// Hash of the admission proof payload.
-    pub proof_hash: Sha256Digest,
+    /// Hash of the admission proof payload, when the keys come from one.
+    pub proof_hash: Option<Sha256Digest>,
     /// Expiry time of the node policy payload: checked only when this machine first accepts its own
     /// policy (design/auth.md section 10.2 check 6).
     pub policy_expires_at: Timestamp,
@@ -102,27 +105,50 @@ pub enum AdmissionError {
     ProofVersion(u64),
     #[error("node {0} is revoked")]
     Revoked(NodeId),
-    #[error("node policy for {node_id}: {source}")]
+    #[error("node policy{}: {source}", for_node(.node_id))]
     Policy {
-        node_id: NodeId,
+        node_id: Option<NodeId>,
         source: SignatureError,
     },
     #[error("signed payload carries no node policy for {0}")]
     NoPolicy(NodeId),
+    #[error("without an admission proof, the signed payload must carry one node policy")]
+    NotOnePolicy,
+    #[error("node policy for {0} has the enrollment public key and no admission proof beside it")]
+    MissingProof(NodeId),
+    #[error("node policy for {0} has the node's keys and an admission proof beside it")]
+    NeedlessProof(NodeId),
+    #[error(
+        "node policy for {0} has an enrollment public key of the earlier kind, and the trust \
+         anchors have hybrid keys"
+    )]
+    EarlierEnrollmentKey(NodeId),
     #[error("node policy for {0} does not enable the mesh module")]
     NotMeshMember(NodeId),
     #[error("admission proof for {0} is not signed by the enrollment key in its node policy")]
     BadProof(NodeId),
 }
 
+fn for_node(id: &Option<NodeId>) -> String {
+    id.as_ref()
+        .map(|id| format!(" for {id}"))
+        .unwrap_or_default()
+}
+
 impl AdmissionError {
-    /// The rejected node; empty when the format is so wrong that the node ID cannot be read.
+    /// The rejected node; empty when nothing verified says which one it is.
     pub fn node_id(&self) -> Option<&NodeId> {
         match self {
-            Self::ProofFormat(_) | Self::ProofDocument(_) | Self::ProofVersion(_) => None,
+            Self::ProofFormat(_)
+            | Self::ProofDocument(_)
+            | Self::ProofVersion(_)
+            | Self::NotOnePolicy => None,
+            Self::Policy { node_id, .. } => node_id.as_ref(),
             Self::Revoked(id)
-            | Self::Policy { node_id: id, .. }
             | Self::NoPolicy(id)
+            | Self::MissingProof(id)
+            | Self::NeedlessProof(id)
+            | Self::EarlierEnrollmentKey(id)
             | Self::NotMeshMember(id)
             | Self::BadProof(id) => Some(id),
         }
@@ -137,44 +163,70 @@ pub fn admit(
     anchors: &TrustAnchors,
     revocations: &Revocations,
 ) -> Result<Member, AdmissionError> {
-    let proof_value = parse_canonical(&material.proof.payload)?;
-    let proof = AdmissionProofDoc::deserialize(&proof_value)
-        .map_err(|e| AdmissionError::ProofDocument(e.to_string()))?;
-    if proof.v != PROOF_V1 {
-        return Err(AdmissionError::ProofVersion(proof.v));
-    }
-    let node_id = proof.node_id;
-    if revocations.is_node_revoked(&node_id) {
-        return Err(AdmissionError::Revoked(node_id));
+    let revoked = |id: &NodeId| {
+        if revocations.is_node_revoked(id) {
+            Err(AdmissionError::Revoked(id.clone()))
+        } else {
+            Ok(())
+        }
+    };
+    let proof = match &material.proof {
+        Some(signed) => Some((parse_proof(signed)?, signed)),
+        None => None,
+    };
+    if let Some((proof, _)) = &proof {
+        revoked(&proof.node_id)?;
     }
 
     let verified = material
         .policy
         .verify(anchors)
         .map_err(|source| AdmissionError::Policy {
-            node_id: node_id.clone(),
+            node_id: proof.as_ref().map(|(proof, _)| proof.node_id.clone()),
             source,
         })?;
-    let (Some(policy_expires_at), Some((policy_hash, policy))) = (
-        verified.payload.expires_at(),
-        verified.payload.node_policy(&node_id),
-    ) else {
+    let (policy_hash, policy) = match &proof {
+        Some((proof, _)) => verified
+            .payload
+            .node_policy(&proof.node_id)
+            .ok_or_else(|| AdmissionError::NoPolicy(proof.node_id.clone()))?,
+        None => verified
+            .payload
+            .only_node_policy()
+            .ok_or(AdmissionError::NotOnePolicy)?,
+    };
+    let node_id = policy.node_id.clone();
+    revoked(&node_id)?;
+    // Every kind of payload that carries a node policy has an expiry time
+    let Some(policy_expires_at) = verified.payload.expires_at() else {
         return Err(AdmissionError::NoPolicy(node_id));
     };
     if !policy.has_module(Module::Mesh) {
         return Err(AdmissionError::NotMeshMember(node_id));
     }
-    if !policy
-        .enrollment_public_key
-        .verify(&material.proof.payload, &material.proof.signature)
-    {
-        return Err(AdmissionError::BadProof(node_id));
-    }
+    // Payload parsing has already confirmed that the policy has exactly one of the two
+    let keys = match (policy.keys, policy.enrollment_public_key, &proof) {
+        (Some(keys), _, None) => keys,
+        (Some(_), _, Some(_)) => return Err(AdmissionError::NeedlessProof(node_id)),
+        (None, Some(enrollment_key), Some((proof, signed))) => {
+            if anchors.kind() == KeyKind::Hybrid && enrollment_key.kind() == KeyKind::Earlier {
+                return Err(AdmissionError::EarlierEnrollmentKey(node_id));
+            }
+            if !enrollment_key.verify(&signed.payload, &signed.signature) {
+                return Err(AdmissionError::BadProof(node_id));
+            }
+            NodeKeys {
+                mesh_public_key: proof.mesh_public_key,
+                identity_public_key: proof.identity_public_key,
+            }
+        }
+        (None, _, _) => return Err(AdmissionError::MissingProof(node_id)),
+    };
 
     Ok(Member {
         policy_version: policy.policy_version,
-        mesh_public_key: proof.mesh_public_key,
-        identity_public_key: proof.identity_public_key,
+        mesh_public_key: keys.mesh_public_key,
+        identity_public_key: keys.identity_public_key,
         addresses: policy.addresses.mesh,
         roles: policy.roles.clone(),
         // Payload parsing has already confirmed that the role, origin and address either all appear
@@ -190,10 +242,23 @@ pub fn admit(
         serve: policy.serve.clone(),
         signer: verified.signer,
         policy_hash: *policy_hash,
-        proof_hash: Sha256Digest::of(&material.proof.payload),
+        proof_hash: material
+            .proof
+            .as_ref()
+            .map(|proof| Sha256Digest::of(&proof.payload)),
         policy_expires_at,
         node_id,
     })
+}
+
+fn parse_proof(signed: &AdmissionProof) -> Result<AdmissionProofDoc, AdmissionError> {
+    let value = parse_canonical(&signed.payload)?;
+    let proof = AdmissionProofDoc::deserialize(&value)
+        .map_err(|e| AdmissionError::ProofDocument(e.to_string()))?;
+    if proof.v != PROOF_V1 {
+        return Err(AdmissionError::ProofVersion(proof.v));
+    }
+    Ok(proof)
 }
 
 /// Member versions already in effect. Version numbers only increase; material identical to the
@@ -211,7 +276,8 @@ pub struct AppliedMembers {
 pub struct AppliedRecord {
     pub policy_version: u64,
     pub policy_hash: Sha256Digest,
-    pub proof_hash: Sha256Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_hash: Option<Sha256Digest>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,7 +394,7 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        let recovery = RecoveryKeyPair::generate().expect("recovery key");
+        let recovery = RecoveryKeyPair::generate_earlier().expect("recovery key");
         let passkey_es = PasskeyKeyPair::generate(id(PK_ES), Algorithm::Es256).expect("passkey");
         let passkey_ed = PasskeyKeyPair::generate(id(PK_ED), Algorithm::EdDsa).expect("passkey");
         let anchors = TrustAnchors::from_doc(&TrustAnchorsDoc {
@@ -341,7 +407,7 @@ mod tests {
             recovery_key: recovery.doc(),
         })
         .expect("anchors");
-        let enrollment = EnrollmentKeyPair::generate().expect("enrollment key");
+        let enrollment = EnrollmentKeyPair::generate(KeyKind::Earlier).expect("enrollment key");
         Fixture {
             recovery,
             passkey_es,
@@ -366,7 +432,8 @@ mod tests {
                 edge: None,
             },
             serve: Vec::new(),
-            enrollment_public_key: enrollment.public_key(),
+            keys: None,
+            enrollment_public_key: Some(enrollment.public_key()),
         }
     }
 
@@ -400,7 +467,7 @@ mod tests {
                 .recovery
                 .sign(payload(vec![policy(NODE_A, version, &f.enrollment)]))
                 .expect("sign"),
-            proof: proof(NODE_A, 2, &f.enrollment),
+            proof: Some(proof(NODE_A, 2, &f.enrollment)),
         }
     }
 
@@ -415,7 +482,10 @@ mod tests {
         let member = admit_ok(&f, &by_recovery);
         assert_eq!(member.node_id, id::<NodeId>(NODE_A));
         assert_eq!(member.mesh_public_key, X25519PublicKey::from_bytes([2; 32]));
-        assert_eq!(member.signer, Signer::RecoveryKey);
+        assert_eq!(
+            member.signer,
+            Signer::RecoveryKey(f.anchors.recovery_key_id())
+        );
 
         for (passkey, pk_id) in [(&f.passkey_es, PK_ES), (&f.passkey_ed, PK_ED)] {
             let m = AdmissionMaterial {
@@ -443,12 +513,12 @@ mod tests {
         tampered.policy.payload[at] ^= 1;
         assert_eq!(policy_error(&f, &tampered), SignatureError::BadSignature);
 
-        let other = RecoveryKeyPair::generate().expect("key");
+        let other = RecoveryKeyPair::generate_earlier().expect("key");
         let foreign = AdmissionMaterial {
             policy: other
                 .sign(payload(vec![policy(NODE_A, 1, &f.enrollment)]))
                 .expect("sign"),
-            proof: proof(NODE_A, 2, &f.enrollment),
+            proof: Some(proof(NODE_A, 2, &f.enrollment)),
         };
         assert_eq!(policy_error(&f, &foreign), SignatureError::BadSignature);
     }
@@ -487,7 +557,7 @@ mod tests {
         for (signed, what) in cases {
             let m = AdmissionMaterial {
                 policy: signed.expect("sign"),
-                proof: proof(NODE_A, 2, &f.enrollment),
+                proof: Some(proof(NODE_A, 2, &f.enrollment)),
             };
             assert!(
                 matches!(
@@ -506,7 +576,7 @@ mod tests {
         swapped.payload = payload(vec![policy(NODE_A, 2, &f.enrollment)]);
         let m = AdmissionMaterial {
             policy: swapped,
-            proof: proof(NODE_A, 2, &f.enrollment),
+            proof: Some(proof(NODE_A, 2, &f.enrollment)),
         };
         assert_eq!(
             policy_error(&f, &m),
@@ -520,7 +590,11 @@ mod tests {
         let mut m = material(&f, 1);
 
         // The admission proof is signed by another enrollment private key
-        m.proof = proof(NODE_A, 2, &EnrollmentKeyPair::generate().expect("key"));
+        m.proof = Some(proof(
+            NODE_A,
+            2,
+            &EnrollmentKeyPair::generate(KeyKind::Earlier).expect("key"),
+        ));
         assert_eq!(
             admit(&m, &f.anchors, &Revocations::default()),
             Err(AdmissionError::BadProof(id(NODE_A)))
@@ -534,14 +608,14 @@ mod tests {
             .expect("utf-8")
             .replace(&original, &replaced)
             .into_bytes();
-        m.proof = swapped;
+        m.proof = Some(swapped);
         assert_eq!(
             admit(&m, &f.anchors, &Revocations::default()),
             Err(AdmissionError::BadProof(id(NODE_A)))
         );
 
         // The admission proof belongs to a node other than the one in the payload
-        m.proof = proof(NODE_B, 2, &f.enrollment);
+        m.proof = Some(proof(NODE_B, 2, &f.enrollment));
         assert_eq!(
             admit(&m, &f.anchors, &Revocations::default()),
             Err(AdmissionError::NoPolicy(id(NODE_B)))
@@ -565,11 +639,118 @@ mod tests {
         no_mesh.modules.clear();
         let m = AdmissionMaterial {
             policy: f.recovery.sign(payload(vec![no_mesh])).expect("sign"),
-            proof: proof(NODE_A, 2, &f.enrollment),
+            proof: Some(proof(NODE_A, 2, &f.enrollment)),
         };
         assert_eq!(
             admit(&m, &f.anchors, &Revocations::default()),
             Err(AdmissionError::NotMeshMember(id(NODE_A)))
+        );
+    }
+
+    #[test]
+    fn a_policy_with_the_nodes_keys_needs_no_proof() {
+        let recovery = RecoveryKeyPair::generate().expect("key");
+        let anchors = TrustAnchors::from_doc(&TrustAnchorsDoc {
+            v: 1,
+            version: 1,
+            rp_id: RP_ID.into(),
+            origin: ORIGIN.into(),
+            passkeys: vec![],
+            signers: vec![],
+            recovery_key: recovery.doc(),
+        })
+        .expect("anchors");
+        let enrollment = EnrollmentKeyPair::generate(KeyKind::Hybrid).expect("key");
+        let admit = |m: &AdmissionMaterial, r: &Revocations| admit(m, &anchors, r);
+        let none = Revocations::default();
+
+        // Waiting to join: the enrollment keys sign the proof
+        let waiting = AdmissionMaterial {
+            policy: recovery
+                .sign(payload(vec![policy(NODE_A, 1, &enrollment)]))
+                .expect("sign"),
+            proof: Some(proof(NODE_A, 2, &enrollment)),
+        };
+        let joined = admit(&waiting, &none).expect("admitted");
+        // An SLH-DSA half made up, or another payload
+        let mut forged = waiting.clone();
+        let halves = forged.proof.as_mut().expect("proof");
+        halves.signature.truncate(64);
+        assert_eq!(
+            admit(&forged, &none),
+            Err(AdmissionError::BadProof(id(NODE_A)))
+        );
+        let missing = AdmissionMaterial {
+            policy: waiting.policy.clone(),
+            proof: None,
+        };
+        assert_eq!(
+            admit(&missing, &none),
+            Err(AdmissionError::MissingProof(id(NODE_A)))
+        );
+
+        // Signed again with the keys the machine joined with: the same member without a proof
+        let mut signed = policy(NODE_A, 2, &enrollment);
+        signed.enrollment_public_key = None;
+        signed.keys = Some(NodeKeys {
+            mesh_public_key: joined.mesh_public_key,
+            identity_public_key: joined.identity_public_key,
+        });
+        let alone = AdmissionMaterial {
+            policy: recovery.sign(payload(vec![signed.clone()])).expect("sign"),
+            proof: None,
+        };
+        let member = admit(&alone, &none).expect("admitted");
+        assert_eq!(member.mesh_public_key, joined.mesh_public_key);
+        assert_eq!(member.identity_public_key, joined.identity_public_key);
+        assert_eq!(member.proof_hash, None);
+        let mut applied = AppliedMembers::default();
+        applied.record(&joined);
+        assert_eq!(applied.check(&member), Ok(VersionCheck::Newer));
+        applied.record(&member);
+        assert!(matches!(
+            applied.check(&joined),
+            Err(VersionError::Older { .. })
+        ));
+        let record = serde_json::to_value(AppliedRecord::of(&member)).expect("json");
+        assert!(record.get("proof_hash").is_none());
+
+        let mut both = alone.clone();
+        both.proof = waiting.proof.clone();
+        assert_eq!(
+            admit(&both, &none),
+            Err(AdmissionError::NeedlessProof(id(NODE_A)))
+        );
+        let mut revocations = Revocations::default();
+        revocations.apply(&Revocation::Node {
+            node_id: id(NODE_A),
+        });
+        assert_eq!(
+            admit(&alone, &revocations),
+            Err(AdmissionError::Revoked(id(NODE_A)))
+        );
+        // Nothing says which of two nodes the material is for
+        let mut other = signed;
+        other.node_id = id(NODE_B);
+        let two = AdmissionMaterial {
+            policy: recovery
+                .sign(payload(vec![policy(NODE_A, 1, &enrollment), other]))
+                .expect("sign"),
+            proof: None,
+        };
+        assert_eq!(admit(&two, &none), Err(AdmissionError::NotOnePolicy));
+
+        // One classical signature is not enough on a site with hybrid keys
+        let earlier = EnrollmentKeyPair::generate(KeyKind::Earlier).expect("key");
+        let weak = AdmissionMaterial {
+            policy: recovery
+                .sign(payload(vec![policy(NODE_A, 3, &earlier)]))
+                .expect("sign"),
+            proof: Some(proof(NODE_A, 2, &earlier)),
+        };
+        assert_eq!(
+            admit(&weak, &none),
+            Err(AdmissionError::EarlierEnrollmentKey(id(NODE_A)))
         );
     }
 
@@ -602,7 +783,7 @@ mod tests {
             &f,
             &AdmissionMaterial {
                 policy: f.recovery.sign(payload(vec![other])).expect("sign"),
-                proof: proof(NODE_A, 2, &f.enrollment),
+                proof: Some(proof(NODE_A, 2, &f.enrollment)),
             },
         );
         assert!(matches!(

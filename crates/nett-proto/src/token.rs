@@ -8,7 +8,7 @@
 //!   fingerprint of the trust anchor list. The one used by a machine that is already a member holds
 //!   no secrets, and the machine connects to the Hub with its own identity key; the one used by a
 //!   new machine (enrollment token, design/auth.md section 8.1) additionally has the enrollment
-//!   private key and an expiry time.
+//!   secret, the kind of keys it stands for, and an expiry time.
 
 use std::fmt;
 
@@ -123,8 +123,11 @@ pub struct JoinToken {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enroll {
-    /// Enrollment private key: a 32-byte Ed25519 seed.
+    /// The 32 bytes the enrollment private keys come from (design/auth.md section 8.1).
     pub key: Secret32,
+    /// Whether they are the two of a site with hybrid keys (ADR 0040), instead of an Ed25519 seed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_quantum: bool,
     /// Expiry time (Unix seconds).
     pub expires_at: i64,
 }
@@ -240,21 +243,27 @@ mod tests {
 
     #[test]
     fn the_enrollment_key_round_trips_and_stays_out_of_debug_output() {
-        let join = JoinToken {
-            url: "https://hub.example.com".into(),
-            hub_key: Bytes32([7; 32]),
-            node_id: "node_01J9Z3K8Q2T7V4X6Y8A0B2C401".into(),
-            anchors: "AAAAAAAAAAAAAAAAAAAAAA".into(),
-            tls_fingerprint: None,
-            enroll: Some(Enroll {
-                key: Secret32(Zeroizing::new([0xab; 32])),
-                expires_at: 1_800_000_000,
-            }),
-        };
-        let text = join.encode();
-        assert_eq!(JoinToken::decode(&text), Ok(join.clone()));
-        let debug = format!("{join:?}");
-        assert!(!debug.contains("171"), "{debug}");
-        assert!(debug.contains("Secret32(..)"), "{debug}");
+        for post_quantum in [false, true] {
+            let join = JoinToken {
+                url: "https://hub.example.com".into(),
+                hub_key: Bytes32([7; 32]),
+                node_id: "node_01J9Z3K8Q2T7V4X6Y8A0B2C401".into(),
+                anchors: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                tls_fingerprint: None,
+                enroll: Some(Enroll {
+                    key: Secret32(Zeroizing::new([0xab; 32])),
+                    post_quantum,
+                    expires_at: 1_800_000_000,
+                }),
+            };
+            let text = join.encode();
+            assert_eq!(JoinToken::decode(&text), Ok(join.clone()));
+            // A token for keys of the earlier kind is one that releases before 0.20 read
+            let json = serde_json::to_string(&join).expect("json");
+            assert_eq!(json.contains("post_quantum"), post_quantum, "{json}");
+            let debug = format!("{join:?}");
+            assert!(!debug.contains("171"), "{debug}");
+            assert!(debug.contains("Secret32(..)"), "{debug}");
+        }
     }
 }

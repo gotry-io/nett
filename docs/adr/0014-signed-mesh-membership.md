@@ -15,17 +15,17 @@ Two related requirements: the enrollment handshake uses Noise IK, which needs th
 
 Enrollment:
 
-1. The signing tool on the user's computer allocates a node ID and a mesh address and generates a one-time enrollment signing key pair (Ed25519) (ADR 0024, design/hub.md section 6);
+1. The signing tool on the user's computer allocates a node ID and a mesh address and generates a one-time enrollment secret, from which two signing key pairs are derived, Ed25519 and SLH-DSA (ADR 0024, ADR 0040, design/hub.md section 6);
 2. The initial node policy contains the node ID, mesh address, modules and the enrollment public key, signed with a signing computer's key or the recovery key (ADR 0036);
-3. The token carries: the Hub address, the **full Hub identity public key**, the trust anchor list fingerprint, and the enrollment private key. The Hub sees only the enrollment public key;
-4. At enrollment the node generates an identity key and a mesh key, signs `{node ID, identity public key, mesh public key}` with the enrollment private key to form the **admission proof**, and then discards the enrollment private key;
-5. The Hub verifies the admission proof with the enrollment public key in the policy, then distributes "signed policy + admission proof" to the other members as this member's admission material.
+3. The token carries: the Hub address, the **full Hub identity public key**, the trust anchor list fingerprint, and the enrollment secret. The Hub sees only the enrollment public key;
+4. At enrollment the node generates an identity key and a mesh key, signs `{node ID, identity public key, mesh public key}` with the enrollment private keys to form the **admission proof**, and then discards the secret;
+5. The Hub verifies the admission proof with the enrollment public key in the policy, then distributes "signed policy + admission proof" to the other members as this member's admission material. A signing computer signs the two public keys into the policy the next time it runs, which then proves them alone (ADR 0040).
 
 The chain a member verifies:
 
 | Peer attribute | Proven by |
 |---|---|
-| A node's mesh public key and mesh address | trust anchor → signed node policy containing the mesh module → admission proof |
+| A node's mesh public key and mesh address | trust anchor → signed node policy containing the mesh module and the keys, or the enrollment public key → admission proof |
 | A device's mesh public key and mesh address | trust anchor → signed artifact of `device.add` or `device_credential.create` |
 | LAN prefixes in `AllowedIPs` | trust anchor → signed artifact of `node.advertise_routes` |
 | Edge address (ADR 0015) | trust anchor → the `edge` role and address assignment in the signed node policy |
@@ -38,7 +38,7 @@ The chain a member verifies:
 ## Rationale
 
 - All a compromised Hub can do to the mesh is "disconnect it": it cannot add members, widen access or hijack prefixes, consistent with ADR 0006. This assumes the user's signing device is not compromised (auth.md section 2);
-- The enrollment private key appears only in the token and on the node, so the Hub cannot replace the node's public key;
+- The enrollment secret appears only in the token and on the node, so the Hub cannot replace the node's public key;
 - Once the token carries the full Hub public key, both enrollment and routine connections can use IK, needing a single round trip.
 
 ## Alternatives considered
@@ -50,7 +50,7 @@ The chain a member verifies:
 ## Consequences
 
 - The enrollment token gets longer (about 52 more characters for the public key);
-- Each member stores and verifies the admission material of all peers. For 50 members this is about tens of KiB, counted toward the memory limit for mesh state;
+- Each member stores and verifies the admission material of all peers. For 50 members this is about 600 KB with post-quantum signatures (ADR 0040), counted toward the memory limit for mesh state;
 - When the Hub is rebuilt from a backup, admission material is restored with the database and members do not need to re-enroll; when the backup is behind the nodes, the signing computers' copies of the site bring back what was signed since (protocol.md section 6.4);
 - A revocation takes effect only on members that received it. A compromised Hub can withhold a revocation from members that never received it (for example members that join later);
 - Device credentials (`device_credential.create`), advertised routes and access rules must all be delivered as signed artifacts, and the action catalog in changes.md is adjusted accordingly.

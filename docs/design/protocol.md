@@ -64,7 +64,7 @@ node                                                     Hub
 | `protocol_versions` | Range of supported protocol versions |
 | `node_version` | nett version |
 | `node_id` | Node ID; at enrollment, the ID pre-assigned in the token |
-| `admission_proof` | Carried only at enrollment: the signature by the enrollment private key over `{node ID, identity public key, mesh public key}`, that is, the JSON of the admission proof in `auth.md` section 10.5 (`auth.md` section 8.2); the identity public key in it must be the one used in the handshake |
+| `admission_proof` | Carried only at enrollment: the signature by the enrollment private keys over `{node ID, identity public key, mesh public key}`, that is, the JSON of the admission proof in `auth.md` section 10.5 (`auth.md` section 8.2); the identity public key in it must be the one used in the handshake |
 | `boot_id` | Random ID of this process start, used to detect restarts |
 | `applied_generation` | Reserved: 0, since every session starts with a full snapshot (section 6) |
 
@@ -130,7 +130,7 @@ A fatal error (such as a revoked node or a refused enrollment) is sent and then 
 | Tasks | Hub → node | `Task` | A request to execute a change set step on the node (section 7); added with change sets (ADR 0024) |
 | | node → Hub | `TaskUpdate` | Accepted, running, succeeded, failed, interrupted (`interrupted`), and the result; added with change sets (ADR 0024) |
 | Backup | node → Hub | `BackupFetch` | Asks for the latest encrypted backup of the Hub, with the SHA-256 of the one the node has; sent on connect and every 6 hours (the Hub never initiates connections to nodes, hub.md section 8.2) |
-| | Hub → node | `Backup` | The encrypted backup and its SHA-256, when the node does not have it yet; up to 4 MiB, sent in chunks (section 4.1) |
+| | Hub → node | `Backup` | The encrypted backup and its SHA-256, when the node does not have it yet; up to 7 MiB, sent in chunks (section 4.1) |
 | Mesh | Hub → node | The mesh partition in `DesiredState` | Addresses, peer public keys and admission material, candidate paths, relay list |
 | | node → Hub | `LinkReport` | The current path, transport, and quality of a link; this machine's mapped address and NAT type (`mesh.md` section 6.1). The content is the JSON of the mesh's status document (`status.md` section 6), which nett-node reads from the mesh in the same process, sent when it changes, judged without the counts and measurements, and at least every 10 minutes (hub.md section 5) |
 | | Hub → node | `SampleRequest` | Asks for `LinkSample` every `every_ms` for the next `for_ms`; a later request replaces the one before. The Hub sends one every 5 seconds, with 2 and 10 seconds, while a live view is open; the node holds the interval to 1-10 seconds and the request to at most 60 seconds (hub.md section 5) |

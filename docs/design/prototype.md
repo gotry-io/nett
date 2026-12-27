@@ -26,7 +26,7 @@ Each question gets a measured conclusion. Items that fail get a design change fi
 
 | Component | Part implemented in the gate |
 |---|---|
-| `nett-trust` | Signed payloads (RFC 8785 canonical JSON), trust anchor list; verification of recovery key signatures (ECDSA P-256) and WebAuthn assertions (ES256, EdDSA); admission proofs (Ed25519); identity revocations; versions only increase |
+| `nett-trust` | Signed payloads (RFC 8785 canonical JSON), trust anchor list; verification of recovery key signatures (P-384 and SLH-DSA together, auth.md section 10.3) and WebAuthn assertions (ES256, EdDSA); admission proofs; identity revocations; versions only increase |
 | `nett-mesh` | Platform-independent core: candidate paths, in-tunnel and out-of-tunnel measurement, extra probing on suspected failure, scoring, switching rules (mesh.md section 8.2), decider and endpoint correction, re-handshake when switching to a relay, proposal and confirmation and time-slot rotation when both sides are `dial-only`, mapped address and NAT type, hole punching. Linux kernel backend: configures the WireGuard interface, peers, addresses and routes through netlink; sends and receives probes on the WireGuard port (sending uses a raw socket, receiving copies only probe packets through nftables, mesh.md section 7.1) |
 | `nett-relay` | Single-port UDP forwarding (mesh.md section 5.1), address binding rules (section 5.2), authenticated probe replies and mapped address echo, TLS (WebSocket) transport entry |
 | `nett-transport` | Conversion between local loopback UDP and WebSocket/TLS (mesh.md section 5.3), including the standby connection kept with the TLS relay |
@@ -49,11 +49,11 @@ The gate's test scenarios are kept as regression tests (section 7).
 
 `nett-lab` reads a topology description and generates a configuration file for each node:
 
-1. A lab recovery key (P-256) as the trust anchor. The trust anchor list contains only this recovery key, with `origin` set to `https://hub.example.com`;
-2. Each node's node ID, mesh key pair and enrollment key pair (Ed25519). In the lab environment these keys are generated centrally by `nett-lab` and used only for experiments;
-3. Each node's signed node policy (address, role, enrollment public key), signed by the lab recovery key in the signed payload format (auth.md sections 10.1, 10.3); the admission proof is signed by the enrollment private key (auth.md section 8);
+1. A lab recovery key (auth.md section 10.3) as the trust anchor. The trust anchor list contains only this recovery key, with `origin` set to `https://hub.example.com`;
+2. Each node's node ID, mesh key pair and, for a node admitted by a proof, enrollment key pair. In the lab environment these keys are generated centrally by `nett-lab` and used only for experiments;
+3. Each node's signed node policy (address, role, public keys), signed by the lab recovery key in the signed payload format (auth.md sections 10.1, 10.3). A node in the admission tests is admitted by a proof beside its policy instead, signed by its enrollment private keys (auth.md section 8);
 4. Candidate paths and relay assignments, equivalent to the Hub's computed results, written directly in the topology description;
-5. Counterexamples for admission tests: wrong signature, unknown trust anchor, missing admission proof, admission proof that does not match the mesh public key, revoked node ID, version lower than the one in effect.
+5. Counterexamples for admission tests: wrong signature, in either half of it, unknown trust anchor, missing admission proof, admission proof that does not match the mesh public key, revoked node ID, version lower than the one in effect.
 
 An illustration of the topology description:
 
@@ -163,7 +163,7 @@ Tailscale has no counterpart for these scenarios, so explicit criteria are set.
 | 42 | A pair nobody uses | Same topology as 25, once with kernel WireGuard and once with both ends on the userspace data plane; one ping from A to B, then nothing for 75 s; the tunnel is watched for 60 s; all UDP between A and B is blocked, still with no traffic, and B pings A first; after 75 s more without traffic the block ends, and A pings B (mesh.md section 7) | In the 60 s the tunnel carries between 1 byte and 3 KB both ways, where a pair in use takes over 10 KB, and A does not switch; after the block A is on a relay within 15 s, and B's first pings come back; A returns to direct within 60 s of the first ping after the block ends |
 | 43 | A machine that is off | Same topology as 25, once with kernel WireGuard and once with both ends on the userspace data plane; after a ping from A to B and 30 s, B's cable is out for 180 s, then A's; from the moment each is back in, A pings B until an answer comes (mesh.md section 7) | In the last 60 s of B's absence A sends at most 15 KB, where probing as in the first seconds takes over 50 KB, and records no path switch; B answers within 12 s of either return |
 
-`nett-lab` also runs scenarios described with the design they check: `access` (local-signing.md section 8), `devices` (devices.md section 10), `hub` (hub.md section 10), `hub-relay` (names-and-diagnostics.md section 7, ADR 0029), `signers` (ADR 0036), `throughput` (obfuscation.md section 9) and `relay-smoke` (forwarding through a relay).
+`nett-lab` also runs scenarios described with the design they check: `access` (local-signing.md section 8), `devices` (devices.md section 10), `hub` (hub.md section 10), `hub-relay` (names-and-diagnostics.md section 7, ADR 0029), `signers` (ADR 0036), `recovery-key` (site.md section 9), `throughput` (obfuscation.md section 9) and `relay-smoke` (forwarding through a relay).
 
 ### 6.4 Lab B scenarios
 

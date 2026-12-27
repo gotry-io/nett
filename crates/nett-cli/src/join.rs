@@ -141,13 +141,8 @@ mod tests {
                 new_node_id().expect("id"),
             )
             .expect("add");
-        sign(
-            &mut state,
-            &site.recovery().expect("key"),
-            Timestamp::now(),
-            &[],
-        )
-        .expect("sign");
+        let key = site.key(&state.trust_anchors).expect("key");
+        sign(&mut state, &key, Timestamp::now(), &[]).expect("sign");
         let doc = nett_site::compose::desired(&state, &"nas".parse().expect("name"))
             .expect("compose")
             .expect("signed");

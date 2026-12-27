@@ -61,7 +61,7 @@ A member configures WireGuard only for peers whose chain of signatures it can ve
 
 | Peer attribute | Verified against |
 |---|---|
-| Node's mesh public key and address | Trust anchor -> signed node policy with the mesh module (containing node ID, address, enrollment public key) -> admission proof (signature by the enrollment private key over node ID, identity public key and mesh public key) |
+| Node's mesh public key and address | Trust anchor -> signed node policy with the mesh module, which contains node ID, address and the node's public keys; or, until a signing computer has signed those, the enrollment public key -> admission proof (signature by the enrollment private keys over node ID, identity public key and mesh public key, auth.md section 8.2) |
 | Edge address | The `edge` role and address assignment in the signed node policy |
 | Device's mesh public key and address | The signed artifact of `device.add` / `device_credential.create` |
 | LAN prefix | The signed artifact of `node.advertise_routes` |
@@ -75,7 +75,7 @@ The mesh keeps the authorizations it has accepted on the local machine as the ba
 
 | Saved content | Purpose |
 |---|---|
-| The machine's node ID and trust anchor list | Fixed when the desired state is first accepted. Afterwards a desired state with a different list is accepted only when it carries the trust anchor update that made the list: a higher version, the same recovery key, signed by it (auth.md section 11.2); it is otherwise rejected as a whole. With a new list, every artifact in effect that no key in it signed stops counting before the artifacts of that desired state apply: a member whose node policy it was is removed, an access rule set or advertised routes stop applying, a device credential stops being used. The node ID and list are cleared only by `nett leave` run as root on the machine (auth.md section 8.3) |
+| The machine's node ID and trust anchor list | Fixed when the desired state is first accepted. Afterwards a desired state with a different list is accepted only when it carries what leads from the list held here to that one: the handovers after it, each signed by the recovery key before and the one after, and the trust anchor update that made the list, with a higher version and signed by the same recovery key (auth.md section 11.2); it is otherwise rejected as a whole. With a new list, every artifact in effect that no key in it signed stops counting before the artifacts of that desired state apply: a member whose node policy it was is removed, an access rule set or advertised routes stop applying, a device credential stops being used. The node ID and list are cleared only by `nett leave` run as root on the machine (auth.md section 8.3) |
 | Revocations | Kept permanently, take effect at startup before any authorization |
 | The version and hash in effect for each signed artifact: each member's admission material, the access rule set, each member's advertised prefixes | Versions only increase, also across restarts: artifacts of an old version, and artifacts of the same version with different content, are rejected |
 | The most recent desired state accepted as a whole | When the desired state file is rejected as a whole (unreadable, malformed, not for this machine, different trust anchors), it is used instead at startup, and the state already in effect continues to be used at run time |
@@ -84,7 +84,7 @@ The mesh keeps the authorizations it has accepted on the local machine as the ba
 - **Startup**: read the trust store first, then the desired state file. The machine's node ID is taken from the trust store, or from the desired state file when there is no trust store;
 - **Establishment**: when there is no trust store, it is established from the first desired state accepted as a whole, and this time the expiry time of the local node policy is not checked. This is the case at the first start after an already-running member is upgraded, so the first desired state must arrive through a trusted channel (local-signing.md section 5; when joining a Hub, it is checked against the trust anchor fingerprint in the enrollment token, auth.md section 8.1);
 - **Expiry of the local node policy**: after the trust store is established, when a new version of the local node policy appears its expiry is checked (auth.md section 10.2, item 6); an expired one is not accepted and the version already in effect continues to be used;
-- **Read/write failure**: when the trust store cannot be written, the mesh keeps running as usual (hard rule 8), verifies against the state in memory, and lists it as a problem needing attention (status.md section 6): a restart in this period may accept artifacts of an old version. A corrupted trust store is kept as `trust.json.bad` and re-established as under "Establishment", also listed as a problem;
+- **Read/write failure**: when the trust store cannot be written, the mesh keeps running as usual (hard rule 8), verifies against the state in memory, and lists it as a problem needing attention (status.md section 6): a restart in this period may accept artifacts of an old version. A corrupted trust store is kept as `trust.json.bad` and re-established as under "Establishment", also listed as a problem. To a release before 0.20 a trust store with hybrid keys is one it cannot read, and after re-establishing it, that release would trust whatever list of the earlier kind it is given. `nett site recovery-key` therefore waits until every machine has connected with a release that reads them, after which none goes back by itself (site.md section 3.2); do not install an earlier release by hand on a machine of a hybrid site;
 - Size and count have limits (section 17).
 
 ### 4.3 Key exchange
@@ -497,7 +497,7 @@ The userspace WireGuard implementation is gotatun (userspace.md section 3).
 | Candidate paths per pair of members | 6 |
 | Probe traffic | About 1 KiB/s per pair of active links; about 2.5 KB/s for 15 seconds after switching away because of a failure (section 7) |
 | nett daemon | Idle private memory <= 8 MB (hard rule 14); mesh state (including admission material and revocations) no more than 1 MiB at 50 members; forwarding buffers, the TLS transport's included, have limits; served ports: 16, with 1024 connections of 16 KiB of buffers each (section 12.1) |
-| Desired state file and trust store | 4 MiB each; 256 members; 4096 revocations; candidate paths per member as above |
+| Desired state file and trust store | 4 MiB each, which holds 256 members' node policies with hybrid signatures of 11 KB (auth.md section 10.5); 256 members; 4096 revocations; candidate paths per member as above |
 | nett-relay | Idle private memory <= 5 MB (hard rule 14); 1024 connections, 64 of them waiting for authentication |
 | Relay, in the nett daemon | 1024 members, which bounds the `mac1` trials of a handshake; 16384 sessions, 4096 pending handshakes, 4096 forwarded through probes and 4096 forwarded key requests |
 

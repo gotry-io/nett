@@ -163,7 +163,7 @@ Every criterion is met; each says where.
 - [x] Post-quantum key exchange (ADR 0039): between members, with the Hub, and a preshared key for devices. It comes with 0.18, to which no earlier release connects
 - Post-quantum signatures, identities and Hub backups (ADR 0040), each step a release of its own:
   - [x] Release signatures of two kinds, both required, and Hub backups sealed with X25519 and ML-KEM-768 together, with `nett site backup-key` to move a site to such a key. It comes with 0.19
-  - [ ] Site signatures of two kinds, a trust root that moves to a new recovery key signed by the old and the new, and a member's keys in its signed node policy
+  - [x] Site signatures of two kinds (P-384 and SLH-DSA), a trust root that moves to a new recovery key signed by the old and the new, and a member's keys in its signed node policy, with `nett site recovery-key` to move a site. It comes with 0.20
   - [ ] A secret derived from the relay key in the key exchange between members and in the channel to the Hub, so that breaking X25519 is not enough to stand in for a machine
 - Then QUIC transport
 - Hole punching when both sides are behind symmetric NAT (port guessing)
