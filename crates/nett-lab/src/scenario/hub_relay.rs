@@ -9,6 +9,8 @@
 //! - a and b, both behind symmetric NATs, reach each other through a relay over UDP;
 //! - The daemon of the relay they use stops: the decider proposes the other relay through the Hub,
 //!   both move there together without rotating by time slot, and the pair stays reachable;
+//! - While that daemon starts again, it never tells nett-relay that the relay serves no TLS, and
+//!   nett-relay keeps running;
 //! - c, on a's LAN behind the same NAT, gets a LAN direct candidate from the addresses both report, and
 //!   the pair moves onto the LAN;
 //! - With all of a's UDP blocked upstream, the pair moves to TLS and stays reachable;
@@ -240,6 +242,16 @@ pub fn hub_relay(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
     // Bring the stopped relay back for what follows: its daemon connects to the Hub again, and its
     // TLS entry follows the new hand-off port
     lab.spawn(relay_node(&used)?, nett)?;
+    // Until the relay has its ports again, the daemon says so. An answer that it serves no TLS would
+    // end nett-relay, and with it every member's TLS connection (design/status.md section 3.1)
+    let (withdrawn, given) = tls_entry_while_starting(relay_node(&used)?)?;
+    report.check(
+        "hub-switch:tls-entry-kept",
+        withdrawn == 0 && given,
+        format!(
+            "{used} started again: {withdrawn} answers that it serves no TLS; port given: {given}"
+        ),
+    );
 
     // c is on a's LAN: the Hub composes a LAN direct candidate from the addresses both report, and the
     // pair moves onto it (both dial-only: the decider proposes it through the tunnel)
@@ -455,7 +467,13 @@ pub fn hub_relay(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
         ),
     );
     crate::fault::unblock_udp_upstream(&lab.underlay, "r1")?;
-    for (name, child) in &lab.relays {
+    for (name, child) in &mut lab.relays {
+        let ended = child.try_wait().context("asking after nett-relay")?;
+        report.check(
+            &format!("tls-entry-running:{name}"),
+            ended.is_none(),
+            ended.map_or_else(|| "running".to_owned(), |status| format!("ended: {status}")),
+        );
         report.record(&format!("memory:relay:{name}"), memory(child.id()));
     }
 
@@ -477,6 +495,26 @@ pub fn hub_relay(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Rep
         format!("{:?}", relay_gone),
     );
     Ok(report)
+}
+
+/// Asks the daemon of `node`, which is starting, for the relay's TLS entry as nett-relay does, without
+/// a pause, until it gives one: how often it answered that the relay serves no TLS, and whether it
+/// gave the entry in time.
+fn tls_entry_while_starting(node: &LabNode) -> anyhow::Result<(u32, bool)> {
+    let cert = nett_relay::cert::RelayCert::load(&crate::material::relay_cert_dir(node))
+        .context("the relay's certificate")?;
+    let socket = nett_mesh::helper::socket_path(&node.dir.join("mesh.sock"));
+    let deadline = Instant::now() + FALLBACK;
+    let mut withdrawn = 0;
+    while Instant::now() < deadline {
+        match nett_mesh::helper::fetch_tls_entry(&socket, cert.fingerprint()) {
+            Ok(Some(_)) => return Ok((withdrawn, true)),
+            Ok(None) => withdrawn += 1,
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok((withdrawn, false))
 }
 
 /// nett-relay, a relay node's TLS entry, with its certificate created beforehand as the nett

@@ -33,8 +33,8 @@ On Linux nett-relay, the relay's public TCP entry (ADR 0032), runs as a user sys
 {"v": 1, "query": "tls_entry", "fingerprint": "sha256:…"}
 ```
 
-- `tls_entry` (only from `nett-relay.service`): the reply is the relay's TLS port, the local address nett-relay listens on for the reverse proxy when the relay sits behind one, and the loopback port of the relay in the daemon that nett-relay hands connections to (mesh.md section 5.3), or `null` while this machine's relay serves no TLS or has not opened that port yet. The request carries the fingerprint of the relay's TLS certificate, which the daemon shows in status (section 6) and the Hub learns from there, which is why the query is answered only for the relay's unit;
-- nett-relay asks when it starts and again every 5 seconds: it follows a changed hand-off port, which changes when the daemon restarts, and starts again on a changed TLS port or listening address.
+- `tls_entry` (only from `nett-relay.service`): the reply is the relay's TLS port, the local address nett-relay listens on for the reverse proxy when the relay sits behind one, and the loopback port of the relay in the daemon that nett-relay hands connections to (mesh.md section 5.3), or `null` when this machine's relay serves no TLS. Until the daemon has read its desired state and the relay has opened that port, as when the daemon starts, the reply is the error `busy`. The request carries the fingerprint of the relay's TLS certificate, which the daemon shows in status (section 6) and the Hub learns from there, which is why the query is answered only for the relay's unit;
+- nett-relay asks when it starts and again every 5 seconds: it follows a changed hand-off port, which changes when the daemon restarts, and starts again on a changed TLS port or listening address. It ends on `null`, and the members' TLS connections with it; on an error, or while the daemon does not answer, it goes on with the ports it has.
 
 ## 4. Messages and versions
 

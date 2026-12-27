@@ -246,8 +246,12 @@ impl Runtime {
                             let _ = reply.try_send(worker.engine.relay_assignment());
                         }
                         Ok(Msg::TlsEntry(fingerprint, reply)) => {
-                            let _ = reply
-                                .try_send(worker.engine.tls_entry(fingerprint, Instant::now()));
+                            // Before the first desired state the engine knows of no relay, which is
+                            // no answer to whether this machine has one
+                            if worker.started {
+                                let _ = reply
+                                    .try_send(worker.engine.tls_entry(fingerprint, Instant::now()));
+                            }
                         }
                         Ok(Msg::Transport(reply)) => {
                             let _ = reply.try_send(worker.engine.transport_config());
@@ -851,5 +855,51 @@ fn forward(
     };
     if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
         dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConfigError;
+    use crate::helper::HelperSource as _;
+    use crate::key::PrivateKey;
+    #[cfg(target_os = "linux")]
+    use crate::linux::SystemClock;
+    #[cfg(target_os = "macos")]
+    use crate::macos::SystemClock;
+    use crate::testutil::{FakeDataPlane, mesh_key, node_id};
+
+    /// The helper socket answers from the moment the daemon starts: until the desired state has been
+    /// read, the mesh does not know whether this machine is a relay, and gives no answer rather than
+    /// that it is none, which ends nett-relay (design/status.md section 3.1).
+    #[test]
+    fn whether_the_relay_serves_tls_is_unknown_until_the_desired_state_is_read() {
+        let serve = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let engine = Engine::new(
+            node_id(1),
+            PrivateKey::from_bytes([1; 32]),
+            FakeDataPlane::new(mesh_key(1)),
+        );
+        let mut mesh = Runtime::spawn(
+            engine,
+            crate::event::VecSink::default(),
+            SystemClock,
+            0,
+            serve.handle().clone(),
+        )
+        .expect("spawn");
+        let (reload, _requests) = tokio::sync::mpsc::channel(1);
+        let source = mesh.status_source(reload);
+        let fingerprint = nett_core::transport::CertFingerprint([7; 32]);
+        assert_eq!(source.tls_entry(fingerprint), None);
+        mesh.apply(Delivery {
+            desired: Err(ConfigError::ListenPort),
+            limits: Ok(crate::limits::Limits::default()),
+            reply: None,
+        });
+        assert_eq!(source.tls_entry(fingerprint), Some(None));
     }
 }

@@ -83,7 +83,8 @@ pub trait HelperSource: Send + 'static {
     /// background thread is busy.
     fn relay(&self) -> Option<Option<RelayAssignment>>;
     /// Where nett-relay listens (`None` inside when this machine's relay serves no TLS), recording
-    /// the fingerprint nett-relay reported; `None` when the background thread is busy.
+    /// the fingerprint nett-relay reported; `None` when the background thread is busy, or before it
+    /// has read the desired state.
     fn tls_entry(&self, fingerprint: CertFingerprint) -> Option<Option<EntryListen>>;
     /// The TLS transport's configuration (`None` inside before the interface is ready); `None` when
     /// the background thread is busy.
@@ -172,16 +173,13 @@ fn answer(
             let Some(fingerprint) = request.fingerprint else {
                 return reply_error(stream, "bad_request", "the query needs a fingerprint");
             };
-            let Some(listen) = source.tls_entry(fingerprint) else {
-                return reply_error(stream, "busy", "the nett daemon is busy; try again");
+            let Some(entry) = tls_entry(source, handoff, fingerprint) else {
+                return reply_error(
+                    stream,
+                    "busy",
+                    "the nett daemon is starting or busy; try again",
+                );
             };
-            // The entry has nothing to hand connections to until the relay has its port
-            let handoff_port = handoff.load(Ordering::Acquire);
-            let entry = listen.filter(|_| handoff_port != 0).map(|listen| TlsEntry {
-                tls_port: listen.tls_port,
-                proxied: listen.proxied,
-                handoff_port,
-            });
             serde_json::to_vec(&TlsEntryReply { v: VERSION, entry })
         }
         "tls_entry" => {
@@ -200,6 +198,26 @@ fn answer(
     bytes.push(b'\n');
     let mut out = stream;
     out.write_all(&bytes)
+}
+
+/// The TLS entry for nett-relay, `None` inside only when this machine's relay serves no TLS:
+/// nett-relay ends then, and every member's TLS connection with it. `None` while the daemon cannot
+/// tell, or the relay has not opened the port connections are handed to, as when it starts:
+/// nett-relay goes on with what it has and asks again.
+fn tls_entry(
+    source: &impl HelperSource,
+    handoff: &AtomicU16,
+    fingerprint: CertFingerprint,
+) -> Option<Option<TlsEntry>> {
+    let Some(listen) = source.tls_entry(fingerprint)? else {
+        return Some(None);
+    };
+    let handoff_port = handoff.load(Ordering::Acquire);
+    (handoff_port != 0).then_some(Some(TlsEntry {
+        tls_port: listen.tls_port,
+        proxied: listen.proxied,
+        handoff_port,
+    }))
 }
 
 /// The systemd system unit the peer process runs in, when its user ID is still the peer's: a process
@@ -248,7 +266,8 @@ fn status_uid(status: &str) -> Option<u32> {
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// nett-relay: asks for the TLS entry's ports, reporting the fingerprint of its TLS certificate.
+/// nett-relay: asks for the TLS entry's ports, reporting the fingerprint of its TLS certificate;
+/// `None` when this machine's relay serves no TLS.
 pub fn fetch_tls_entry(
     path: &Path,
     fingerprint: CertFingerprint,
@@ -269,6 +288,8 @@ mod tests {
     #[derive(Default, Clone)]
     struct Fake {
         seen: Arc<Mutex<Vec<CertFingerprint>>>,
+        /// The mesh's own answer in place of an entry behind a proxy.
+        answer: Option<Option<Option<EntryListen>>>,
     }
 
     impl HelperSource for Fake {
@@ -290,10 +311,10 @@ mod tests {
 
         fn tls_entry(&self, fingerprint: CertFingerprint) -> Option<Option<EntryListen>> {
             self.seen.lock().expect("lock").push(fingerprint);
-            Some(Some(EntryListen {
+            self.answer.unwrap_or(Some(Some(EntryListen {
                 tls_port: 443,
                 proxied: Some(PROXIED.parse().expect("addr")),
-            }))
+            })))
         }
 
         fn transport(&self) -> Option<Option<TransportConfig>> {
@@ -320,9 +341,36 @@ mod tests {
         );
     }
 
+    /// nett-relay ends when it hears that this machine's relay serves no TLS, and every member's TLS
+    /// connection with it: a daemon that is starting does not say so before it has read its desired
+    /// state, nor before the relay has opened its hand-off port (design/status.md section 3.1).
+    #[test]
+    fn a_starting_daemon_does_not_withdraw_the_tls_entry() {
+        let fingerprint = CertFingerprint([0xcc; 32]);
+        let handoff = AtomicU16::new(0);
+        let ask = |answer, handoff: &AtomicU16| {
+            let source = Fake {
+                answer: Some(answer),
+                ..Fake::default()
+            };
+            tls_entry(&source, handoff, fingerprint)
+        };
+        let listen = EntryListen {
+            tls_port: 443,
+            proxied: None,
+        };
+        assert_eq!(ask(None, &handoff), None, "the desired state is not read");
+        assert_eq!(ask(Some(Some(listen)), &handoff), None, "no hand-off port");
+        assert_eq!(ask(Some(None), &handoff), Some(None), "serves no TLS");
+        handoff.store(50123, Ordering::Release);
+        assert_eq!(ask(None, &handoff), None);
+        let entry = ask(Some(Some(listen)), &handoff).flatten().expect("entry");
+        assert_eq!((entry.tls_port, entry.handoff_port), (443, 50123));
+    }
+
     /// nett-relay gets the TLS port, the address it listens on behind a proxy and the relay's
-    /// hand-off port, and its fingerprint is recorded; before the relay has a hand-off port it gets
-    /// nothing to serve.
+    /// hand-off port, and its fingerprint is recorded; before the relay has a hand-off port it is told
+    /// to ask again.
     #[test]
     fn helpers_fetch_their_configuration() {
         let dir_tmp = tempfile::Builder::new()
@@ -351,9 +399,8 @@ mod tests {
         // helper's own user) gets an answer
         let me = rustix::process::geteuid().as_raw();
         match fetch_tls_entry(&path, fingerprint) {
-            Ok(entry) => {
-                assert_eq!(me, 0);
-                assert_eq!(entry, None, "no hand-off port yet");
+            Err(QueryError::Refused { code, .. }) if me == 0 => {
+                assert_eq!(code, "busy", "no hand-off port yet");
                 handoff.store(50123, Ordering::Release);
                 let entry = fetch_tls_entry(&path, fingerprint).expect("entry");
                 assert_eq!(
@@ -367,11 +414,10 @@ mod tests {
                 assert_eq!(*fake.seen.lock().expect("lock"), [fingerprint, fingerprint]);
             }
             Err(QueryError::Refused { code, .. }) => {
-                assert_ne!(me, 0);
                 assert_eq!(code, "permission_denied");
                 assert!(fake.seen.lock().expect("lock").is_empty());
             }
-            Err(e) => panic!("{e}"),
+            other => panic!("{other:?}"),
         }
         drop(server);
         assert!(!path.exists(), "the socket is removed with the server");

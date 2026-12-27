@@ -420,3 +420,59 @@ fn convert(a: &RelayAssignment) -> Assignment {
         member_ports: a.members.iter().filter_map(member_port).collect(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+
+    /// While the daemon starts again it cannot give the relay's ports yet: nett-relay goes on, so its
+    /// connections stay open, takes the new hand-off port, and ends only when it hears that the relay
+    /// serves no TLS (design/status.md section 3.1).
+    #[tokio::test(start_paused = true)]
+    async fn nett_relay_outlasts_a_daemon_that_starts_again() {
+        let dir = tempfile::Builder::new()
+            .prefix("nett-relay-service-")
+            .tempdir()
+            .expect("temp dir");
+        let cert = RelayCert::load_or_create(&dir.path().join("cert")).expect("cert");
+        let port = std::net::TcpListener::bind("[::]:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let entry = |handoff: u16| {
+            format!(r#"{{"v":1,"entry":{{"tls_port":{port},"handoff_port":{handoff}}}}}"#)
+        };
+        let starting = r#"{"v":1,"error":{"code":"busy","message":"starting"}}"#.to_owned();
+        let withdrawn = r#"{"v":1,"entry":null}"#.to_owned();
+        let answers = [
+            entry(50001),
+            starting.clone(),
+            starting,
+            entry(50002),
+            withdrawn,
+        ];
+        let questions = answers.len();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let socket = dir.path().join("helpers.sock");
+        let listener = UnixListener::bind(&socket).expect("socket");
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (stream, _) = listener.accept().expect("accept");
+                count.fetch_add(1, Ordering::AcqRel);
+                let mut request = String::new();
+                BufReader::new(&stream)
+                    .read_line(&mut request)
+                    .expect("request");
+                (&stream).write_all(answer.as_bytes()).expect("reply");
+            }
+        });
+        let ended = run_entry(socket, cert, std::future::pending())
+            .await
+            .expect("served");
+        assert_eq!(ended, Ended::PortsChanged);
+        assert_eq!(asked.load(Ordering::Acquire), questions, "it ended early");
+    }
+}
