@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-27
+
 This release connects to 0.19 and 0.18, so the machines, the Hub and the computers that sign the site
 can take it in any order. Replace a site's recovery key once all of them run it.
 
