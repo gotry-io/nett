@@ -4,6 +4,9 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- `nett` is about a quarter smaller, and on Linux its processes hold less memory: most of what a
+  machine counted for them was the program's own code. Throughput is the same.
+
 ## [0.20.0] - 2026-12-27
 
 This release connects to 0.19 and 0.18, so the machines, the Hub and the computers that sign the site

@@ -104,7 +104,38 @@ typenum = { opt-level = 3, debug-assertions = false, overflow-checks = false }
 # Asked before every block which SHA-256 instructions the CPU has
 cpufeatures = { opt-level = 3, debug-assertions = false, overflow-checks = false }
 
+# Built for size: Linux keeps most of a program's code in memory once it runs, so the program's size
+# counts against the memory budget (CLAUDE.md hard rule 14). What carries traffic and what signs is
+# built for speed below
 [profile.release]
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Traffic: WireGuard in userspace, the transports, the relay, and the ciphers and runtime under them
+[profile.release.package]
+gotatun.opt-level = 3
+nett-transport.opt-level = 3
+nett-relay.opt-level = 3
+tokio.opt-level = 3
+bytes.opt-level = 3
+ring.opt-level = 3
+chacha20poly1305.opt-level = 3
+chacha20.opt-level = 3
+poly1305.opt-level = 3
+curve25519-dalek.opt-level = 3
+x25519-dalek.opt-level = 3
+blake2.opt-level = 3
+# Signatures: the same packages as in [profile.dev.package]
+nett-trust.opt-level = 3
+slh-dsa.opt-level = 3
+sha2.opt-level = 3
+digest.opt-level = 3
+block-buffer.opt-level = 3
+hybrid-array.opt-level = 3
+crypto-common.opt-level = 3
+typenum.opt-level = 3
+cpufeatures.opt-level = 3
+# The Hub's database
+libsqlite3-sys.opt-level = 3
