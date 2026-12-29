@@ -57,6 +57,10 @@ fn render(service: &Service, fingerprint: &str) -> String {
         .iter()
         .map(|a| format!("\n    <string>{a}</string>"))
         .collect();
+    let allocator: String = nett_mesh::macos::ALLOCATOR
+        .iter()
+        .map(|(name, value)| format!("\n    <key>{name}</key>\n    <string>{value}</string>"))
+        .collect();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -82,12 +86,12 @@ fn render(service: &Service, fingerprint: &str) -> String {
   <!-- 077: files the service creates are readable by root only -->
   <key>Umask</key>
   <integer>63</integer>
-  <!-- Small allocations share the tiny zone: the nano zone keeps a page per size and CPU it has
-       used, megabytes for a service whose small objects take kilobytes -->
+  <!-- The system allocator, set to hold little memory. Small allocations share the tiny zone: the
+       nano zone keeps a page per size and CPU it has used, megabytes for a service whose small
+       objects take kilobytes. Freed pages are not cached: macOS 27 otherwise counts them as the
+       service's until the system runs short of memory -->
   <key>EnvironmentVariables</key>
-  <dict>
-    <key>MallocNanoZone</key>
-    <string>0</string>
+  <dict>{allocator}
     <!-- Which configuration launchd loaded: `sudo nett install` loads it again when it differs -->
     <key>{CONFIG_VAR}</key>
     <string>{fingerprint}</string>
@@ -211,10 +215,12 @@ mod tests {
         assert!(text.contains("<string>daemon</string>"));
         assert!(text.contains(&format!("<string>{DIR}</string>")));
         assert!(!text.contains("UserName"), "the service starts as root");
-        assert!(
-            text.contains("<key>MallocNanoZone</key>\n    <string>0</string>"),
-            "small allocations stay out of the nano zone"
-        );
+        for (name, value) in nett_mesh::macos::ALLOCATOR {
+            assert!(
+                text.contains(&format!("<key>{name}</key>\n    <string>{value}</string>")),
+                "the service starts with {name}={value}"
+            );
+        }
         assert!(text.contains(&format!(
             "<key>{CONFIG_VAR}</key>\n    <string>{}</string>",
             fingerprint(&DAEMON)

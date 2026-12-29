@@ -85,7 +85,12 @@ jobs:
   # macOS native member (design/userspace.md section 8): clippy, tests, and the utun smoke test that
   # needs root
   macos:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and the newest macOS that GitHub offers; xcode-27 is macOS 27
+        system: [macos-15, xcode-27]
+    runs-on: ${{ matrix.system }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,8 +113,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.key }}
-          restore-keys: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+          key: cargo-${{ github.job }}-${{ matrix.system }}-${{ runner.arch }}-${{ steps.deps.outputs.key }}
+          restore-keys: cargo-${{ github.job }}-${{ matrix.system }}-${{ runner.arch }}-
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
       - run: cargo doc --workspace --no-deps --all-features --locked
@@ -201,6 +206,7 @@ jobs:
           sudo "$nett" install | grep -F 'Restarted the nett service with the new configuration.'
           sudo launchctl print system/io.gotry.nett | grep -F 'NETT_SERVICE_CONFIG =>'
           sudo launchctl print system/io.gotry.nett | grep -F 'MallocNanoZone => 0'
+          sudo launchctl print system/io.gotry.nett | grep -F 'MallocLargeCache => 0'
           sudo "$nett" install | grep -F 'The service is running. Nothing changed.'
           for _ in $(seq 20); do
             sudo test -S /var/run/nett/mesh.sock && break
@@ -230,6 +236,7 @@ jobs:
           sudo lsof -nP -a -p "$pid" -iUDP@127.0.0.1 | grep -F 'UDP 127.0.0.1:'
           # Small allocations stay out of the nano zone (architecture.md section 13.1)
           { sudo vmmap --summary "$pid"; } > vmmap.txt
+          grep -F 'Physical footprint' vmmap.txt
           # Before macOS 27 vmmap writes MALLOC_TINY and MALLOC_NANO, since then Malloc Tiny and
           # Malloc Nano
           grep -iE 'malloc[_ ]tiny' vmmap.txt

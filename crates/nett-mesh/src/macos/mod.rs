@@ -41,11 +41,18 @@ pub fn bind_to_interface(fd: BorrowedFd<'_>, index: u32, v6: bool) -> io::Result
     sys::bind_to_interface(fd, index, v6)
 }
 
-/// Hands the heap pages the system allocator holds free back to the system. libmalloc keeps the
-/// pages a burst of traffic freed, and they count in the process's physical footprint until it is
-/// told to let them go; Go's runtime does this for a Go program from its background scavenger
-/// (go1.25.0 `runtime/mgcscavenge.go`, `madvise(MADV_FREE_REUSABLE)` in `runtime/mem_darwin.go`).
-/// Only whole free pages go, so what is in use stays where it is (design/userspace.md section 6).
+/// How the system allocator is set for the nett service, in the environment launchd starts it with:
+/// libmalloc reads these only when a process starts (architecture.md section 13.1). Without the nano
+/// zone small allocations share the tiny zone. Without the large cache the allocator of macOS 27
+/// gives freed pages back; it otherwise keeps them for reuse, counted in the footprint, until the
+/// system runs short of memory, and [`release_free_memory`] does nothing there.
+pub const ALLOCATOR: [(&str, &str); 2] = [("MallocNanoZone", "0"), ("MallocLargeCache", "0")];
+
+/// Hands the heap pages the system allocator holds free back to the system. On macOS 15 libmalloc
+/// keeps the pages a burst of traffic freed, and they count in the process's physical footprint
+/// until it is told to let them go; Go's runtime does this for a Go program from its background
+/// scavenger (go1.25.0 `runtime/mgcscavenge.go`, `madvise(MADV_FREE_REUSABLE)` in
+/// `runtime/mem_darwin.go`). Only whole free pages go, so what is in use stays where it is.
 pub fn release_free_memory() {
     sys::release_free_pages();
 }
