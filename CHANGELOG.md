@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-29
+
 - `nett` is about a quarter smaller, and on Linux its processes hold less memory: most of what a
   machine counted for them was the program's own code. Throughput is the same.
 - On macOS 27 the nett service gives back the memory a burst of traffic took; it stayed at the most it
