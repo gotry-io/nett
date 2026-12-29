@@ -14,3 +14,19 @@ run = "apt-get update -q && apt-get install -qy --no-install-recommends wireguar
 [[environment.install]]
 run = "rustup toolchain install --no-self-update"
 files = ["rust-toolchain.toml"]
+
+# `tugg --in mac <command>`: the macOS tests that need root make a utun interface, set routes and
+# install the service, so each command gets a Mac of its own, protected like those of nett's users
+[environments.mac]
+system = "macos"
+changes-system = true
+sip = true
+caches = ["target"]
+shared-caches = ["~/.cargo/registry", "~/.cargo/git"]
+
+[[environments.mac.install]]
+run = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none && sudo mkdir -p /usr/local/bin && sudo ln -s ~/.cargo/bin/* /usr/local/bin/"
+
+[[environments.mac.install]]
+run = "rustup toolchain install --no-self-update"
+files = ["rust-toolchain.toml"]
