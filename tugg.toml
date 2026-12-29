@@ -1,0 +1,16 @@
+# What the checks of this project find: see https://github.com/gotry-io/tugg
+
+[environment]
+image = "rust:1.99.1"
+# Not for containers: a test and the lab make network and PID namespaces, which takes root with all
+# rights. This gives each command a virtual machine of its own with Linux, where it has them.
+containers = true
+caches = ["target"]
+shared-caches = ["/usr/local/cargo/registry", "/usr/local/cargo/git"]
+
+[[environment.install]]
+run = "apt-get update -q && apt-get install -qy --no-install-recommends wireguard-tools nftables iptables iperf3 tcpdump iproute2 iputils-ping procps kmod"
+
+[[environment.install]]
+run = "rustup toolchain install --no-self-update"
+files = ["rust-toolchain.toml"]
