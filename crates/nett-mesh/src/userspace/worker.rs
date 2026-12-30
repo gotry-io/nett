@@ -240,8 +240,8 @@ struct Loop<S, T> {
 #[cfg(target_os = "linux")]
 struct Batch {
     recv: super::mmsg::RecvBatch,
-    wireguard: Vec<(SocketAddr, Vec<u8>)>,
-    obfs: Vec<(SocketAddr, Vec<u8>)>,
+    wireguard: Vec<(SocketAddr, bytes::BytesMut)>,
+    obfs: Vec<(SocketAddr, bytes::BytesMut)>,
 }
 
 /// Which of the data plane thread's sources are readable.
@@ -368,21 +368,6 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
 
     /// Waits until any source is readable, for at most `wait`.
     fn wait(&self, wait: Duration) -> io::Result<Ready> {
-        let mut fds = vec![
-            PollFd::new(&self.wake, PollFlags::IN),
-            PollFd::new(&self.socket, PollFlags::IN),
-            PollFd::new(&self.tun, PollFlags::IN),
-        ];
-        let obfs = self.obfs.as_ref().map(|(s, _)| s.as_fd());
-        if let Some(obfs) = obfs {
-            fds.push(PollFd::from_borrowed_fd(obfs, PollFlags::IN));
-        }
-        let first_flow = fds.len();
-        let mut keys = Vec::new();
-        for (key, socket) in self.flows.sockets() {
-            fds.push(PollFd::new(socket, PollFlags::IN));
-            keys.push(key);
-        }
         let timeout = Timespec::try_from(wait).unwrap_or(Timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -394,6 +379,44 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
             obfs: false,
             flows: Vec::new(),
         };
+        let obfs = self.obfs.as_ref().map(|(s, _)| s.as_fd());
+        // Common case (no forwarded UDP flows): poll on a stack array without heap allocation
+        if self.flows.is_empty() {
+            let mut fixed = [
+                PollFd::new(&self.wake, PollFlags::IN),
+                PollFd::new(&self.socket, PollFlags::IN),
+                PollFd::new(&self.tun, PollFlags::IN),
+                PollFd::from_borrowed_fd(obfs.unwrap_or_else(|| self.wake.as_fd()), PollFlags::IN),
+            ];
+            let count = if obfs.is_some() { 4 } else { 3 };
+            match poll(&mut fixed[..count], Some(&timeout)) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => return Ok(none),
+                Err(e) => return Err(e.into()),
+            }
+            let readable = |i: usize| !fixed[i].revents().is_empty();
+            return Ok(Ready {
+                commands: readable(0),
+                udp: readable(1),
+                tun: readable(2),
+                obfs: obfs.is_some() && readable(3),
+                flows: Vec::new(),
+            });
+        }
+        let mut fds = vec![
+            PollFd::new(&self.wake, PollFlags::IN),
+            PollFd::new(&self.socket, PollFlags::IN),
+            PollFd::new(&self.tun, PollFlags::IN),
+        ];
+        if let Some(obfs) = obfs {
+            fds.push(PollFd::from_borrowed_fd(obfs, PollFlags::IN));
+        }
+        let first_flow = fds.len();
+        let mut keys = Vec::new();
+        for (key, socket) in self.flows.sockets() {
+            fds.push(PollFd::new(socket, PollFlags::IN));
+            keys.push(key);
+        }
         match poll(&mut fds, Some(&timeout)) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => return Ok(none),

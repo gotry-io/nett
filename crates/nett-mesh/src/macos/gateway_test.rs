@@ -73,7 +73,7 @@ impl Member {
                 Action::Udp { to, datagram, .. } => {
                     self.socket.send_to(&datagram, to).expect("to the gateway");
                 }
-                Action::Tun(packet) => self.arrived.push_back(packet),
+                Action::Tun(packet) => self.arrived.push_back(packet.to_vec()),
                 _ => {}
             }
         }

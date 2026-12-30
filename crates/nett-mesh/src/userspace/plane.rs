@@ -18,6 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use bytes::BytesMut;
 use nett_core::prefix::IpPrefix;
 use nett_core::time::now_ms;
 use nett_trust::keys::X25519PublicKey;
@@ -30,7 +31,7 @@ use crate::config::{ObfsPadding, ObfsSecret};
 use crate::dataplane::{ObfsSpec, PeerSpec, PeerStat, UdpPort};
 use crate::dns::NameTable;
 use crate::forward::{Flags, Redirects};
-use crate::obfs::{ObfsKey, Obfuscator, Salts};
+use crate::obfs::{ObfsKey, ObfsRng, Obfuscator, Salts};
 use crate::port_messages::{WG_PORT_MESSAGES, has_message_length};
 use crate::probe::{WG_COOKIE_LEN, WG_COOKIE_REPLY};
 
@@ -95,10 +96,10 @@ pub enum Action {
     Udp {
         port: UdpPort,
         to: SocketAddr,
-        datagram: Vec<u8>,
+        datagram: BytesMut,
     },
     /// Write to the TUN, handing it to this machine's protocol stack.
-    Tun(Vec<u8>),
+    Tun(BytesMut),
     /// Hand probe messages and copies of cookie replies to the engine with the port
     /// they came in on.
     Probe {
@@ -178,6 +179,16 @@ pub struct UnknownPeer;
 pub struct Plane<S> {
     sessions: S,
     peers: Vec<Peer>,
+    /// Public key -> index in `peers`, avoiding linear scans on every packet.
+    peer_index: HashMap<X25519PublicKey, usize>,
+    /// Host prefixes (`/32` IPv4, `/128` IPv6) -> peer index; a match is always the longest prefix.
+    host_routes: HashMap<IpAddr, usize>,
+    /// Non-host prefixes sorted descending by prefix length, searched only when `host_routes` misses.
+    subnet_routes: Vec<(IpPrefix, usize)>,
+    /// Single-entry cache of the most recent outbound destination lookup.
+    last_route: Option<(IpAddr, X25519PublicKey)>,
+    /// Scratch buffer reused for session outputs across packets.
+    outputs: Vec<Output>,
     filter: Filter,
     /// The kernel's netfilter filters and forwards on the TUN (design/userspace.md section 4.2): every
     /// packet whose source WireGuard authenticated is written to it, and the in-process filter is not
@@ -196,7 +207,7 @@ pub struct Plane<S> {
     own_obfs: Option<Codec>,
     /// Peers' obfuscated ports this machine reaches from its WireGuard port.
     peer_obfs: HashMap<SocketAddr, Codec>,
-    rng: ring::rand::SystemRandom,
+    rng: ObfsRng,
     /// Reused for what a datagram opens to.
     opened: Vec<u8>,
     /// The prefixes this machine forwards connections to, without the kernel's netfilter.
@@ -212,6 +223,11 @@ impl<S: Sessions> Plane<S> {
         Self {
             sessions,
             peers: Vec::new(),
+            peer_index: HashMap::new(),
+            host_routes: HashMap::new(),
+            subnet_routes: Vec::new(),
+            last_route: None,
+            outputs: Vec::new(),
             filter: Filter::default(),
             netfilter: false,
             local: Vec::new(),
@@ -220,7 +236,7 @@ impl<S: Sessions> Plane<S> {
             names: NameTable::new(),
             own_obfs: None,
             peer_obfs: HashMap::new(),
-            rng: ring::rand::SystemRandom::new(),
+            rng: ObfsRng::new(),
             opened: Vec::new(),
             forwarding: Vec::new(),
             forward_port: None,
@@ -291,6 +307,28 @@ impl<S: Sessions> Plane<S> {
         self.guarded = idle.iter().copied().collect();
     }
 
+    /// Rebuilds the peer index and routing tables after `self.peers` changes.
+    fn rebuild_indexes(&mut self) {
+        self.peer_index.clear();
+        self.host_routes.clear();
+        self.subnet_routes.clear();
+        self.last_route = None;
+        for (idx, peer) in self.peers.iter().enumerate() {
+            self.peer_index.insert(peer.key, idx);
+            for &prefix in &peer.allowed {
+                let is_host = (prefix.is_ipv4() && prefix.prefix_len() == 32)
+                    || (!prefix.is_ipv4() && prefix.prefix_len() == 128);
+                if is_host {
+                    self.host_routes.insert(prefix.addr(), idx);
+                } else {
+                    self.subnet_routes.push((prefix, idx));
+                }
+            }
+        }
+        self.subnet_routes
+            .sort_by_key(|(a, _)| std::cmp::Reverse(a.prefix_len()));
+    }
+
     /// Makes the peers exactly `peers`. An existing peer with an empty `endpoint` keeps its current endpoint;
     /// existing sessions are unchanged.
     pub fn sync_peers(&mut self, peers: &[PeerSpec]) {
@@ -308,6 +346,7 @@ impl<S: Sessions> Plane<S> {
             next.push(peer);
         }
         self.peers = next;
+        self.rebuild_indexes();
         self.sessions.sync(peers);
     }
 
@@ -316,11 +355,7 @@ impl<S: Sessions> Plane<S> {
         key: &X25519PublicKey,
         endpoint: SocketAddr,
     ) -> Result<(), UnknownPeer> {
-        let peer = self
-            .peers
-            .iter_mut()
-            .find(|p| p.key == *key)
-            .ok_or(UnknownPeer)?;
+        let peer = self.peer_mut(key).ok_or(UnknownPeer)?;
         // The path layer reaches it from the WireGuard port: a peer's obfuscated port among them
         peer.endpoint = Some(endpoint);
         peer.port = UdpPort::WireGuard;
@@ -330,12 +365,9 @@ impl<S: Sessions> Plane<S> {
     /// The same as "delete the peer and add it back" on the kernel: the session and counters are reset, and
     /// the next packet triggers a new handshake.
     pub fn rehandshake(&mut self, spec: &PeerSpec) -> Result<(), UnknownPeer> {
-        let peer = self
-            .peers
-            .iter_mut()
-            .find(|p| p.key == spec.public_key)
-            .ok_or(UnknownPeer)?;
+        let peer = self.peer_mut(&spec.public_key).ok_or(UnknownPeer)?;
         *peer = Peer::new(spec);
+        self.rebuild_indexes();
         self.sessions.reset(spec);
         Ok(())
     }
@@ -352,10 +384,13 @@ impl<S: Sessions> Plane<S> {
             peer.port = before.port;
         }
         self.peers.push(peer);
+        self.rebuild_indexes();
         self.sessions.reset(spec);
-        let mut outputs = Vec::new();
+        let mut outputs = std::mem::take(&mut self.outputs);
+        outputs.clear();
         self.sessions.handshake(&spec.public_key, &mut outputs);
-        self.apply(outputs, now, out);
+        self.apply(&mut outputs, now, out);
+        self.outputs = outputs;
     }
 
     fn last_handshake(&self, key: &X25519PublicKey, now: SystemTime) -> Option<SystemTime> {
@@ -387,12 +422,11 @@ impl<S: Sessions> Plane<S> {
         now: Instant,
         out: &mut Vec<Action>,
     ) {
-        if self.peer_obfs.contains_key(&from) {
+        if let Some(codec) = self.peer_obfs.get_mut(&from) {
             let mut opened = std::mem::take(&mut self.opened);
-            let codec = self.peer_obfs.get_mut(&from).expect("present");
             if codec
                 .obfuscator
-                .unwrap(now_ms(), &mut codec.salts, datagram, &mut opened)
+                .unwrap(now_ms, &mut codec.salts, datagram, &mut opened)
                 .is_ok()
             {
                 self.receive(UdpPort::WireGuard, from, &opened, now, out);
@@ -418,7 +452,7 @@ impl<S: Sessions> Plane<S> {
         let mut opened = std::mem::take(&mut self.opened);
         if codec
             .obfuscator
-            .unwrap(now_ms(), &mut codec.salts, datagram, &mut opened)
+            .unwrap(now_ms, &mut codec.salts, datagram, &mut opened)
             .is_ok()
         {
             self.receive(UdpPort::Obfs, from, &opened, now, out);
@@ -434,7 +468,7 @@ impl<S: Sessions> Plane<S> {
         data: Vec<u8>,
         out: &mut Vec<Action>,
     ) {
-        self.udp(port, to, data, out);
+        self.udp(port, to, BytesMut::from(data.as_slice()), out);
     }
 
     /// What came in on `port`, opened where it was obfuscated, is demultiplexed as on the WireGuard
@@ -480,10 +514,11 @@ impl<S: Sessions> Plane<S> {
                 data: datagram.to_vec(),
             });
         }
-        let mut outputs = Vec::new();
+        let mut outputs = std::mem::take(&mut self.outputs);
+        outputs.clear();
         self.sessions.receive(from, datagram, &mut outputs);
         let mut authenticated = None;
-        for o in outputs {
+        for o in outputs.drain(..) {
             match o {
                 Output::Authenticated { peer, from } => {
                     if let Some(p) = self.peer_mut(&peer) {
@@ -504,6 +539,7 @@ impl<S: Sessions> Plane<S> {
                 Output::Deliver { peer, packet } => self.deliver(&peer, packet, now, out),
             }
         }
+        self.outputs = outputs;
     }
 
     /// A packet read from the TUN: traffic from this machine to the mesh.
@@ -531,10 +567,10 @@ impl<S: Sessions> Plane<S> {
                     .and_then(|reply| {
                         packet::udp(ip.dst, crate::dns::PORT, ip.src, src_port, &reply)
                     });
-                out.extend(reply.map(Action::Tun));
+                out.extend(reply.map(|p| Action::Tun(BytesMut::from(p.as_slice()))));
                 return;
             }
-            let mut back = packet[..ip.len].to_vec();
+            let mut back = BytesMut::from(&packet[..ip.len]);
             packet::fill_checksum(&mut back);
             out.push(Action::Tun(back));
             return;
@@ -546,17 +582,21 @@ impl<S: Sessions> Plane<S> {
         if !self.netfilter && !self.filter.outbound(&ip, now) {
             return;
         }
-        let mut outputs = Vec::new();
+        let mut outputs = std::mem::take(&mut self.outputs);
+        outputs.clear();
         self.sessions.send(&key, &packet[..ip.len], &mut outputs);
-        self.apply(outputs, now, out);
+        self.apply(&mut outputs, now, out);
+        self.outputs = outputs;
     }
 
     /// Advances the session timers and cleans up expired connections. Called once every
     /// [`super::session::TIMER_TICK`].
     pub fn tick(&mut self, now: Instant, out: &mut Vec<Action>) {
-        let mut outputs = Vec::new();
+        let mut outputs = std::mem::take(&mut self.outputs);
+        outputs.clear();
         self.sessions.tick(&mut outputs);
-        self.apply(outputs, now, out);
+        self.apply(&mut outputs, now, out);
+        self.outputs = outputs;
         self.filter.expire(now);
         self.redirects.expire(now);
     }
@@ -583,13 +623,15 @@ impl<S: Sessions> Plane<S> {
         let Some(key) = self.route(member.ip()) else {
             return;
         };
-        let mut outputs = Vec::new();
+        let mut outputs = std::mem::take(&mut self.outputs);
+        outputs.clear();
         self.sessions.send(&key, &packet, &mut outputs);
-        self.apply(outputs, now, out);
+        self.apply(&mut outputs, now, out);
+        self.outputs = outputs;
     }
 
-    fn apply(&mut self, outputs: Vec<Output>, now: Instant, out: &mut Vec<Action>) {
-        for o in outputs {
+    fn apply(&mut self, outputs: &mut Vec<Output>, now: Instant, out: &mut Vec<Action>) {
+        for o in outputs.drain(..) {
             match o {
                 Output::SendToPeer { peer, datagram } => self.send_to_peer(&peer, datagram, out),
                 Output::SendTo { to, datagram } => {
@@ -607,11 +649,12 @@ impl<S: Sessions> Plane<S> {
     }
 
     fn peer_mut(&mut self, key: &X25519PublicKey) -> Option<&mut Peer> {
-        self.peers.iter_mut().find(|p| p.key == *key)
+        let &idx = self.peer_index.get(key)?;
+        self.peers.get_mut(idx)
     }
 
     /// Dropped when the peer has no endpoint yet (a `dial-only` peer waiting for it to connect first).
-    fn send_to_peer(&mut self, key: &X25519PublicKey, datagram: Vec<u8>, out: &mut Vec<Action>) {
+    fn send_to_peer(&mut self, key: &X25519PublicKey, datagram: BytesMut, out: &mut Vec<Action>) {
         let Some(peer) = self.peer_mut(key) else {
             return;
         };
@@ -626,23 +669,34 @@ impl<S: Sessions> Plane<S> {
     /// Sends from `port`: wrapped with this machine's key from its obfuscated port, wrapped with the
     /// peer's key to a peer's obfuscated port, plain otherwise. What cannot be wrapped is dropped, as
     /// a lost packet.
-    fn udp(&mut self, port: UdpPort, to: SocketAddr, datagram: Vec<u8>, out: &mut Vec<Action>) {
+    fn udp(&mut self, port: UdpPort, to: SocketAddr, datagram: BytesMut, out: &mut Vec<Action>) {
         let codec = match port {
             UdpPort::Obfs => self.own_obfs.as_ref(),
             UdpPort::WireGuard => self.peer_obfs.get(&to),
         };
         let datagram = match codec {
-            Some(codec) => {
-                let mut wrapped = Vec::with_capacity(datagram.len() + crate::obfs::MAX_OVERHEAD);
-                if codec
-                    .obfuscator
-                    .wrap(&self.rng, now_ms(), &datagram, &mut wrapped)
-                    .is_err()
-                {
-                    return;
+            Some(codec) => match codec.obfuscator.wrap_data_prefix(&mut self.rng, &datagram) {
+                Ok(Some(prefix)) => {
+                    let mut wrapped =
+                        BytesMut::with_capacity(crate::obfs::SALT_LEN + datagram.len());
+                    wrapped.extend_from_slice(&prefix);
+                    wrapped.extend_from_slice(&datagram[16..]);
+                    wrapped
                 }
-                wrapped
-            }
+                Ok(None) => {
+                    let mut wrapped =
+                        Vec::with_capacity(datagram.len() + crate::obfs::MAX_OVERHEAD);
+                    if codec
+                        .obfuscator
+                        .wrap(&mut self.rng, now_ms, &datagram, &mut wrapped)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    BytesMut::from(wrapped.as_slice())
+                }
+                Err(_) => return,
+            },
             None if port == UdpPort::Obfs => return,
             None => datagram,
         };
@@ -650,28 +704,37 @@ impl<S: Sessions> Plane<S> {
     }
 
     /// Longest prefix match: the longest prefix among the peer's `AllowedIPs` that contains `dst`.
-    fn route(&self, dst: IpAddr) -> Option<X25519PublicKey> {
-        self.peers
-            .iter()
-            .flat_map(|p| p.allowed.iter().map(move |a| (a, p.key)))
-            .filter(|(a, _)| a.contains(dst))
-            .max_by_key(|(a, _)| a.prefix_len())
-            .map(|(_, key)| key)
+    fn route(&mut self, dst: IpAddr) -> Option<X25519PublicKey> {
+        if let Some((cached_dst, key)) = self.last_route
+            && cached_dst == dst
+        {
+            return Some(key);
+        }
+        let idx = self.host_routes.get(&dst).copied().or_else(|| {
+            self.subnet_routes
+                .iter()
+                .find(|(prefix, _)| prefix.contains(dst))
+                .map(|(_, idx)| *idx)
+        })?;
+        let key = self.peers[idx].key;
+        self.last_route = Some((dst, key));
+        Some(key)
     }
 
     fn deliver(
         &mut self,
         key: &X25519PublicKey,
-        mut packet: Vec<u8>,
+        mut packet: BytesMut,
         now: Instant,
         out: &mut Vec<Action>,
     ) {
         let Some(ip) = packet::parse(&packet) else {
             return;
         };
-        let Some(peer) = self.peers.iter().find(|p| p.key == *key) else {
+        let Some(&idx) = self.peer_index.get(key) else {
             return;
         };
+        let peer = &self.peers[idx];
         // The source address is guaranteed by WireGuard's public key: only addresses this peer is allowed to use
         // are accepted
         if !peer.allowed.iter().any(|a| a.contains(ip.src)) {
@@ -704,7 +767,7 @@ impl<S: Sessions> Plane<S> {
     /// port and a UDP datagram goes out through its flow. ICMP and fragments are not forwarded.
     fn forward_in(
         &mut self,
-        mut packet: Vec<u8>,
+        mut packet: BytesMut,
         ip: &packet::Ip,
         now: Instant,
         out: &mut Vec<Action>,
@@ -785,9 +848,11 @@ impl<S: Sessions> Plane<S> {
         let Some(key) = self.route(ip.dst) else {
             return;
         };
-        let mut outputs = Vec::new();
+        let mut outputs = std::mem::take(&mut self.outputs);
+        outputs.clear();
         self.sessions.send(&key, &packet, &mut outputs);
-        self.apply(outputs, now, out);
+        self.apply(&mut outputs, now, out);
+        self.outputs = outputs;
     }
 }
 
@@ -880,7 +945,7 @@ mod tests {
                 receiver.plane.from_udp(sender.at, &datagram, now, &mut out);
                 for o in out {
                     match o {
-                        Action::Tun(p) => tun.push(p),
+                        Action::Tun(p) => tun.push(p.to_vec()),
                         other => pending.push((!by_a, other)),
                     }
                 }
@@ -1271,7 +1336,7 @@ mod tests {
             else {
                 continue;
             };
-            wire.push(datagram.clone());
+            wire.push(datagram.to_vec());
             let mut out = Vec::new();
             if by_a {
                 assert_eq!((from_port, to), (UdpPort::WireGuard, port));
@@ -1282,8 +1347,8 @@ mod tests {
             }
             for o in out {
                 match o {
-                    Action::Tun(p) if by_a => tun_b.push(p),
-                    Action::Tun(p) => tun_a.push(p),
+                    Action::Tun(p) if by_a => tun_b.push(p.to_vec()),
+                    Action::Tun(p) => tun_a.push(p.to_vec()),
                     other => pending.push((!by_a, other)),
                 }
             }
@@ -1460,7 +1525,7 @@ mod tests {
         let mut outputs = Vec::new();
         a.plane.sessions.send(&b.key, packet, &mut outputs);
         let mut out = Vec::new();
-        a.plane.apply(outputs, Instant::now(), &mut out);
+        a.plane.apply(&mut outputs, Instant::now(), &mut out);
         out
     }
 

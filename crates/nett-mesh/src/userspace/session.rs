@@ -36,11 +36,11 @@ const HANDSHAKE_RATE_LIMIT: u64 = 100;
 pub enum Output {
     /// Returned to the packet's source: handshake replies, cookie replies under load, and packets queued
     /// after the handshake completes.
-    SendTo { to: SocketAddr, datagram: Vec<u8> },
+    SendTo { to: SocketAddr, datagram: BytesMut },
     /// Sent to the peer's current endpoint: data, handshake initiation, keepalive.
     SendToPeer {
         peer: X25519PublicKey,
-        datagram: Vec<u8>,
+        datagram: BytesMut,
     },
     /// A packet from `from` passed authentication: the data plane updates this peer's endpoint accordingly
     /// (the same as kernel WireGuard).
@@ -52,7 +52,7 @@ pub enum Output {
     /// produces no such item.
     Deliver {
         peer: X25519PublicKey,
-        packet: Vec<u8>,
+        packet: BytesMut,
     },
 }
 
@@ -147,8 +147,10 @@ impl Gotatun {
     }
 }
 
-fn bytes(packet: WgKind) -> Vec<u8> {
-    Packet::from(packet).as_ref().to_vec()
+/// Extracts the backing `BytesMut` from a `gotatun` WireGuard packet without copying.
+fn bytes(packet: WgKind) -> BytesMut {
+    let mut packet = Packet::from(packet);
+    std::mem::take(packet.buf_mut())
 }
 
 impl Sessions for Gotatun {
@@ -237,9 +239,10 @@ impl Sessions for Gotatun {
             TunnResult::WriteToTunnel(packet) => {
                 out.push(Output::Authenticated { peer: key, from });
                 if !packet.is_empty() {
+                    let mut raw = packet.into_bytes();
                     out.push(Output::Deliver {
                         peer: key,
-                        packet: packet.as_ref().to_vec(),
+                        packet: std::mem::take(raw.buf_mut()),
                     });
                 }
             }
@@ -344,7 +347,7 @@ mod tests {
         out.iter()
             .filter_map(|o| match o {
                 Output::SendTo { datagram, .. } | Output::SendToPeer { datagram, .. } => {
-                    Some(datagram.clone())
+                    Some(datagram.to_vec())
                 }
                 _ => None,
             })
@@ -384,7 +387,7 @@ mod tests {
         let at_b = deliver(&a, &mut b, &at_a);
         assert!(at_b.contains(&Output::Deliver {
             peer: a.key,
-            packet: ip_packet(1)
+            packet: BytesMut::from(ip_packet(1).as_slice())
         }));
         assert!(a.sessions.since_handshake(&b.key).is_some());
         assert!(b.sessions.since_handshake(&a.key).is_some());
@@ -395,7 +398,7 @@ mod tests {
         let at_a = deliver(&b, &mut a, &out);
         assert!(at_a.contains(&Output::Deliver {
             peer: b.key,
-            packet: ip_packet(2)
+            packet: BytesMut::from(ip_packet(2).as_slice())
         }));
     }
 

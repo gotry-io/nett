@@ -71,7 +71,7 @@ pub async fn obfs_ingress(doc: &ObfsPortDoc) -> Result<ObfsIngress, ServiceError
     Ok(ObfsIngress {
         socket,
         obfuscator: nett_mesh::obfs::Obfuscator::new(&key, doc.padding)?,
-        rng: ring::rand::SystemRandom::new(),
+        rng: nett_mesh::obfs::ObfsRng::new(),
         salts: nett_mesh::obfs::Salts::default(),
         members: std::collections::HashMap::new(),
     })

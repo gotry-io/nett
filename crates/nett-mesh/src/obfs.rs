@@ -14,7 +14,7 @@ use blake2::digest::{KeyInit as _, Mac as _};
 use nett_core::transport::{MAX_MESSAGE, MAX_OBFS_PADDING, ObfsPadding};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf;
-use ring::rand::SecureRandom;
+use ring::rand::{SecureRandom as _, SystemRandom};
 use zeroize::Zeroizing;
 
 /// The format version, inside the sealed form; the keys' derivation carries it too (section 4).
@@ -44,6 +44,78 @@ const MAX_SKEW_MS: u64 = 30_000;
 const SALT_MEMORY_MS: u64 = 60_000;
 /// Salts remembered at once; when this many are unexpired, further sealed messages are dropped.
 pub const MAX_SALTS: usize = 16_384;
+/// Bytes generated per ChaCha20 batch by [`ObfsRng`]: 64 salts per call.
+const RNG_POOL_BYTES: usize = 64 * SALT_LEN;
+/// Batches drawn before reseeding [`ObfsRng`] from the operating system (65,536 salts).
+const RNG_RESEED_BLOCKS: u64 = 1024;
+
+/// Buffered CSPRNG for obfuscation salts and padding lengths, built on ring's ChaCha20-Poly1305
+/// and reseeded periodically from the operating system's random source. Avoids a system call per
+/// packet while keeping buffered keystream and seed material zeroized in memory (hard rule 10).
+pub struct ObfsRng {
+    system: SystemRandom,
+    key: Option<LessSafeKey>,
+    counter: u64,
+    pool: Zeroizing<[u8; RNG_POOL_BYTES]>,
+    pos: usize,
+}
+
+impl Default for ObfsRng {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ObfsRng {
+    pub fn new() -> Self {
+        Self {
+            system: SystemRandom::new(),
+            key: None,
+            counter: 0,
+            pool: Zeroizing::new([0u8; RNG_POOL_BYTES]),
+            pos: RNG_POOL_BYTES,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), ObfsError> {
+        if self.key.is_none() || self.counter >= RNG_RESEED_BLOCKS {
+            let mut raw = Zeroizing::new([0u8; 32]);
+            self.system
+                .fill(raw.as_mut_slice())
+                .map_err(|_| ObfsError::Random)?;
+            let unbound = UnboundKey::new(&CHACHA20_POLY1305, raw.as_slice()).expect("32-byte key");
+            self.key = Some(LessSafeKey::new(unbound));
+            self.counter = 0;
+        }
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&self.counter.to_le_bytes());
+        self.counter += 1;
+        self.pool.fill(0);
+        let key = self.key.as_ref().expect("key seeded above");
+        let _ = key
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                self.pool.as_mut_slice(),
+            )
+            .map_err(|_| ObfsError::Random)?;
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// Fills `dest` with cryptographically random bytes (at most one batch of 768 bytes).
+    pub fn fill(&mut self, dest: &mut [u8]) -> Result<(), ObfsError> {
+        debug_assert!(dest.len() <= RNG_POOL_BYTES);
+        if self.pos + dest.len() > RNG_POOL_BYTES {
+            self.refill()?;
+        }
+        let end = self.pos + dest.len();
+        dest.copy_from_slice(&self.pool[self.pos..end]);
+        self.pool[self.pos..end].fill(0);
+        self.pos = end;
+        Ok(())
+    }
+}
 
 /// A relay's obfuscation key (design/obfuscation.md section 4), derived by the site and the Hub.
 #[derive(Clone)]
@@ -132,11 +204,11 @@ impl Obfuscator {
         mac.finalize().into_bytes().into()
     }
 
-    /// Wraps `message` into `out` (cleared first), with `now_ms` as the time of a sealed form.
+    /// Wraps `message` into `out` (cleared first), calling `now_ms` only for the sealed form.
     pub fn wrap(
         &self,
-        rng: &dyn SecureRandom,
-        now_ms: u64,
+        rng: &mut ObfsRng,
+        now_ms: impl FnOnce() -> u64,
         message: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), ObfsError> {
@@ -144,12 +216,17 @@ impl Obfuscator {
             return Err(ObfsError::TooLong(message.len()));
         }
         let mut salt = [0u8; SALT_LEN];
-        rng.fill(&mut salt).map_err(|_| ObfsError::Random)?;
+        rng.fill(&mut salt)?;
         out.clear();
-        out.extend_from_slice(&salt);
         if is_data(message) {
             let mask = self.mask(&salt);
-            out.extend(message[..MASKED].iter().zip(mask).map(|(b, m)| b ^ m));
+            let mut masked = [0u8; MASKED];
+            for (dst, (&b, m)) in masked.iter_mut().zip(message[..MASKED].iter().zip(mask)) {
+                *dst = b ^ m;
+            }
+            out.reserve(SALT_LEN + message.len());
+            out.extend_from_slice(&salt);
+            out.extend_from_slice(&masked);
             out.extend_from_slice(&message[MASKED..]);
             return Ok(());
         }
@@ -159,37 +236,65 @@ impl Obfuscator {
             self.padding_len(rng)?
         };
         let len = u16::try_from(message.len()).map_err(|_| ObfsError::TooLong(message.len()))?;
+        out.reserve(SALT_LEN + SEALED_HEADER + message.len() + padding + TAG_LEN);
+        out.extend_from_slice(&salt);
         out.push(VERSION);
-        out.extend_from_slice(&now_ms.to_be_bytes());
+        out.extend_from_slice(&now_ms().to_be_bytes());
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(message);
         // The padding is sealed with the message, so its bytes need not be random
         out.resize(out.len() + padding, 0);
-        let mut sealed = out.split_off(SALT_LEN);
-        self.control
-            .seal_in_place_append_tag(
+        let tag = self
+            .control
+            .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(salt),
                 Aad::empty(),
-                &mut sealed,
+                &mut out[SALT_LEN..],
             )
             .map_err(|_| ObfsError::TooLong(message.len()))?;
-        out.extend_from_slice(&sealed);
+        out.extend_from_slice(tag.as_ref());
         Ok(())
     }
 
-    fn padding_len(&self, rng: &dyn SecureRandom) -> Result<usize, ObfsError> {
+    /// For a WireGuard data message, returns the 28-byte wire prefix (`salt ‖ masked header`) so
+    /// the caller can scatter-gather `&message[16..]` without copying the body. Returns `Ok(None)`
+    /// for messages that must be sealed.
+    pub fn wrap_data_prefix(
+        &self,
+        rng: &mut ObfsRng,
+        message: &[u8],
+    ) -> Result<Option<[u8; SALT_LEN + MASKED]>, ObfsError> {
+        if message.len() > MAX_MESSAGE {
+            return Err(ObfsError::TooLong(message.len()));
+        }
+        if !is_data(message) {
+            return Ok(None);
+        }
+        let mut prefix = [0u8; SALT_LEN + MASKED];
+        rng.fill(&mut prefix[..SALT_LEN])?;
+        let mask = self.mask(&prefix[..SALT_LEN]);
+        for (dst, (&b, m)) in prefix[SALT_LEN..]
+            .iter_mut()
+            .zip(message[..MASKED].iter().zip(mask))
+        {
+            *dst = b ^ m;
+        }
+        Ok(Some(prefix))
+    }
+
+    fn padding_len(&self, rng: &mut ObfsRng) -> Result<usize, ObfsError> {
         let span = u32::from(self.padding.max - self.padding.min) + 1;
         let mut r = [0u8; 4];
-        rng.fill(&mut r).map_err(|_| ObfsError::Random)?;
+        rng.fill(&mut r)?;
         // The span is at most 321, so the bias of the modulo is below one in ten million
         Ok(usize::from(self.padding.min) + (u32::from_be_bytes(r) % span) as usize)
     }
 
-    /// Unwraps `datagram` into `out` (cleared first). A sealed message is checked against `now_ms`
-    /// and its salt against `salts`.
+    /// Unwraps `datagram` into `out` (cleared first). A sealed message calls `now_ms` and is
+    /// checked against it and against `salts`.
     pub fn unwrap(
         &self,
-        now_ms: u64,
+        now_ms: impl FnOnce() -> u64,
         salts: &mut Salts,
         datagram: &[u8],
         out: &mut Vec<u8>,
@@ -199,9 +304,14 @@ impl Obfuscator {
         }
         let (salt, body) = datagram.split_at(SALT_LEN);
         let mask = self.mask(salt);
-        out.clear();
-        out.extend(body[..MASKED].iter().zip(mask).map(|(b, m)| b ^ m));
-        if out[0] == DATA_TYPE && out[1..4] == [0, 0, 0] && body.len() > KEEPALIVE_LEN {
+        let mut unmasked = [0u8; MASKED];
+        for (dst, (&b, m)) in unmasked.iter_mut().zip(body[..MASKED].iter().zip(mask)) {
+            *dst = b ^ m;
+        }
+        if unmasked[0] == DATA_TYPE && unmasked[1..4] == [0, 0, 0] && body.len() > KEEPALIVE_LEN {
+            out.clear();
+            out.reserve(body.len());
+            out.extend_from_slice(&unmasked);
             out.extend_from_slice(&body[MASKED..]);
             return Ok(());
         }
@@ -225,7 +335,8 @@ impl Obfuscator {
         let mut time = [0u8; 8];
         time.copy_from_slice(&out[1..9]);
         let time = u64::from_be_bytes(time);
-        if time.abs_diff(now_ms) > MAX_SKEW_MS {
+        let now = now_ms();
+        if time.abs_diff(now) > MAX_SKEW_MS {
             return Err(ObfsError::Stale);
         }
         let len = usize::from(u16::from_be_bytes([out[9], out[10]]));
@@ -234,7 +345,7 @@ impl Obfuscator {
         }
         let mut s = [0u8; SALT_LEN];
         s.copy_from_slice(salt);
-        salts.remember(s, now_ms)?;
+        salts.remember(s, now)?;
         out.truncate(SEALED_HEADER + len);
         out.drain(..SEALED_HEADER);
         Ok(())
@@ -285,7 +396,6 @@ impl Salts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
 
     const NOW: u64 = 1_795_400_000_000;
 
@@ -316,11 +426,11 @@ mod tests {
     }
 
     fn round_trip(o: &Obfuscator, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let rng = SystemRandom::new();
+        let mut rng = ObfsRng::new();
         let mut wire = Vec::new();
-        o.wrap(&rng, NOW, message, &mut wire).expect("wrap");
+        o.wrap(&mut rng, || NOW, message, &mut wire).expect("wrap");
         let mut back = Vec::new();
-        o.unwrap(NOW, &mut Salts::default(), &wire, &mut back)
+        o.unwrap(|| NOW, &mut Salts::default(), &wire, &mut back)
             .expect("unwrap");
         (wire, back)
     }
@@ -345,8 +455,8 @@ mod tests {
         }
         assert_eq!(
             o.wrap(
-                &SystemRandom::new(),
-                NOW,
+                &mut ObfsRng::new(),
+                || NOW,
                 &handshake(1, 2049),
                 &mut Vec::new()
             ),
@@ -364,6 +474,58 @@ mod tests {
             assert_eq!(back, message);
             assert_eq!(wire.len(), len + SALT_LEN);
             assert_eq!(wire[SALT_LEN + MASKED..], message[MASKED..]);
+        }
+    }
+
+    /// Data messages never read the wall clock, and the zero-copy prefix helper matches `wrap`.
+    #[test]
+    fn data_messages_skip_the_clock_and_unwrap_from_prefix() {
+        let o = obfuscator(6);
+        let mut rng = ObfsRng::new();
+        let message = data(1280);
+        let prefix = o
+            .wrap_data_prefix(&mut rng, &message)
+            .expect("prefix")
+            .expect("data");
+        let mut wire = Vec::with_capacity(SALT_LEN + message.len());
+        wire.extend_from_slice(&prefix);
+        wire.extend_from_slice(&message[MASKED..]);
+        let mut back = Vec::new();
+        o.unwrap(
+            || panic!("data unwrap must not read the wall clock"),
+            &mut Salts::default(),
+            &wire,
+            &mut back,
+        )
+        .expect("unwrap");
+        assert_eq!(back, message);
+        o.wrap(
+            &mut rng,
+            || panic!("data wrap must not read the wall clock"),
+            &message,
+            &mut wire,
+        )
+        .expect("wrap");
+        assert!(
+            o.wrap_data_prefix(&mut rng, &handshake(1, 148))
+                .expect("ok")
+                .is_none()
+        );
+    }
+
+    /// `ObfsRng` produces unique salts across multiple pool refills and reseeds cleanly.
+    #[test]
+    fn salt_rng_refills_and_reseeds_without_repeating() {
+        let mut rng = ObfsRng::new();
+        let mut seen = HashSet::new();
+        // Force a reseed right after the first block to exercise both refill and reseed paths
+        for i in 0..200 {
+            if i == 70 {
+                rng.counter = RNG_RESEED_BLOCKS;
+            }
+            let mut salt = [0u8; SALT_LEN];
+            rng.fill(&mut salt).expect("salt");
+            assert!(seen.insert(salt), "duplicate salt at {i}");
         }
     }
 
@@ -389,7 +551,7 @@ mod tests {
     #[test]
     fn nothing_on_the_wire_keeps_a_value_or_a_length() {
         let o = obfuscator(3);
-        let rng = SystemRandom::new();
+        let mut rng = ObfsRng::new();
         let mut wire = Vec::new();
         let mut firsts: Vec<HashSet<u8>> = vec![HashSet::new(); 8];
         let mut lengths = HashSet::new();
@@ -399,7 +561,7 @@ mod tests {
             } else {
                 data(96)
             };
-            o.wrap(&rng, NOW, &message, &mut wire).expect("wrap");
+            o.wrap(&mut rng, || NOW, &message, &mut wire).expect("wrap");
             for (seen, b) in firsts.iter_mut().zip(&wire) {
                 seen.insert(*b);
             }
@@ -416,7 +578,8 @@ mod tests {
         }
         assert!(lengths.len() > 100, "{} handshake lengths", lengths.len());
         // The masked header of a data message differs from WireGuard's cleartext header
-        o.wrap(&rng, NOW, &data(96), &mut wire).expect("wrap");
+        o.wrap(&mut rng, || NOW, &data(96), &mut wire)
+            .expect("wrap");
         assert_ne!(wire[SALT_LEN..SALT_LEN + 4], [4, 0, 0, 0]);
     }
 
@@ -424,47 +587,52 @@ mod tests {
     #[test]
     fn replays_stale_tampered_and_foreign_datagrams_are_dropped() {
         let o = obfuscator(4);
-        let rng = SystemRandom::new();
+        let mut rng = ObfsRng::new();
         let mut wire = Vec::new();
         let mut out = Vec::new();
-        o.wrap(&rng, NOW, &handshake(1, 148), &mut wire)
+        o.wrap(&mut rng, || NOW, &handshake(1, 148), &mut wire)
             .expect("wrap");
         let mut salts = Salts::default();
-        assert_eq!(o.unwrap(NOW, &mut salts, &wire, &mut out), Ok(()));
+        assert_eq!(o.unwrap(|| NOW, &mut salts, &wire, &mut out), Ok(()));
         assert_eq!(
-            o.unwrap(NOW + 1_000, &mut salts, &wire, &mut out),
+            o.unwrap(|| NOW + 1_000, &mut salts, &wire, &mut out),
             Err(ObfsError::Replay)
         );
         // After the salt is forgotten, the time check still refuses it
         assert_eq!(
-            o.unwrap(NOW + SALT_MEMORY_MS, &mut salts, &wire, &mut out),
+            o.unwrap(|| NOW + SALT_MEMORY_MS, &mut salts, &wire, &mut out),
             Err(ObfsError::Stale)
         );
-        o.wrap(&rng, NOW - MAX_SKEW_MS - 1, &handshake(2, 92), &mut wire)
-            .expect("wrap");
+        o.wrap(
+            &mut rng,
+            || NOW - MAX_SKEW_MS - 1,
+            &handshake(2, 92),
+            &mut wire,
+        )
+        .expect("wrap");
         assert_eq!(
-            o.unwrap(NOW, &mut Salts::default(), &wire, &mut out),
+            o.unwrap(|| NOW, &mut Salts::default(), &wire, &mut out),
             Err(ObfsError::Stale)
         );
-        o.wrap(&rng, NOW, &handshake(2, 92), &mut wire)
+        o.wrap(&mut rng, || NOW, &handshake(2, 92), &mut wire)
             .expect("wrap");
         let last = wire.len() - 1;
         wire[last] ^= 1;
         assert_eq!(
-            o.unwrap(NOW, &mut Salts::default(), &wire, &mut out),
+            o.unwrap(|| NOW, &mut Salts::default(), &wire, &mut out),
             Err(ObfsError::Open)
         );
         // Another relay's key opens neither form
         let other = obfuscator(5);
         for message in [handshake(1, 148), data(96)] {
-            o.wrap(&rng, NOW, &message, &mut wire).expect("wrap");
+            o.wrap(&mut rng, || NOW, &message, &mut wire).expect("wrap");
             assert_eq!(
-                other.unwrap(NOW, &mut Salts::default(), &wire, &mut out),
+                other.unwrap(|| NOW, &mut Salts::default(), &wire, &mut out),
                 Err(ObfsError::Open)
             );
         }
         assert_eq!(
-            o.unwrap(NOW, &mut Salts::default(), &[0u8; 20], &mut out),
+            o.unwrap(|| NOW, &mut Salts::default(), &[0u8; 20], &mut out),
             Err(ObfsError::TooShort)
         );
     }

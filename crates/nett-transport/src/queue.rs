@@ -64,6 +64,26 @@ impl<T> Sender<T> {
         dropped
     }
 
+    /// Queues every item in `items` under one lock, dropping the oldest waiting items when full,
+    /// and notifies the receiver once; returns how many items were dropped.
+    pub fn push_batch(&self, items: &mut Vec<T>) -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+        let mut state = self.0.lock();
+        let mut dropped = 0;
+        for item in items.drain(..) {
+            if state.waiting.len() >= SEND_QUEUE {
+                state.waiting.pop_front();
+                dropped += 1;
+            }
+            state.waiting.push_back(item);
+        }
+        drop(state);
+        self.0.ready.notify_one();
+        dropped
+    }
+
     /// Queues the message that must open the connection, such as the probe a relay authenticates
     /// it by: it goes out before everything waiting, and no later packet pushes it out.
     pub fn first(&self, item: T) {
@@ -95,6 +115,22 @@ impl<T> Receiver<T> {
             }
             // A push between the check above and this wait leaves a permit, so it is not missed
             self.0.ready.notified().await;
+        }
+    }
+
+    /// Drains immediately ready items into `out` up to `limit` total items in `out`, under one lock
+    /// without waiting.
+    pub fn try_drain(&mut self, out: &mut Vec<T>, limit: usize) {
+        if out.len() >= limit {
+            return;
+        }
+        let mut state = self.0.lock();
+        while out.len() < limit {
+            if let Some(item) = state.first.take().or_else(|| state.waiting.pop_front()) {
+                out.push(item);
+            } else {
+                break;
+            }
         }
     }
 }
@@ -156,5 +192,22 @@ mod tests {
             .expect("woke in time")
             .expect("task");
         assert_eq!((first, after), (Some(7), None));
+    }
+
+    /// Pushing and draining in batches preserves order, `first` priority, and drop-oldest bounds.
+    #[tokio::test]
+    async fn batch_push_and_drain_keep_order_and_bounds() {
+        let (tx, mut rx) = queue();
+        tx.first(0);
+        let mut items: Vec<usize> = (1..=SEND_QUEUE + 4).collect();
+        assert_eq!(tx.push_batch(&mut items), 4);
+        assert!(items.is_empty());
+        let mut got = Vec::new();
+        got.push(rx.recv().await.expect("first"));
+        rx.try_drain(&mut got, 10);
+        assert_eq!(got, vec![0, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        got.clear();
+        rx.try_drain(&mut got, SEND_QUEUE);
+        assert_eq!(got, (14..=SEND_QUEUE + 4).collect::<Vec<_>>());
     }
 }

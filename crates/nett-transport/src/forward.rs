@@ -61,6 +61,9 @@ const EVENT_QUEUE: usize = 256;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a connection that ends may take to say so: one that takes nothing more is dropped.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum ready packets coalesced into one WebSocket/TLS flush (~15.7 KiB at 1312 B/packet,
+/// fitting inside a single 16 KiB TLS record). Never waits for more packets to arrive.
+const FLUSH_BATCH: usize = 12;
 /// Interval for asking the mesh whether it has a new configuration: each question is a message to
 /// its worker thread.
 const CONFIG_POLL: Duration = Duration::from_secs(1);
@@ -294,89 +297,111 @@ async fn forward_tls(
     // The mesh port that sent the probe: relay replies go back to it
     let mut probe_source: Option<SocketAddr> = None;
     let mut buf = vec![0u8; MAX_MESSAGE];
+    let mut pending = Vec::with_capacity(SEND_QUEUE);
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     loop {
         tokio::select! {
-            received = udp.recv_from(&mut buf) => {
-                let (len, from) = received?;
-                // Forward only packets sent by this machine
-                if !from.ip().is_loopback() || len == 0 {
-                    continue;
-                }
-                let data = buf[..len].to_vec();
-                let probe = data[0] == RELAY_PROBE;
-                if probe {
-                    probe_source = Some(from);
-                }
-                match link.as_mut() {
-                    Some(l) if l.authenticated => {
-                        l.tx.push(Out::Data(data));
+            ready = udp.readable() => {
+                ready?;
+                for _ in 0..SEND_QUEUE {
+                    let (len, from) = match udp.try_recv_from(&mut buf) {
+                        Ok(got) => got,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    };
+                    // Forward only packets sent by this machine
+                    if !from.ip().is_loopback() || len == 0 {
+                        continue;
                     }
-                    Some(l) if probe => {
-                        l.tx.first(Out::Data(data));
-                        l.authenticated = true;
-                        flush(l, &mut held);
+                    let data = buf[..len].to_vec();
+                    let probe = data[0] == RELAY_PROBE;
+                    if probe {
+                        probe_source = Some(from);
                     }
-                    _ => {
-                        let now = Instant::now();
-                        held.push(data, now);
-                        if link.is_none() && !connecting && now >= next_attempt {
-                            connecting = true;
-                            next_attempt = now + RECONNECT_DELAY;
-                            tokio::spawn(connection(
-                                target.connect,
-                                target.check.clone(),
-                                interface,
-                                connector.clone(),
-                                events_tx.clone(),
-                            ));
+                    match link.as_mut() {
+                        Some(l) if l.authenticated => {
+                            pending.push(Out::Data(data));
+                        }
+                        Some(l) if probe => {
+                            l.tx.first(Out::Data(data));
+                            l.authenticated = true;
+                            flush(l, &mut held);
+                        }
+                        _ => {
+                            let now = Instant::now();
+                            held.push(data, now);
+                            if link.is_none() && !connecting && now >= next_attempt {
+                                connecting = true;
+                                next_attempt = now + RECONNECT_DELAY;
+                                tokio::spawn(connection(
+                                    target.connect,
+                                    target.check.clone(),
+                                    interface,
+                                    connector.clone(),
+                                    events_tx.clone(),
+                                ));
+                            }
                         }
                     }
+                }
+                if !pending.is_empty()
+                    && let Some(l) = link.as_ref()
+                {
+                    l.tx.push_batch(&mut pending);
+                } else {
+                    pending.clear();
                 }
             }
-            Some(event) = events.recv() => match event {
-                Event::Connected(tx) => {
-                    connecting = false;
-                    match failures.connected() {
-                        0 => tracing::info!(relay = %target.connect, "TLS relay connected"),
-                        failed => tracing::info!(
-                            relay = %target.connect,
-                            failed_attempts = failed,
-                            "TLS relay connected"
-                        ),
-                    }
-                    let mut l = Link { tx, authenticated: false };
-                    // The first message is a held probe; the rest follow in arrival order. Without
-                    // one the relay forwards nothing yet, so the mesh sends one now rather than at
-                    // its next probe of this relay, which can be seconds away
-                    if let Some(first) = held.take_probe(Instant::now()) {
-                        l.tx.first(Out::Data(first));
-                        l.authenticated = true;
-                        flush(&l, &mut held);
-                    } else {
-                        mesh.tls_connected(target.listen);
-                    }
-                    link = Some(l);
-                }
-                Event::Failed(error) => {
-                    connecting = false;
-                    match failures.failed(&error, Instant::now()) {
-                        Some(attempts) => {
-                            tracing::warn!(%error, attempts, "TLS relay connection failed");
+            Some(first) = events.recv() => {
+                let mut next = Some(first);
+                for _ in 0..SEND_QUEUE {
+                    let Some(event) = next.take() else { break };
+                    match event {
+                        Event::Connected(tx) => {
+                            connecting = false;
+                            match failures.connected() {
+                                0 => tracing::info!(relay = %target.connect, "TLS relay connected"),
+                                failed => tracing::info!(
+                                    relay = %target.connect,
+                                    failed_attempts = failed,
+                                    "TLS relay connected"
+                                ),
+                            }
+                            let mut l = Link { tx, authenticated: false };
+                            // The first message is a held probe; the rest follow in arrival order. Without
+                            // one the relay forwards nothing yet, so the mesh sends one now rather than at
+                            // its next probe of this relay, which can be seconds away
+                            if let Some(first) = held.take_probe(Instant::now()) {
+                                l.tx.first(Out::Data(first));
+                                l.authenticated = true;
+                                flush(&l, &mut held);
+                            } else {
+                                mesh.tls_connected(target.listen);
+                            }
+                            link = Some(l);
                         }
-                        None => tracing::debug!(%error, "TLS relay connection failed"),
+                        Event::Failed(error) => {
+                            connecting = false;
+                            match failures.failed(&error, Instant::now()) {
+                                Some(attempts) => {
+                                    tracing::warn!(%error, attempts, "TLS relay connection failed");
+                                }
+                                None => tracing::debug!(%error, "TLS relay connection failed"),
+                            }
+                        }
+                        Event::Message(data) => {
+                            let to = if data.first() == Some(&RELAY_REPLY) { probe_source } else { Some(wireguard) };
+                            if let Some(to) = to {
+                                drop(udp.try_send_to(&data, to));
+                            }
+                        }
+                        Event::Closed => {
+                            link = None;
+                        }
                     }
+                    next = events.try_recv().ok();
                 }
-                Event::Message(data) => {
-                    let to = if data.first() == Some(&RELAY_REPLY) { probe_source } else { Some(wireguard) };
-                    if let Some(to) = to {
-                        drop(udp.try_send_to(&data, to));
-                    }
-                }
-                Event::Closed => {
-                    link = None;
-                }
-            },
+            }
             _ = keepalive.tick() => {
                 if let Some(l) = &link {
                     l.tx.push(Out::Ping);
@@ -481,11 +506,12 @@ async fn carry<S: AsyncRead + AsyncWrite + Unpin>(
     let outgoing = async {
         // When the last ping was sent, and what had come in by then
         let mut pinged: Option<(tokio::time::Instant, u64)> = None;
+        let mut batch = Vec::with_capacity(FLUSH_BATCH);
         loop {
             // A ping that something has followed is answered
             pinged = pinged.filter(|(_, before)| heard.load(Ordering::Relaxed) == *before);
             let due = pinged.map(|(at, _)| at + ANSWER_TIMEOUT);
-            let out = tokio::select! {
+            let first = tokio::select! {
                 out = rx.recv() => out,
                 () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)),
                     if due.is_some() =>
@@ -496,24 +522,42 @@ async fn carry<S: AsyncRead + AsyncWrite + Unpin>(
                     continue;
                 }
             };
-            let Some(out) = out else {
+            let Some(first) = first else {
                 return "its port closed";
             };
-            let ping = match &out {
-                Out::Data(data) => data.first() == Some(&RELAY_PROBE),
-                Out::Ping => true,
-            };
-            if let Out::Data(data) = out
-                && let Err(reason) = send(&mut sink, Message::binary(data), &heard).await
-            {
-                return reason;
+            batch.clear();
+            batch.push(first);
+            // Coalesce any packets already waiting into one TLS/TCP flush without delaying single
+            // packets
+            rx.try_drain(&mut batch, FLUSH_BATCH);
+            let mut need_ping = false;
+            let mut fed = false;
+            for out in batch.drain(..) {
+                match out {
+                    Out::Data(data) => {
+                        if data.first() == Some(&RELAY_PROBE) {
+                            need_ping = true;
+                        }
+                        if let Err(reason) = feed(&mut sink, Message::binary(data), &heard).await {
+                            return reason;
+                        }
+                        fed = true;
+                    }
+                    Out::Ping => {
+                        need_ping = true;
+                    }
+                }
             }
-            if ping && pinged.is_none() {
+            if need_ping && pinged.is_none() {
                 pinged = Some((tokio::time::Instant::now(), heard.load(Ordering::Relaxed)));
                 let ping = Message::Ping(Vec::new().into());
-                if let Err(reason) = send(&mut sink, ping, &heard).await {
+                if let Err(reason) = feed(&mut sink, ping, &heard).await {
                     return reason;
                 }
+                fed = true;
+            }
+            if fed && let Err(reason) = flush_sink(&mut sink, &heard).await {
+                return reason;
             }
         }
     };
@@ -525,23 +569,37 @@ async fn carry<S: AsyncRead + AsyncWrite + Unpin>(
     reason
 }
 
-/// Waits until the connection has taken `message`; an error says why it is to end: it failed, or
-/// nothing came in either for [`ANSWER_TIMEOUT`]. A slow line alone may need longer than that: the system
+/// Waits until `io` completes; an error says why the connection is to end: it failed, or nothing
+/// came in either for [`ANSWER_TIMEOUT`]. A slow line alone may need longer than that: the system
 /// takes more only once a good part of a large buffer has gone out.
-async fn send<S: AsyncRead + AsyncWrite + Unpin>(
-    sink: &mut SplitSink<WebSocketStream<S>, Message>,
-    message: Message,
+async fn wait_io<E>(
+    io: impl Future<Output = Result<(), E>>,
     heard: &AtomicU64,
 ) -> Result<(), &'static str> {
-    let mut sending = sink.send(message);
+    tokio::pin!(io);
     loop {
         let before = heard.load(Ordering::Relaxed);
-        match tokio::time::timeout(ANSWER_TIMEOUT, &mut sending).await {
+        match tokio::time::timeout(ANSWER_TIMEOUT, &mut io).await {
             Ok(sent) => return sent.map_err(|_| "it failed"),
             Err(_) if heard.load(Ordering::Relaxed) == before => return Err(SILENT),
             Err(_) => {}
         }
     }
+}
+
+async fn feed<S: AsyncRead + AsyncWrite + Unpin>(
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    message: Message,
+    heard: &AtomicU64,
+) -> Result<(), &'static str> {
+    wait_io(sink.feed(message), heard).await
+}
+
+async fn flush_sink<S: AsyncRead + AsyncWrite + Unpin>(
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    heard: &AtomicU64,
+) -> Result<(), &'static str> {
+    wait_io(sink.flush(), heard).await
 }
 
 #[cfg(test)]

@@ -116,10 +116,13 @@ fn socket_addr(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
 
 /// Sends `datagrams` from `socket`, [`SLOTS`] per system call, in order. What does not go out at once
 /// (a full send buffer) is dropped, as a lost packet: WireGuard and the path layer handle loss.
-pub(super) fn send(socket: &UdpSocket, datagrams: &[(SocketAddr, Vec<u8>)]) {
+pub(super) fn send<B: AsRef<[u8]>>(socket: &UdpSocket, datagrams: &[(SocketAddr, B)]) {
     for chunk in datagrams.chunks(SLOTS) {
         let addrs: Vec<_> = chunk.iter().map(|(to, _)| to.as_any()).collect();
-        let iovs: Vec<[IoSlice<'_>; 1]> = chunk.iter().map(|(_, d)| [IoSlice::new(d)]).collect();
+        let iovs: Vec<[IoSlice<'_>; 1]> = chunk
+            .iter()
+            .map(|(_, d)| [IoSlice::new(d.as_ref())])
+            .collect();
         let mut controls: Vec<SendAncillaryBuffer<'_, '_, '_>> = chunk
             .iter()
             .map(|_| SendAncillaryBuffer::default())

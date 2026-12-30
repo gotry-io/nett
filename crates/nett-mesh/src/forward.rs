@@ -324,6 +324,10 @@ impl Flows {
         self.flows.iter().map(|(key, (socket, _))| (*key, socket))
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.flows.is_empty()
+    }
+
     pub(crate) fn socket(&self, key: &(SocketAddr, SocketAddr)) -> Option<&UdpSocket> {
         self.flows.get(key).map(|(socket, _)| socket)
     }

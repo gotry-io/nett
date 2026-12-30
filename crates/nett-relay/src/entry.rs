@@ -154,6 +154,9 @@ async fn connection(
 /// A member sends a keepalive every 25 seconds; one that has sent nothing for three of them is taken
 /// as gone, and its connection gives up its place.
 const MEMBER_IDLE: Duration = KEEPALIVE.saturating_mul(3);
+/// Maximum ready packets coalesced into one WebSocket/TLS flush (~15.7 KiB at 1312 B/packet,
+/// fitting inside a single 16 KiB TLS record). Never waits for more packets to arrive.
+const FLUSH_BATCH: usize = 12;
 
 /// The messages of one connection, both ways through a loopback socket of its own. The relay's
 /// messages to it wait in a queue that keeps the newest [`queue::SEND_QUEUE`] while the connection
@@ -176,12 +179,25 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
         let relay = relay.clone();
         async move {
             let mut buf = vec![0u8; MAX_MESSAGE];
+            let mut pending = Vec::with_capacity(queue::SEND_QUEUE);
             loop {
-                // Only the relay's own port is heard; an ICMP error surfaces as a failed receive
-                if let Ok((len, from)) = socket.recv_from(&mut buf).await
-                    && from == relay()
-                {
-                    tx.push(buf[..len].to_vec());
+                if socket.readable().await.is_err() {
+                    continue;
+                }
+                let expected = relay();
+                for _ in 0..queue::SEND_QUEUE {
+                    // Only the relay's own port is heard; an ICMP error surfaces as a failed receive
+                    match socket.try_recv_from(&mut buf) {
+                        Ok((len, from)) if from == expected => {
+                            pending.push(buf[..len].to_vec());
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => continue,
+                    }
+                }
+                if !pending.is_empty() {
+                    tx.push_batch(&mut pending);
                 }
             }
         }
@@ -193,12 +209,18 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
             match message {
                 // An empty message would read as a close to the relay
                 Message::Binary(data) if !data.is_empty() && data.len() <= MAX_MESSAGE => {
-                    drop(socket.send_to(&data, relay()).await);
+                    let to = relay();
+                    if socket.try_send_to(&data, to).is_err() {
+                        drop(socket.send_to(&data, to).await);
+                    }
                 }
                 // The WebSocket library answers keepalives; the relay hears of them, or it would take
                 // a member that has nothing to send for one that is gone
                 Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {
-                    drop(socket.send_to(&MEMBER_ALIVE, relay()).await);
+                    let to = relay();
+                    if socket.try_send_to(&MEMBER_ALIVE, to).is_err() {
+                        drop(socket.send_to(&MEMBER_ALIVE, to).await);
+                    }
                 }
                 _ => break,
             }
@@ -210,8 +232,19 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         };
         counted.answered();
-        while let Some(data) = next {
-            if sink.send(Message::binary(data)).await.is_err() {
+        let mut batch = Vec::with_capacity(FLUSH_BATCH);
+        while let Some(first) = next {
+            batch.clear();
+            batch.push(first);
+            // Coalesce any packets already waiting into one TLS/TCP flush without delaying single
+            // packets
+            rx.try_drain(&mut batch, FLUSH_BATCH);
+            for data in batch.drain(..) {
+                if sink.feed(Message::binary(data)).await.is_err() {
+                    return;
+                }
+            }
+            if sink.flush().await.is_err() {
                 return;
             }
             next = rx.recv().await;

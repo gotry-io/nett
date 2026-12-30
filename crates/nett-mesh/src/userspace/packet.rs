@@ -298,42 +298,65 @@ pub fn rewrite_tcp(packet: &mut [u8], src: SocketAddr, dst: SocketAddr) -> bool 
     let Some((at, PROTO_TCP)) = transport_at(packet) else {
         return false;
     };
+    let mut new_addrs_buf = [0u8; 32];
     let (addrs, len) = match (packet[0] >> 4, src.ip(), dst.ip()) {
-        (4, IpAddr::V4(_), IpAddr::V4(_)) => (12, 4),
-        (6, IpAddr::V6(_), IpAddr::V6(_)) => (8, 16),
+        (4, IpAddr::V4(s), IpAddr::V4(d)) => {
+            new_addrs_buf[..4].copy_from_slice(&s.octets());
+            new_addrs_buf[4..8].copy_from_slice(&d.octets());
+            (12, 4)
+        }
+        (6, IpAddr::V6(s), IpAddr::V6(d)) => {
+            new_addrs_buf[..16].copy_from_slice(&s.octets());
+            new_addrs_buf[16..32].copy_from_slice(&d.octets());
+            (8, 16)
+        }
         _ => return false,
     };
     if packet.len() < at + 20 {
         return false;
     }
-    let octets = |ip: IpAddr| match ip {
-        IpAddr::V4(v4) => v4.octets().to_vec(),
-        IpAddr::V6(v6) => v6.octets().to_vec(),
-    };
-    let mut new_addrs = octets(src.ip());
-    new_addrs.extend(octets(dst.ip()));
-    let mut new_ports = src.port().to_be_bytes().to_vec();
-    new_ports.extend(dst.port().to_be_bytes());
-    let old_addrs = packet[addrs..addrs + 2 * len].to_vec();
-    let old_ports = packet[at..at + 4].to_vec();
+    let addr_bytes = 2 * len;
+    let new_addrs = &new_addrs_buf[..addr_bytes];
+    let mut new_ports = [0u8; 4];
+    new_ports[..2].copy_from_slice(&src.port().to_be_bytes());
+    new_ports[2..4].copy_from_slice(&dst.port().to_be_bytes());
+    let mut old_addrs_buf = [0u8; 32];
+    old_addrs_buf[..addr_bytes].copy_from_slice(&packet[addrs..addrs + addr_bytes]);
+    let old_addrs = &old_addrs_buf[..addr_bytes];
+    let mut old_ports = [0u8; 4];
+    old_ports.copy_from_slice(&packet[at..at + 4]);
     // The addresses are in the IPv4 header's checksum and in TCP's pseudo-header
     if len == 4 {
-        let sum = adjust(u16_at(packet, 10).unwrap_or(0), &old_addrs, &new_addrs);
+        let sum = adjust(u16_at(packet, 10).unwrap_or(0), old_addrs, new_addrs);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
     }
-    let sum = adjust(u16_at(packet, at + 16).unwrap_or(0), &old_addrs, &new_addrs);
+    let sum = adjust(u16_at(packet, at + 16).unwrap_or(0), old_addrs, new_addrs);
     let sum = adjust(sum, &old_ports, &new_ports);
     packet[at + 16..at + 18].copy_from_slice(&sum.to_be_bytes());
-    packet[addrs..addrs + 2 * len].copy_from_slice(&new_addrs);
+    packet[addrs..addrs + addr_bytes].copy_from_slice(new_addrs);
     packet[at..at + 4].copy_from_slice(&new_ports);
     true
+}
+
+/// Adds the bitwise complement of `data` as 16-bit big-endian words to `sum`.
+fn add_complement_words(mut sum: u32, data: &[u8]) -> u32 {
+    let (words, rest) = data.as_chunks::<2>();
+    for w in words {
+        sum += u32::from(!u16::from_be_bytes(*w));
+    }
+    if let [last] = rest {
+        sum += u32::from((!*last) as u16) << 8;
+    }
+    sum
 }
 
 /// A checksum over data whose 16-bit words `old` become `new`: RFC 1624 equation 3,
 /// HC' = ~(~HC + ~m + m').
 fn adjust(checksum: u16, old: &[u8], new: &[u8]) -> u16 {
-    let complement: Vec<u8> = old.iter().map(|b| !b).collect();
-    fold(add_words(add_words(u32::from(!checksum), &complement), new))
+    fold(add_words(
+        add_complement_words(u32::from(!checksum), old),
+        new,
+    ))
 }
 
 /// The UDP payload of a packet whose UDP header follows the IP header directly.

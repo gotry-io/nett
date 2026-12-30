@@ -9,7 +9,7 @@ mod route;
 use crate::sys;
 
 use std::collections::BTreeSet;
-use std::io::{self, IoSlice};
+use std::io::{self, IoSlice, IoSliceMut};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,13 +109,16 @@ impl AsFd for Utun {
 
 impl Tun for Utun {
     fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = rustix::io::read(&self.0, &mut *buf)?;
+        let mut header = [0u8; 4];
+        let n = rustix::io::readv(
+            &self.0,
+            &mut [IoSliceMut::new(&mut header), IoSliceMut::new(buf)],
+        )?;
         if n < 4 {
             return Err(io::Error::other(
                 "utun packet without its address family header",
             ));
         }
-        buf.copy_within(4..n, 0);
         Ok(n - 4)
     }
 

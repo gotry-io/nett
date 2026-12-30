@@ -309,6 +309,9 @@ struct Move {
 
 pub struct Relay {
     members: Vec<Member>,
+    /// Members currently holding an unconfirmed binding; avoids scanning `members` on every data
+    /// packet when all bindings are settled.
+    unconfirmed_count: usize,
     connections: HashSet<(usize, usize)>,
     pending: HashMap<Index, Pending>,
     sessions: HashMap<Index, Session>,
@@ -376,6 +379,7 @@ impl Relay {
                     last_change: None,
                 })
                 .collect(),
+            unconfirmed_count: 0,
             connections,
             pending: HashMap::new(),
             sessions: HashMap::new(),
@@ -390,9 +394,21 @@ impl Relay {
     /// IPv4 by the caller; messages on a TLS connection are passed in only after the connection is
     /// authenticated ([`Relay::authenticate`]).
     pub fn handle(&mut self, from: PeerAddr, packet: &[u8], now: Instant, now_ms: u64) -> Outcome {
+        self.handle_with_clock(from, packet, now, || now_ms)
+    }
+
+    /// Like [`Relay::handle`], reading wall-clock milliseconds lazily only for probe messages so
+    /// WireGuard data forwarding pays no wall-clock syscall.
+    pub fn handle_with_clock(
+        &mut self,
+        from: PeerAddr,
+        packet: &[u8],
+        now: Instant,
+        now_ms: impl FnOnce() -> u64,
+    ) -> Outcome {
         match packet.first() {
-            Some(&RELAY_PROBE) => return self.probe(from, packet, now_ms),
-            Some(&THROUGH_PROBE) => return self.through_probe(from, packet, now, now_ms),
+            Some(&RELAY_PROBE) => return self.probe(from, packet, now_ms()),
+            Some(&THROUGH_PROBE) => return self.through_probe(from, packet, now, now_ms()),
             Some(&THROUGH_REPLY) => return self.through_reply(from, packet),
             Some(&KEY_REQUEST) => return self.key_request(from, packet, now),
             Some(&KEY_RESPONSE) => return self.key_response(from, packet, now),
@@ -420,11 +436,7 @@ impl Relay {
                     self.forward_to_owner(receiver, now)
                 }
             }
-            Message::Data { receiver } => {
-                self.confirm_binding(from);
-                self.follow_device(from, receiver, now);
-                self.forward_to_owner(receiver, now)
-            }
+            Message::Data { receiver } => self.handle_data(from, receiver, now),
         }
     }
 
@@ -634,9 +646,45 @@ impl Relay {
     fn bind(&mut self, member: usize, addr: PeerAddr, now: Instant) {
         let m = &mut self.members[member];
         if m.learns() && m.bound != Some(addr) {
-            m.unconfirmed = Some((m.bound, now));
+            if m.unconfirmed.replace((m.bound, now)).is_none() {
+                self.unconfirmed_count += 1;
+            }
             m.bound = Some(addr);
             m.last_change = Some(now);
+        }
+    }
+
+    /// Hot path for WireGuard data packets: skips the member scan when no binding is unconfirmed,
+    /// performs a single session lookup, and enters device roaming only for device sessions.
+    fn handle_data(&mut self, from: PeerAddr, receiver: Index, now: Instant) -> Outcome {
+        if self.unconfirmed_count > 0 {
+            self.confirm_binding(from);
+        }
+        let Some(session) = self.sessions.get_mut(&receiver) else {
+            return Outcome::Drop(Drop::UnknownIndex);
+        };
+        session.at = now;
+        let owner = session.owner;
+        let addr = session.addr;
+        let other = session.other;
+        if let Some(other) = other {
+            self.follow_device_other(from, other, now);
+        }
+        match addr {
+            SessionAddr::At(dest) => {
+                if !self.moves.is_empty()
+                    && let Some(m) = self.moves.get(&(owner, dest))
+                {
+                    Outcome::ForwardEach(vec![dest, m.to])
+                } else {
+                    Outcome::Forward(dest)
+                }
+            }
+            SessionAddr::Binding => match self.members[owner].bound {
+                Some(dest) => Outcome::Forward(dest),
+                None => Outcome::Drop(Drop::ReceiverUnbound),
+            },
+            SessionAddr::Reconnecting => Outcome::Drop(Drop::ReceiverUnbound),
         }
     }
 
@@ -646,10 +694,15 @@ impl Relay {
         };
         session.at = now;
         match session.addr {
-            SessionAddr::At(dest) => match self.moves.get(&(session.owner, dest)) {
-                Some(m) => Outcome::ForwardEach(vec![dest, m.to]),
-                None => Outcome::Forward(dest),
-            },
+            SessionAddr::At(dest) => {
+                if !self.moves.is_empty()
+                    && let Some(m) = self.moves.get(&(session.owner, dest))
+                {
+                    Outcome::ForwardEach(vec![dest, m.to])
+                } else {
+                    Outcome::Forward(dest)
+                }
+            }
             SessionAddr::Binding => match self.members[session.owner].bound {
                 Some(dest) => Outcome::Forward(dest),
                 None => Outcome::Drop(Drop::ReceiverUnbound),
@@ -661,23 +714,21 @@ impl Relay {
     /// Data arrived on the new address: the binding is confirmed.
     fn confirm_binding(&mut self, from: PeerAddr) {
         for m in &mut self.members {
-            if m.unconfirmed.is_some() && m.bound == Some(from) {
-                m.unconfirmed = None;
+            if m.bound == Some(from) && m.unconfirmed.take().is_some() {
+                self.unconfirmed_count -= 1;
+                if self.unconfirmed_count == 0 {
+                    break;
+                }
             }
         }
     }
 
     /// Follows a device that changed networks (design/devices.md section 7): data for `receiver`
-    /// comes from the other end of that session. When that is a device and the data comes from
-    /// another address than its session's, what goes back is sent to both, until the new address
-    /// sends while the old one has been silent for [`FOLLOW_CONFIRM`].
-    fn follow_device(&mut self, from: PeerAddr, receiver: Index, now: Instant) {
-        let Some(back) = self
-            .sessions
-            .get(&receiver)
-            .and_then(|s| s.other)
-            .and_then(|other| self.sessions.get(&other))
-        else {
+    /// comes from the other end (`other`) of that session. When that is a device and the data comes
+    /// from another address than its session's, what goes back is sent to both, until the new
+    /// address sends while the old one has been silent for [`FOLLOW_CONFIRM`].
+    fn follow_device_other(&mut self, from: PeerAddr, other: Index, now: Instant) {
+        let Some(back) = self.sessions.get(&other) else {
             return;
         };
         let (device, SessionAddr::At(old)) = (back.owner, back.addr) else {
@@ -706,7 +757,9 @@ impl Relay {
             self.move_sessions(device, old, from);
             if self.members[device].bound == Some(old) {
                 self.members[device].bound = Some(from);
-                self.members[device].unconfirmed = None;
+                if self.members[device].unconfirmed.take().is_some() {
+                    self.unconfirmed_count -= 1;
+                }
             }
         }
     }
@@ -966,13 +1019,16 @@ impl Relay {
         for m in &mut self.members {
             if m.bound == gone {
                 m.bound = None;
-                m.unconfirmed = None;
+                if m.unconfirmed.take().is_some() {
+                    self.unconfirmed_count -= 1;
+                }
             }
             if m.tls.is_some_and(|(at, _)| at == conn) {
                 m.tls = None;
             }
             if m.unconfirmed.is_some_and(|(previous, _)| previous == gone) {
                 m.unconfirmed = None;
+                self.unconfirmed_count -= 1;
             }
         }
         for s in self.sessions.values_mut() {
@@ -1003,12 +1059,15 @@ impl Relay {
                     .any(|s| s.owner == *device && s.addr == SessionAddr::At(*old))
             });
         }
-        for m in &mut self.members {
-            if let Some((previous, at)) = m.unconfirmed
-                && now.saturating_duration_since(at) >= BIND_CONFIRM
-            {
-                m.bound = previous;
-                m.unconfirmed = None;
+        if self.unconfirmed_count > 0 {
+            for m in &mut self.members {
+                if let Some((previous, at)) = m.unconfirmed
+                    && now.saturating_duration_since(at) >= BIND_CONFIRM
+                {
+                    m.bound = previous;
+                    m.unconfirmed = None;
+                    self.unconfirmed_count -= 1;
+                }
             }
         }
     }
@@ -1168,6 +1227,9 @@ impl Relay {
             if m.learns() && before.bound.is_some() {
                 m.bound = before.bound;
                 m.unconfirmed = before.unconfirmed;
+                if m.unconfirmed.is_some() {
+                    next.unconfirmed_count += 1;
+                }
                 m.last_change = before.last_change;
             } else if let Some(previous) = before.bound
                 && !before.learns()
@@ -2652,5 +2714,88 @@ mod tests {
             Outcome::Forward(addr(HOME)),
             "a probe from before the restart moves nothing"
         );
+    }
+
+    /// `unconfirmed_count` always matches the number of members with an unconfirmed binding across
+    /// bind, confirm, expire, TLS close and reassignment.
+    #[test]
+    fn unconfirmed_binding_count_stays_exact() {
+        let count = |r: &Relay| r.members.iter().filter(|m| m.unconfirmed.is_some()).count();
+        let mut r = relay();
+        let t0 = Instant::now();
+        assert_eq!(r.unconfirmed_count, 0);
+
+        // Bind B via handshake -> unconfirmed_count becomes 1
+        let b_addr = addr("203.0.113.5:50000");
+        let a_addr = addr("198.51.100.1:41820");
+        assert_eq!(
+            r.handle(b_addr, &initiation(11, &A), t0, 0),
+            Outcome::Forward(a_addr)
+        );
+        assert_eq!(
+            r.handle(a_addr, &response(22, 11, &B), t0, 0),
+            Outcome::Forward(b_addr)
+        );
+        assert_eq!(r.unconfirmed_count, 1);
+        assert_eq!(r.unconfirmed_count, count(&r));
+
+        // Reassign keeps unconfirmed_count exact
+        let assigned = |k: [u8; 32], a: Option<&str>| AssignedMember {
+            public_key: X25519PublicKey::from_bytes(k),
+            address: a.map(sock),
+            obfs: false,
+            token: Some(ProbeToken([k[0]; 32])),
+        };
+        r.reassign(
+            &[
+                assigned(A, Some("198.51.100.1:41820")),
+                assigned(B, None),
+                assigned(C, None),
+            ],
+            &[(
+                X25519PublicKey::from_bytes(A),
+                X25519PublicKey::from_bytes(B),
+            )],
+        )
+        .expect("reassign");
+        assert_eq!(r.unconfirmed_count, 1);
+        assert_eq!(r.unconfirmed_count, count(&r));
+
+        // Data from B confirms -> unconfirmed_count returns to 0
+        assert_eq!(r.handle(b_addr, &data(22), t0, 0), Outcome::Forward(a_addr));
+        assert_eq!(r.unconfirmed_count, 0);
+        assert_eq!(r.unconfirmed_count, count(&r));
+
+        // New binding that expires unconfirmed -> count returns to 0
+        let t1 = t0 + BIND_MIN_INTERVAL;
+        let b_new = addr("203.0.113.6:50001");
+        assert_eq!(
+            r.handle(b_new, &initiation(13, &A), t1, 0),
+            Outcome::Forward(a_addr)
+        );
+        assert_eq!(
+            r.handle(a_addr, &response(24, 13, &B), t1, 0),
+            Outcome::Forward(b_new)
+        );
+        assert_eq!(r.unconfirmed_count, 1);
+        r.expire(t1 + BIND_CONFIRM);
+        assert_eq!(r.unconfirmed_count, 0);
+        assert_eq!(r.unconfirmed_count, count(&r));
+
+        // Unconfirmed binding over TLS closed -> count returns to 0
+        let t2 = t1 + BIND_CONFIRM + BIND_MIN_INTERVAL;
+        let tls = PeerAddr::Tls(ConnId(9));
+        assert_eq!(
+            r.handle(tls, &initiation(15, &A), t2, 0),
+            Outcome::Forward(a_addr)
+        );
+        assert_eq!(
+            r.handle(a_addr, &response(26, 15, &B), t2, 0),
+            Outcome::Forward(tls)
+        );
+        assert_eq!(r.unconfirmed_count, 1);
+        r.closed(ConnId(9));
+        assert_eq!(r.unconfirmed_count, 0);
+        assert_eq!(r.unconfirmed_count, count(&r));
     }
 }

@@ -18,13 +18,15 @@ use tokio::sync::mpsc;
 use crate::relay::{AssignedMember, ConnId, Outcome, PeerAddr, Relay, RelayState};
 use nett_core::time::now_ms;
 use nett_mesh::config::{ObfsPadding, ObfsSecret};
-use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, Obfuscator, Salts};
+use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, ObfsRng, Obfuscator, Salts};
 use nett_trust::keys::X25519PublicKey;
-use ring::rand::SystemRandom;
 
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(1);
 /// Interval for saving state (design/mesh.md section 5.2).
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// At most this many datagrams are drained from one socket per wakeup so a burst does not pay
+/// reactor overhead per packet and a flood on one socket cannot starve the others.
+const BATCH: usize = 64;
 /// Upper limit on TLS connections, and on those among them that are waiting for authentication.
 pub(crate) const MAX_TLS_CONNECTIONS: usize = 1024;
 pub(crate) const MAX_UNAUTHENTICATED: usize = 64;
@@ -47,7 +49,7 @@ pub(crate) const MEMBER_ALIVE: [u8; 1] = [0];
 pub struct ObfsIngress {
     pub socket: UdpSocket,
     pub obfuscator: Obfuscator,
-    pub rng: SystemRandom,
+    pub rng: ObfsRng,
     pub salts: Salts,
     /// Members' own obfuscated ports this relay reaches, by address.
     pub members: HashMap<SocketAddr, MemberPort>,
@@ -90,16 +92,16 @@ impl ObfsIngress {
             Some(m) => (&m.obfuscator, &mut m.salts),
             None => (&self.obfuscator, &mut self.salts),
         };
-        obfuscator.unwrap(now_ms(), salts, datagram, plain).is_ok()
+        obfuscator.unwrap(now_ms, salts, datagram, plain).is_ok()
     }
 
     /// Wraps for `to` with the key its datagrams are opened with.
-    fn wrap(&self, to: SocketAddr, data: &[u8], wire: &mut Vec<u8>) -> bool {
+    fn wrap(&mut self, to: SocketAddr, data: &[u8], wire: &mut Vec<u8>) -> bool {
         let obfuscator = self
             .members
             .get(&to)
             .map_or(&self.obfuscator, |m| &m.obfuscator);
-        obfuscator.wrap(&self.rng, now_ms(), data, wire).is_ok()
+        obfuscator.wrap(&mut self.rng, now_ms, data, wire).is_ok()
     }
 }
 
@@ -121,6 +123,7 @@ struct Handoff {
 struct Handoffs {
     by_addr: HashMap<SocketAddr, Handoff>,
     by_id: HashMap<ConnId, SocketAddr>,
+    unauthenticated: usize,
     next: u64,
 }
 
@@ -130,6 +133,8 @@ impl Handoffs {
             self.by_id.remove(&conn.id);
             if conn.authenticated {
                 tracing::info!(conn = conn.id.0, "TLS connection closed");
+            } else {
+                self.unauthenticated -= 1;
             }
             relay.closed(conn.id);
         }
@@ -200,69 +205,99 @@ pub async fn serve(
     loop {
         tokio::select! {
             () = &mut shutdown => break,
-            received = udp.recv_from(&mut buf) => {
-                let (len, from) = received?;
-                let from = PeerAddr::Udp(udp_source(from));
-                let packet = &buf[..len];
-                let outcome = relay.handle(from, packet, clock(), now_ms());
-                dispatch(&udp, handoff.as_ref(), obfs.as_ref(), &mut wire, &conns.by_id, from, packet, outcome, &mut dropped);
-            }
-            received = recv_on(handoff.as_ref(), &mut hbuf) => {
-                let (len, from) = received?;
-                if len == 0 {
-                    conns.remove(from, &mut relay);
-                    continue;
-                }
+            ready = udp.readable() => {
+                ready?;
                 let now = clock();
-                if hbuf[..len] == MEMBER_ALIVE {
-                    // It says nothing of who the member is, so it starts no connection here
-                    if let Some(conn) = conns.by_addr.get_mut(&from) {
-                        conn.seen = now;
+                for _ in 0..BATCH {
+                    match udp.try_recv_from(&mut buf) {
+                        Ok((len, from)) => {
+                            let from = PeerAddr::Udp(udp_source(from));
+                            let packet = &buf[..len];
+                            let outcome = relay.handle_with_clock(from, packet, now, now_ms);
+                            dispatch(&udp, handoff.as_ref(), obfs.as_mut(), &mut wire, &conns.by_id, from, packet, outcome, &mut dropped);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
                     }
-                    continue;
                 }
-                let unauthenticated = conns.by_addr.values().filter(|c| !c.authenticated).count();
-                if !conns.by_addr.contains_key(&from) {
-                    if conns.by_addr.len() >= MAX_TLS_CONNECTIONS || unauthenticated >= MAX_UNAUTHENTICATED {
+            }
+            ready = readable_on(handoff.as_ref()) => {
+                ready?;
+                let Some(h) = handoff.as_ref() else { continue };
+                let now = clock();
+                for _ in 0..BATCH {
+                    let (len, from) = match h.try_recv_from(&mut hbuf) {
+                        Ok(got) => got,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    };
+                    if len == 0 {
+                        conns.remove(from, &mut relay);
+                        continue;
+                    }
+                    if hbuf[..len] == MEMBER_ALIVE {
+                        // It says nothing of who the member is, so it starts no connection here
+                        if let Some(conn) = conns.by_addr.get_mut(&from) {
+                            conn.seen = now;
+                        }
+                        continue;
+                    }
+                    if !conns.by_addr.contains_key(&from) {
+                        if conns.by_addr.len() >= MAX_TLS_CONNECTIONS
+                            || conns.unauthenticated >= MAX_UNAUTHENTICATED
+                        {
+                            dropped += 1;
+                            continue;
+                        }
+                        conns.next += 1;
+                        let id = ConnId(conns.next);
+                        conns.by_id.insert(id, from);
+                        conns.by_addr.insert(from, Handoff { id, opened: now, seen: now, authenticated: false });
+                        conns.unauthenticated += 1;
+                    }
+                    let Some(conn) = conns.by_addr.get_mut(&from) else { continue };
+                    conn.seen = now;
+                    let packet = &hbuf[..len];
+                    if conn.authenticated {
+                        let from = PeerAddr::Tls(conn.id);
+                        let outcome = relay.handle_with_clock(from, packet, now, now_ms);
+                        dispatch(&udp, handoff.as_ref(), obfs.as_mut(), &mut wire, &conns.by_id, from, packet, outcome, &mut dropped);
+                    } else if let Some(reply) = relay.authenticate(conn.id, packet, now_ms()) {
+                        conn.authenticated = true;
+                        conns.unauthenticated -= 1;
+                        tracing::info!(conn = conn.id.0, "TLS connection authenticated");
+                        drop(h.try_send_to(&reply, from));
+                    } else {
+                        // The first message is not an authenticated probe: forget the connection and
+                        // send no reply; nett-relay closes it when nothing comes back in time
+                        conns.remove(from, &mut relay);
+                    }
+                }
+            }
+            ready = readable_on(obfs.as_ref().map(|o| &o.socket)) => {
+                ready?;
+                let now = clock();
+                for _ in 0..BATCH {
+                    let received = {
+                        let Some(o) = obfs.as_ref() else { break };
+                        o.socket.try_recv_from(&mut obuf)
+                    };
+                    let (len, from) = match received {
+                        Ok(got) => got,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    };
+                    let Some(o) = obfs.as_mut() else { break };
+                    let from = udp_source(from);
+                    // What does not unwrap is dropped and gets no answer (hard rule 2)
+                    if !o.open(from, &obuf[..len], &mut plain) {
                         dropped += 1;
                         continue;
                     }
-                    conns.next += 1;
-                    let id = ConnId(conns.next);
-                    conns.by_id.insert(id, from);
-                    conns.by_addr.insert(from, Handoff { id, opened: now, seen: now, authenticated: false });
+                    let from = PeerAddr::Obfs(from);
+                    let outcome = relay.handle_with_clock(from, &plain, now, now_ms);
+                    dispatch(&udp, handoff.as_ref(), obfs.as_mut(), &mut wire, &conns.by_id, from, &plain, outcome, &mut dropped);
                 }
-                let Some(conn) = conns.by_addr.get_mut(&from) else { continue };
-                conn.seen = now;
-                let packet = &hbuf[..len];
-                if conn.authenticated {
-                    let from = PeerAddr::Tls(conn.id);
-                    let outcome = relay.handle(from, packet, now, now_ms());
-                    dispatch(&udp, handoff.as_ref(), obfs.as_ref(), &mut wire, &conns.by_id, from, packet, outcome, &mut dropped);
-                } else if let Some(reply) = relay.authenticate(conn.id, packet, now_ms()) {
-                    conn.authenticated = true;
-                    tracing::info!(conn = conn.id.0, "TLS connection authenticated");
-                    if let Some(h) = handoff.as_ref() {
-                        drop(h.try_send_to(&reply, from));
-                    }
-                } else {
-                    // The first message is not an authenticated probe: forget the connection and
-                    // send no reply; nett-relay closes it when nothing comes back in time
-                    conns.remove(from, &mut relay);
-                }
-            }
-            received = recv_on(obfs.as_ref().map(|o| &o.socket), &mut obuf) => {
-                let (len, from) = received?;
-                let Some(o) = obfs.as_mut() else { continue };
-                let from = udp_source(from);
-                // What does not unwrap is dropped and gets no answer (hard rule 2)
-                if !o.open(from, &obuf[..len], &mut plain) {
-                    dropped += 1;
-                    continue;
-                }
-                let from = PeerAddr::Obfs(from);
-                let outcome = relay.handle(from, &plain, clock(), now_ms());
-                dispatch(&udp, handoff.as_ref(), obfs.as_ref(), &mut wire, &conns.by_id, from, &plain, outcome, &mut dropped);
             }
             Some(update) = next_update(&mut updates) => {
                 if let Some(o) = obfs.as_mut() {
@@ -329,13 +364,10 @@ async fn next_update(updates: &mut Option<mpsc::Receiver<Assignment>>) -> Option
     }
 }
 
-/// Receives on a socket the relay may not have; waits forever without one.
-async fn recv_on(
-    socket: Option<&UdpSocket>,
-    buf: &mut [u8],
-) -> std::io::Result<(usize, SocketAddr)> {
+/// Waits until a socket the relay may not have is readable; waits forever without one.
+async fn readable_on(socket: Option<&UdpSocket>) -> std::io::Result<()> {
     match socket {
-        Some(s) => s.recv_from(buf).await,
+        Some(s) => s.readable().await,
         None => std::future::pending().await,
     }
 }
@@ -346,7 +378,7 @@ async fn recv_on(
 fn dispatch(
     udp: &UdpSocket,
     handoff: Option<&UdpSocket>,
-    obfs: Option<&ObfsIngress>,
+    mut obfs: Option<&mut ObfsIngress>,
     wire: &mut Vec<u8>,
     conns: &HashMap<ConnId, SocketAddr>,
     from: PeerAddr,
@@ -362,7 +394,7 @@ fn dispatch(
             }
         }
         PeerAddr::Obfs(addr) => {
-            if let Some(o) = obfs
+            if let Some(o) = obfs.as_deref_mut()
                 && o.wrap(addr, data, wire)
             {
                 drop(o.socket.try_send_to(wire, udp_destination(addr, true)));
@@ -659,7 +691,7 @@ pub(crate) mod tests {
                 let ingress = ObfsIngress {
                     socket: UdpSocket::from_std(obfs).expect("tokio socket"),
                     obfuscator: Obfuscator::new(&server_key, padding).expect("padding"),
-                    rng: SystemRandom::new(),
+                    rng: ObfsRng::new(),
                     salts: Salts::default(),
                     members: HashMap::new(),
                 };
@@ -678,12 +710,12 @@ pub(crate) mod tests {
             .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("timeout");
         let wrapper = Obfuscator::new(&key, padding).expect("padding");
-        let rng = SystemRandom::new();
+        let mut rng = ObfsRng::new();
         let mut salts = Salts::default();
-        let send = |message: &[u8]| {
+        let mut send = |message: &[u8]| {
             let mut wire = Vec::new();
             wrapper
-                .wrap(&rng, now_ms(), message, &mut wire)
+                .wrap(&mut rng, now_ms, message, &mut wire)
                 .expect("wrap");
             obfs_b.send(&wire).expect("send");
         };
@@ -692,7 +724,7 @@ pub(crate) mod tests {
             let len = obfs_b.recv(&mut buf).ok()?;
             let mut message = Vec::new();
             wrapper
-                .unwrap(now_ms(), salts, &buf[..len], &mut message)
+                .unwrap(now_ms, salts, &buf[..len], &mut message)
                 .ok()?;
             Some(message)
         };
@@ -801,7 +833,7 @@ pub(crate) mod tests {
                     socket: UdpSocket::from_std(obfs).expect("tokio socket"),
                     obfuscator: Obfuscator::new(&ObfsKey::from_bytes(relay_key), padding)
                         .expect("padding"),
-                    rng: SystemRandom::new(),
+                    rng: ObfsRng::new(),
                     salts: Salts::default(),
                     members: HashMap::new(),
                 };
@@ -814,20 +846,20 @@ pub(crate) mod tests {
             })
         });
 
-        let rng = SystemRandom::new();
+        let mut rng = ObfsRng::new();
         let with_relay =
             Obfuscator::new(&ObfsKey::from_bytes(relay_key), padding).expect("padding");
         let with_c = Obfuscator::new(&ObfsKey::from_bytes(c_key), padding).expect("padding");
-        let wrap = |o: &Obfuscator, message: &[u8]| {
+        let mut wrap = |o: &Obfuscator, message: &[u8]| {
             let mut wire = Vec::new();
-            o.wrap(&rng, now_ms(), message, &mut wire).expect("wrap");
+            o.wrap(&mut rng, now_ms, message, &mut wire).expect("wrap");
             wire
         };
         let receive = |s: &std::net::UdpSocket, o: &Obfuscator, salts: &mut Salts| {
             let mut buf = [0u8; MAX_DATAGRAM];
             let len = s.recv(&mut buf).ok()?;
             let mut message = Vec::new();
-            o.unwrap(now_ms(), salts, &buf[..len], &mut message).ok()?;
+            o.unwrap(now_ms, salts, &buf[..len], &mut message).ok()?;
             Some(message)
         };
         let (mut salts_a, mut salts_c) = (Salts::default(), Salts::default());

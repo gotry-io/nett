@@ -7,13 +7,16 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use nett_core::time::now_ms;
-use nett_core::transport::{MAX_MESSAGE, ObfsTarget, RELAY_PROBE, RELAY_REPLY};
-use nett_mesh::probe::{DIRECT_PROBE, DIRECT_REPLY};
-use ring::rand::SystemRandom;
 use tokio::net::UdpSocket;
 
-use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, Obfuscator, Salts};
+use nett_core::time::now_ms;
+use nett_core::transport::{MAX_MESSAGE, ObfsTarget, RELAY_PROBE, RELAY_REPLY};
+use nett_mesh::obfs::{MAX_DATAGRAM, ObfsKey, ObfsRng, Obfuscator, Salts};
+use nett_mesh::probe::{DIRECT_PROBE, DIRECT_REPLY};
+
+/// At most this many datagrams are drained from one socket per wakeup so a burst does not pay
+/// reactor overhead per packet and neither side starves the other.
+const BATCH: usize = 64;
 
 pub(crate) async fn forward(
     target: &ObfsTarget,
@@ -27,7 +30,7 @@ pub(crate) async fn forward(
     }
     let obfuscator = Obfuscator::new(&ObfsKey::from_bytes(target.key.0), target.padding)
         .map_err(std::io::Error::other)?;
-    let rng = SystemRandom::new();
+    let mut rng = ObfsRng::new();
     let mut salts = Salts::default();
     // The mesh port that sent the probe: replies to probes go back to it
     let mut probe_source: Option<SocketAddr> = None;
@@ -38,30 +41,44 @@ pub(crate) async fn forward(
     tracing::info!(to = %target.connect, listen = %target.listen, "obfuscated transport ready");
     loop {
         tokio::select! {
-            received = local.recv_from(&mut buf) => {
-                let (len, from) = received?;
-                // Forward only packets sent by this machine
-                if !from.ip().is_loopback() || len == 0 {
-                    continue;
-                }
-                if matches!(buf[0], RELAY_PROBE | DIRECT_PROBE) {
-                    probe_source = Some(from);
-                }
-                // A packet that cannot go out now is dropped, as UDP would drop it
-                if obfuscator.wrap(&rng, now_ms(), &buf[..len], &mut wire).is_ok() {
-                    drop(relay.try_send(&wire));
+            ready = local.readable() => {
+                ready?;
+                for _ in 0..BATCH {
+                    let (len, from) = match local.try_recv_from(&mut buf) {
+                        Ok(got) => got,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    };
+                    // Forward only packets sent by this machine
+                    if !from.ip().is_loopback() || len == 0 {
+                        continue;
+                    }
+                    if matches!(buf[0], RELAY_PROBE | DIRECT_PROBE) {
+                        probe_source = Some(from);
+                    }
+                    // A packet that cannot go out now is dropped, as UDP would drop it
+                    if obfuscator.wrap(&mut rng, now_ms, &buf[..len], &mut wire).is_ok() {
+                        drop(relay.try_send(&wire));
+                    }
                 }
             }
-            received = relay.recv(&mut datagram) => {
-                // An ICMP error on the connected socket surfaces as a failed receive
-                let Ok(len) = received else { continue };
-                if obfuscator.unwrap(now_ms(), &mut salts, &datagram[..len], &mut plain).is_err() {
-                    continue;
-                }
-                let reply = matches!(plain.first(), Some(&(RELAY_REPLY | DIRECT_REPLY)));
-                let to = if reply { probe_source } else { Some(wireguard) };
-                if let Some(to) = to {
-                    drop(local.try_send_to(&plain, to));
+            ready = relay.readable() => {
+                ready?;
+                for _ in 0..BATCH {
+                    // An ICMP error on the connected socket surfaces as a failed receive
+                    let len = match relay.try_recv(&mut datagram) {
+                        Ok(len) => len,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => continue,
+                    };
+                    if obfuscator.unwrap(now_ms, &mut salts, &datagram[..len], &mut plain).is_err() {
+                        continue;
+                    }
+                    let reply = matches!(plain.first(), Some(&(RELAY_REPLY | DIRECT_REPLY)));
+                    let to = if reply { probe_source } else { Some(wireguard) };
+                    if let Some(to) = to {
+                        drop(local.try_send_to(&plain, to));
+                    }
                 }
             }
         }
@@ -148,7 +165,7 @@ mod tests {
             .expect("relay receives");
         let o = Obfuscator::new(&ObfsKey::from_bytes(key), padding).expect("padding");
         let mut plain = Vec::new();
-        o.unwrap(now_ms(), &mut Salts::default(), &buf[..len], &mut plain)
+        o.unwrap(now_ms, &mut Salts::default(), &buf[..len], &mut plain)
             .expect("unwraps");
         assert_eq!(plain, handshake);
         task.abort();
@@ -176,7 +193,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let o = Obfuscator::new(&ObfsKey::from_bytes(key), padding).expect("padding");
-        let rng = SystemRandom::new();
+        let mut rng = ObfsRng::new();
         let mut salts = Salts::default();
         let mut buf = vec![0u8; MAX_DATAGRAM];
         let within = Duration::from_secs(2);
@@ -191,7 +208,7 @@ mod tests {
             .expect("in time")
             .expect("relay receives");
         let mut plain = Vec::new();
-        o.unwrap(now_ms(), &mut salts, &buf[..len], &mut plain)
+        o.unwrap(now_ms, &mut salts, &buf[..len], &mut plain)
             .expect("unwraps");
         assert_eq!(plain, data);
         let member = from;
@@ -207,7 +224,7 @@ mod tests {
                 .await
                 .expect("in time")
                 .expect("relay receives the probe");
-            o.wrap(&rng, now_ms(), &[reply, 4, 5, 6], &mut wire)
+            o.wrap(&mut rng, now_ms, &[reply, 4, 5, 6], &mut wire)
                 .expect("wrap");
             relay.send_to(&wire, member).await.expect("reply");
             let (len, _) = tokio::time::timeout(within, mesh.recv_from(&mut buf))
@@ -220,7 +237,8 @@ mod tests {
         // The relay's handshake reaches WireGuard as WireGuard sent it
         let mut handshake = vec![2u8, 0, 0, 0];
         handshake.resize(92, 0x44);
-        o.wrap(&rng, now_ms(), &handshake, &mut wire).expect("wrap");
+        o.wrap(&mut rng, now_ms, &handshake, &mut wire)
+            .expect("wrap");
         relay.send_to(&wire, member).await.expect("handshake");
         let (len, _) = tokio::time::timeout(within, wireguard.recv_from(&mut buf))
             .await
@@ -230,7 +248,8 @@ mod tests {
 
         // Neither another sender nor garbage from the relay reaches WireGuard
         let stranger = UdpSocket::bind("127.0.0.1:0").await.expect("stranger");
-        o.wrap(&rng, now_ms(), &handshake, &mut wire).expect("wrap");
+        o.wrap(&mut rng, now_ms, &handshake, &mut wire)
+            .expect("wrap");
         stranger.send_to(&wire, member).await.expect("send");
         relay.send_to(&[0u8; 80], member).await.expect("garbage");
         assert!(
