@@ -4,9 +4,7 @@
 //! macOS, DSM and Linux with old kernels.
 
 pub mod filter;
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-mod mmsg;
+pub(crate) mod offload;
 pub mod packet;
 pub mod plane;
 pub mod session;
@@ -39,11 +37,27 @@ mod dataplane {
     use crate::forward::Redirects;
     use crate::key::PrivateKey;
 
-    /// The mesh interface's TUN: each send or receive carries one IP packet.
+    /// The mesh interface's TUN: each send or receive carries one IP packet (or, when
+    /// [`Self::vnet_hdr`] is `true`, a 10-byte `virtio_net_hdr` followed by an IP/GSO frame).
     pub trait Tun: AsFd + Send + 'static {
         /// Reads an IP packet without blocking; returns `WouldBlock` when there is none.
         fn recv(&self, buf: &mut [u8]) -> io::Result<usize>;
         fn send(&self, packet: &[u8]) -> io::Result<()>;
+        /// Whether reads and writes carry a 10-byte Linux `virtio_net_hdr` prefix (ADR 0041).
+        fn vnet_hdr(&self) -> bool {
+            false
+        }
+        /// Writes `prefix` followed by `payload` as a single TUN frame (avoids copying single
+        /// packets behind a `virtio_net_hdr`).
+        fn send_with_prefix(&self, prefix: &[u8], payload: &[u8]) -> io::Result<()> {
+            if prefix.is_empty() {
+                return self.send(payload);
+            }
+            let mut combined = Vec::with_capacity(prefix.len() + payload.len());
+            combined.extend_from_slice(prefix);
+            combined.extend_from_slice(payload);
+            self.send(&combined)
+        }
     }
 
     /// Platform backend: TUN, interface addresses, routes and sockets (design/userspace.md section 6).

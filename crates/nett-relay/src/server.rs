@@ -8,10 +8,14 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nett_core::transport::{MAX_MESSAGE, udp_destination, udp_source};
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -26,6 +30,7 @@ const EXPIRE_INTERVAL: Duration = Duration::from_secs(1);
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// At most this many datagrams are drained from one socket per wakeup so a burst does not pay
 /// reactor overhead per packet and a flood on one socket cannot starve the others.
+#[cfg(not(target_os = "linux"))]
 const BATCH: usize = 64;
 /// Upper limit on TLS connections, and on those among them that are waiting for authentication.
 pub(crate) const MAX_TLS_CONNECTIONS: usize = 1024;
@@ -173,6 +178,17 @@ pub async fn serve(
         let granted = nett_mesh::sockbuf::enlarge_receive_buffer(&o.socket);
         tracing::debug!(bytes = ?granted, "obfuscated port receive buffer");
     }
+    #[cfg(target_os = "linux")]
+    let (mut linux_recv, mut linux_out) = {
+        let mut gro = nett_mesh::udp_batch::enable_gro(udp.as_fd());
+        if let Some(o) = &obfs {
+            gro |= nett_mesh::udp_batch::enable_gro(o.socket.as_fd());
+        }
+        (
+            nett_mesh::udp_batch::RecvBatch::with_gro(gro, 4),
+            LinuxOut::new(),
+        )
+    };
     if let Some(path) = &state {
         match load(path) {
             Ok(Some(saved)) => {
@@ -187,9 +203,12 @@ pub async fn serve(
         }
     }
     let mut conns = Handoffs::default();
+    #[cfg(not(target_os = "linux"))]
     let mut buf = vec![0u8; MAX_MESSAGE];
+    #[cfg(not(target_os = "linux"))]
     let mut hbuf = vec![0u8; MAX_MESSAGE];
     // The obfuscated port's datagram, what it unwraps to, and what is wrapped for a member bound there
+    #[cfg(not(target_os = "linux"))]
     let mut obuf = vec![0u8; MAX_DATAGRAM];
     let mut plain = Vec::with_capacity(MAX_MESSAGE);
     let mut wire = Vec::with_capacity(MAX_DATAGRAM);
@@ -208,6 +227,32 @@ pub async fn serve(
             ready = udp.readable() => {
                 ready?;
                 let now = clock();
+                #[cfg(target_os = "linux")]
+                {
+                    linux_out.active = true;
+                    match udp.try_io(Interest::READABLE, || linux_recv.recv(udp.as_fd())) {
+                        Ok(n) => {
+                            for i in 0..n {
+                                let Some((packet, from)) = linux_recv.get(i) else { continue };
+                                let from = PeerAddr::Udp(udp_source(from));
+                                let outcome = relay.handle_with_clock(from, packet, now, now_ms);
+                                linux_out.queue(
+                                    obfs.as_mut(),
+                                    &mut wire,
+                                    &conns.by_id,
+                                    from,
+                                    packet,
+                                    outcome,
+                                    &mut dropped,
+                                );
+                            }
+                            linux_out.flush(&udp, handoff.as_ref(), obfs.as_ref());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
                 for _ in 0..BATCH {
                     match udp.try_recv_from(&mut buf) {
                         Ok((len, from)) => {
@@ -225,58 +270,97 @@ pub async fn serve(
                 ready?;
                 let Some(h) = handoff.as_ref() else { continue };
                 let now = clock();
+                #[cfg(target_os = "linux")]
+                {
+                    linux_out.active = true;
+                    match h.try_io(Interest::READABLE, || linux_recv.recv(h.as_fd())) {
+                        Ok(n) => {
+                            for i in 0..n {
+                                let Some((packet, from)) = linux_recv.get(i) else { continue };
+                                match handle_handoff_packet(packet, from, now, &mut conns, &mut relay, &mut dropped) {
+                                    HandoffAction::None => {}
+                                    HandoffAction::Reply(to, reply) => linux_out.handoff_out.push(to, &reply),
+                                    HandoffAction::Route(peer, outcome) => linux_out.queue(
+                                        obfs.as_mut(),
+                                        &mut wire,
+                                        &conns.by_id,
+                                        peer,
+                                        packet,
+                                        outcome,
+                                        &mut dropped,
+                                    ),
+                                }
+                            }
+                            linux_out.flush(&udp, handoff.as_ref(), obfs.as_ref());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
                 for _ in 0..BATCH {
                     let (len, from) = match h.try_recv_from(&mut hbuf) {
                         Ok(got) => got,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(e) => return Err(e),
                     };
-                    if len == 0 {
-                        conns.remove(from, &mut relay);
-                        continue;
-                    }
-                    if hbuf[..len] == MEMBER_ALIVE {
-                        // It says nothing of who the member is, so it starts no connection here
-                        if let Some(conn) = conns.by_addr.get_mut(&from) {
-                            conn.seen = now;
-                        }
-                        continue;
-                    }
-                    if !conns.by_addr.contains_key(&from) {
-                        if conns.by_addr.len() >= MAX_TLS_CONNECTIONS
-                            || conns.unauthenticated >= MAX_UNAUTHENTICATED
-                        {
-                            dropped += 1;
-                            continue;
-                        }
-                        conns.next += 1;
-                        let id = ConnId(conns.next);
-                        conns.by_id.insert(id, from);
-                        conns.by_addr.insert(from, Handoff { id, opened: now, seen: now, authenticated: false });
-                        conns.unauthenticated += 1;
-                    }
-                    let Some(conn) = conns.by_addr.get_mut(&from) else { continue };
-                    conn.seen = now;
                     let packet = &hbuf[..len];
-                    if conn.authenticated {
-                        let from = PeerAddr::Tls(conn.id);
-                        let outcome = relay.handle_with_clock(from, packet, now, now_ms);
-                        dispatch(&udp, handoff.as_ref(), obfs.as_mut(), &mut wire, &conns.by_id, from, packet, outcome, &mut dropped);
-                    } else if let Some(reply) = relay.authenticate(conn.id, packet, now_ms()) {
-                        conn.authenticated = true;
-                        conns.unauthenticated -= 1;
-                        tracing::info!(conn = conn.id.0, "TLS connection authenticated");
-                        drop(h.try_send_to(&reply, from));
-                    } else {
-                        // The first message is not an authenticated probe: forget the connection and
-                        // send no reply; nett-relay closes it when nothing comes back in time
-                        conns.remove(from, &mut relay);
+                    match handle_handoff_packet(packet, from, now, &mut conns, &mut relay, &mut dropped) {
+                        HandoffAction::None => {}
+                        HandoffAction::Reply(to, reply) => drop(h.try_send_to(&reply, to)),
+                        HandoffAction::Route(peer, outcome) => dispatch(
+                            &udp,
+                            Some(h),
+                            obfs.as_mut(),
+                            &mut wire,
+                            &conns.by_id,
+                            peer,
+                            packet,
+                            outcome,
+                            &mut dropped,
+                        ),
                     }
                 }
             }
             ready = readable_on(obfs.as_ref().map(|o| &o.socket)) => {
                 ready?;
                 let now = clock();
+                #[cfg(target_os = "linux")]
+                {
+                    linux_out.active = true;
+                    let recv_res = {
+                        let Some(o) = obfs.as_ref() else { continue };
+                        o.socket.try_io(Interest::READABLE, || linux_recv.recv(o.socket.as_fd()))
+                    };
+                    match recv_res {
+                        Ok(n) => {
+                            for i in 0..n {
+                                let Some((datagram, from)) = linux_recv.get(i) else { continue };
+                                let Some(o) = obfs.as_mut() else { break };
+                                let from = udp_source(from);
+                                if !o.open(from, datagram, &mut plain) {
+                                    dropped += 1;
+                                    continue;
+                                }
+                                let from = PeerAddr::Obfs(from);
+                                let outcome = relay.handle_with_clock(from, &plain, now, now_ms);
+                                linux_out.queue(
+                                    obfs.as_mut(),
+                                    &mut wire,
+                                    &conns.by_id,
+                                    from,
+                                    &plain,
+                                    outcome,
+                                    &mut dropped,
+                                );
+                            }
+                            linux_out.flush(&udp, handoff.as_ref(), obfs.as_ref());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
                 for _ in 0..BATCH {
                     let received = {
                         let Some(o) = obfs.as_ref() else { break };
@@ -315,6 +399,13 @@ pub async fn serve(
             _ = tick.tick() => {
                 let now = clock();
                 relay.expire(now);
+                #[cfg(target_os = "linux")]
+                {
+                    if !linux_out.active {
+                        linux_out.release_if_idle();
+                    }
+                    linux_out.active = false;
+                }
                 // A connection that has not authenticated in time, or that went quiet
                 let gone: Vec<SocketAddr> = conns
                     .by_addr
@@ -372,8 +463,156 @@ async fn readable_on(socket: Option<&UdpSocket>) -> std::io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxOut {
+    udp_out: nett_mesh::udp_batch::SendBatch,
+    handoff_out: nett_mesh::udp_batch::SendBatch,
+    obfs_out: nett_mesh::udp_batch::SendBatch,
+    active: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxOut {
+    fn new() -> Self {
+        Self {
+            udp_out: nett_mesh::udp_batch::SendBatch::new(),
+            handoff_out: nett_mesh::udp_batch::SendBatch::new(),
+            obfs_out: nett_mesh::udp_batch::SendBatch::new(),
+            active: false,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn queue(
+        &mut self,
+        mut obfs: Option<&mut ObfsIngress>,
+        wire: &mut Vec<u8>,
+        conns: &HashMap<ConnId, SocketAddr>,
+        from: PeerAddr,
+        packet: &[u8],
+        outcome: Outcome,
+        dropped: &mut u64,
+    ) {
+        let mut push = |to: PeerAddr, data: &[u8]| match to {
+            PeerAddr::Udp(addr) => self.udp_out.push(udp_destination(addr, true), data),
+            PeerAddr::Tls(id) => {
+                if let Some(&addr) = conns.get(&id) {
+                    self.handoff_out.push(addr, data);
+                }
+            }
+            PeerAddr::Obfs(addr) => {
+                if let Some(o) = obfs.as_deref_mut()
+                    && o.wrap(addr, data, wire)
+                {
+                    self.obfs_out.push(udp_destination(addr, true), wire);
+                }
+            }
+        };
+        match outcome {
+            Outcome::Forward(to) => push(to, packet),
+            Outcome::ForwardEach(targets) => {
+                for to in targets {
+                    push(to, packet);
+                }
+            }
+            Outcome::Reply(reply) => push(from, &reply),
+            Outcome::Drop(reason) => {
+                *dropped += 1;
+                tracing::debug!(?reason, ?from, dropped, "relay dropped a packet");
+            }
+        }
+    }
+
+    fn flush(&mut self, udp: &UdpSocket, handoff: Option<&UdpSocket>, obfs: Option<&ObfsIngress>) {
+        self.udp_out.flush(udp.as_fd());
+        if let Some(h) = handoff {
+            self.handoff_out.flush(h.as_fd());
+        } else {
+            self.handoff_out.release_if_empty();
+        }
+        if let Some(o) = obfs {
+            self.obfs_out.flush(o.socket.as_fd());
+        } else {
+            self.obfs_out.release_if_empty();
+        }
+    }
+
+    fn release_if_idle(&mut self) {
+        self.udp_out.release_if_empty();
+        self.handoff_out.release_if_empty();
+        self.obfs_out.release_if_empty();
+    }
+}
+
+enum HandoffAction {
+    None,
+    Reply(SocketAddr, Vec<u8>),
+    Route(PeerAddr, Outcome),
+}
+
+fn handle_handoff_packet(
+    packet: &[u8],
+    from: SocketAddr,
+    now: Instant,
+    conns: &mut Handoffs,
+    relay: &mut Relay,
+    dropped: &mut u64,
+) -> HandoffAction {
+    if packet.is_empty() {
+        conns.remove(from, relay);
+        return HandoffAction::None;
+    }
+    if packet == MEMBER_ALIVE {
+        // It says nothing of who the member is, so it starts no connection here
+        if let Some(conn) = conns.by_addr.get_mut(&from) {
+            conn.seen = now;
+        }
+        return HandoffAction::None;
+    }
+    if !conns.by_addr.contains_key(&from) {
+        if conns.by_addr.len() >= MAX_TLS_CONNECTIONS
+            || conns.unauthenticated >= MAX_UNAUTHENTICATED
+        {
+            *dropped += 1;
+            return HandoffAction::None;
+        }
+        conns.next += 1;
+        let id = ConnId(conns.next);
+        conns.by_id.insert(id, from);
+        conns.by_addr.insert(
+            from,
+            Handoff {
+                id,
+                opened: now,
+                seen: now,
+                authenticated: false,
+            },
+        );
+        conns.unauthenticated += 1;
+    }
+    let Some(conn) = conns.by_addr.get_mut(&from) else {
+        return HandoffAction::None;
+    };
+    conn.seen = now;
+    if conn.authenticated {
+        let peer = PeerAddr::Tls(conn.id);
+        let outcome = relay.handle_with_clock(peer, packet, now, now_ms);
+        HandoffAction::Route(peer, outcome)
+    } else if let Some(reply) = relay.authenticate(conn.id, packet, now_ms()) {
+        conn.authenticated = true;
+        conns.unauthenticated -= 1;
+        tracing::info!(conn = conn.id.0, "TLS connection authenticated");
+        HandoffAction::Reply(from, reply)
+    } else {
+        // The first message is not an authenticated probe: forget the connection and
+        // send no reply; nett-relay closes it when nothing comes back in time
+        conns.remove(from, relay);
+        HandoffAction::None
+    }
+}
+
 /// The result of running [`Relay::handle`]. A send failure (for example the peer has no route yet
 /// or the connection's queue is full) drops only that one packet.
+#[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     udp: &UdpSocket,

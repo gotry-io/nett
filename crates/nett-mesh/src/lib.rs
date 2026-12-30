@@ -51,4 +51,7 @@ mod sys;
 #[cfg(test)]
 mod testutil;
 mod traffic;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub mod udp_batch;
 pub mod userspace;

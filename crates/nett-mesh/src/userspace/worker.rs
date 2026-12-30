@@ -100,6 +100,8 @@ impl Worker {
         socket.set_nonblocking(true)?;
         let granted = crate::sockbuf::enlarge_receive_buffer(&socket);
         tracing::debug!(bytes = ?granted, "data plane: receive buffer");
+        #[cfg(target_os = "linux")]
+        let gro = crate::udp_batch::enable_gro(socket.as_fd());
         let mut loop_ = Loop {
             plane,
             tun,
@@ -113,9 +115,13 @@ impl Worker {
             flows: Flows::default(),
             #[cfg(target_os = "linux")]
             batch: Batch {
-                recv: super::mmsg::RecvBatch::new(),
-                wireguard: Vec::with_capacity(super::mmsg::SLOTS),
-                obfs: Vec::with_capacity(super::mmsg::SLOTS),
+                recv: crate::udp_batch::RecvBatch::with_gro(gro, 8),
+                gro_enabled: gro,
+                wg_sender: crate::udp_batch::UdpSender::new(),
+                obfs_sender: crate::udp_batch::UdpSender::new(),
+                wireguard: Vec::with_capacity(crate::udp_batch::SLOTS),
+                obfs: Vec::with_capacity(crate::udp_batch::SLOTS),
+                tun_gro: super::offload::TcpGro::default(),
             },
         };
         let thread = std::thread::Builder::new()
@@ -236,12 +242,16 @@ struct Loop<S, T> {
     batch: Batch,
 }
 
-/// The receive buffer and what waits to be sent on each port, for one wakeup.
+/// The receive buffer, UDP GSO senders, TUN TCP GRO state and outgoing queues on Linux (ADR 0041).
 #[cfg(target_os = "linux")]
 struct Batch {
-    recv: super::mmsg::RecvBatch,
+    recv: crate::udp_batch::RecvBatch,
+    gro_enabled: bool,
+    wg_sender: crate::udp_batch::UdpSender,
+    obfs_sender: crate::udp_batch::UdpSender,
     wireguard: Vec<(SocketAddr, bytes::BytesMut)>,
     obfs: Vec<(SocketAddr, bytes::BytesMut)>,
+    tun_gro: super::offload::TcpGro,
 }
 
 /// Which of the data plane thread's sources are readable.
@@ -256,7 +266,13 @@ struct Ready {
 
 impl<S: Sessions, T: Tun> Loop<S, T> {
     fn run(&mut self) {
-        let mut buf = vec![0u8; MAX_PACKET];
+        let mut buf = vec![0u8; MAX_PACKET + super::offload::VNET_HDR_LEN];
+        #[cfg(target_os = "linux")]
+        let mut gso_scratch = if self.tun.vnet_hdr() {
+            vec![0u8; MAX_PACKET]
+        } else {
+            Vec::new()
+        };
         let mut out = Vec::new();
         let mut next_tick = Instant::now() + TIMER_TICK;
         loop {
@@ -285,13 +301,47 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                 self.execute(&mut out);
             }
             if ready.tun {
-                for _ in 0..BATCH {
-                    match self.tun.recv(&mut buf) {
-                        Ok(len) => self.plane.from_tun(&buf[..len], now, &mut out),
-                        Err(_) => break,
+                #[cfg(target_os = "linux")]
+                if self.tun.vnet_hdr() {
+                    let mut segments = 0usize;
+                    for _ in 0..BATCH {
+                        match self.tun.recv(&mut buf) {
+                            Ok(len) => {
+                                super::offload::split_tun_gso(
+                                    &mut buf[..len],
+                                    &mut gso_scratch,
+                                    |pkt| {
+                                        self.plane.from_tun(pkt, now, &mut out);
+                                        segments += 1;
+                                    },
+                                );
+                                if segments >= BATCH {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
                     }
+                    self.execute(&mut out);
+                } else {
+                    for _ in 0..BATCH {
+                        match self.tun.recv(&mut buf) {
+                            Ok(len) => self.plane.from_tun(&buf[..len], now, &mut out),
+                            Err(_) => break,
+                        }
+                    }
+                    self.execute(&mut out);
                 }
-                self.execute(&mut out);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    for _ in 0..BATCH {
+                        match self.tun.recv(&mut buf) {
+                            Ok(len) => self.plane.from_tun(&buf[..len], now, &mut out),
+                            Err(_) => break,
+                        }
+                    }
+                    self.execute(&mut out);
+                }
             }
             for key in &ready.flows {
                 self.receive_flow(key, &mut buf, now, &mut out);
@@ -301,14 +351,16 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                 let now = Instant::now();
                 self.plane.tick(now, &mut out);
                 self.flows.expire(now);
+                #[cfg(target_os = "linux")]
+                self.batch.tun_gro.on_tick();
                 self.execute(&mut out);
                 next_tick = Instant::now() + TIMER_TICK;
             }
         }
     }
 
-    /// Takes what `port` holds, at most [`BATCH`] datagrams: in one `recvmmsg` on Linux, one at a
-    /// time elsewhere.
+    /// Takes what `port` holds, at most [`BATCH`] datagrams: in one `recvmmsg` (with `UDP_GRO`
+    /// where supported) on Linux, one at a time elsewhere.
     fn receive(&mut self, port: UdpPort, buf: &mut [u8], now: Instant, out: &mut Vec<Action>) {
         let socket = match port {
             UdpPort::WireGuard => &self.socket,
@@ -324,7 +376,7 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
         #[cfg(target_os = "linux")]
         {
             let _ = buf;
-            if let Ok(n) = self.batch.recv.recv(socket) {
+            if let Ok(n) = self.batch.recv.recv(socket.as_fd()) {
                 for i in 0..n {
                     if let Some((datagram, from)) = self.batch.recv.get(i) {
                         hand(&mut self.plane, from, datagram);
@@ -493,6 +545,17 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                         self.obfs = socket.and_then(|s| {
                             s.set_nonblocking(true).ok()?;
                             crate::sockbuf::enlarge_receive_buffer(&s);
+                            #[cfg(target_os = "linux")]
+                            {
+                                if crate::udp_batch::enable_gro(s.as_fd())
+                                    && !self.batch.gro_enabled
+                                {
+                                    self.batch.recv =
+                                        crate::udp_batch::RecvBatch::with_gro(true, 8);
+                                    self.batch.gro_enabled = true;
+                                }
+                                self.batch.obfs_sender = crate::udp_batch::UdpSender::new();
+                            }
                             let v6 = s.local_addr().ok()?.is_ipv6();
                             Some((s, v6))
                         });
@@ -559,7 +622,24 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                     }
                 }
                 Action::Tun(packet) => {
-                    let _ = self.tun.send(&packet);
+                    #[cfg(target_os = "linux")]
+                    if self.tun.vnet_hdr() {
+                        let tun = &self.tun;
+                        self.batch.tun_gro.push(&packet, &mut |frame| match frame {
+                            super::offload::GroFrame::Single(s) => {
+                                let _ = tun.send_with_prefix(&super::offload::VNET_HDR_NONE, s);
+                            }
+                            super::offload::GroFrame::Vnet(v) => {
+                                let _ = tun.send(v);
+                            }
+                        });
+                    } else {
+                        let _ = self.tun.send(&packet);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = self.tun.send(&packet);
+                    }
                 }
                 // Dropped when the queue is full: affects only one measurement
                 Action::Probe { port, from, data } => {
@@ -574,12 +654,29 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
         }
         #[cfg(target_os = "linux")]
         {
-            super::mmsg::send(&self.socket, &self.batch.wireguard);
-            self.batch.wireguard.clear();
-            if let Some((obfs, _)) = &self.obfs {
-                super::mmsg::send(obfs, &self.batch.obfs);
+            if self.tun.vnet_hdr() {
+                let tun = &self.tun;
+                self.batch.tun_gro.flush(&mut |frame| match frame {
+                    super::offload::GroFrame::Single(s) => {
+                        let _ = tun.send_with_prefix(&super::offload::VNET_HDR_NONE, s);
+                    }
+                    super::offload::GroFrame::Vnet(v) => {
+                        let _ = tun.send(v);
+                    }
+                });
             }
-            self.batch.obfs.clear();
+            if !self.batch.wireguard.is_empty() {
+                self.batch
+                    .wg_sender
+                    .send(self.socket.as_fd(), &self.batch.wireguard);
+                self.batch.wireguard.clear();
+            }
+            if !self.batch.obfs.is_empty() {
+                if let Some((obfs, _)) = &self.obfs {
+                    self.batch.obfs_sender.send(obfs.as_fd(), &self.batch.obfs);
+                }
+                self.batch.obfs.clear();
+            }
         }
     }
 }

@@ -6,7 +6,11 @@
 //! only that port's datagrams: nothing here listens on a public address (hard rule 2).
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd as _;
 
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 use nett_core::time::now_ms;
@@ -16,6 +20,7 @@ use nett_mesh::probe::{DIRECT_PROBE, DIRECT_REPLY};
 
 /// At most this many datagrams are drained from one socket per wakeup so a burst does not pay
 /// reactor overhead per packet and neither side starves the other.
+#[cfg(not(target_os = "linux"))]
 const BATCH: usize = 64;
 
 pub(crate) async fn forward(
@@ -28,13 +33,25 @@ pub(crate) async fn forward(
     for socket in [&local, &relay] {
         nett_mesh::sockbuf::enlarge_receive_buffer(socket);
     }
+    #[cfg(target_os = "linux")]
+    let (mut recv_batch, mut relay_out, mut local_out) = {
+        let gro = nett_mesh::udp_batch::enable_gro(local.as_fd())
+            | nett_mesh::udp_batch::enable_gro(relay.as_fd());
+        (
+            nett_mesh::udp_batch::RecvBatch::with_gro(gro, 4),
+            nett_mesh::udp_batch::SendBatch::new(),
+            nett_mesh::udp_batch::SendBatch::new(),
+        )
+    };
     let obfuscator = Obfuscator::new(&ObfsKey::from_bytes(target.key.0), target.padding)
         .map_err(std::io::Error::other)?;
     let mut rng = ObfsRng::new();
     let mut salts = Salts::default();
     // The mesh port that sent the probe: replies to probes go back to it
     let mut probe_source: Option<SocketAddr> = None;
+    #[cfg(not(target_os = "linux"))]
     let mut buf = vec![0u8; MAX_MESSAGE];
+    #[cfg(not(target_os = "linux"))]
     let mut datagram = vec![0u8; MAX_DATAGRAM];
     let mut wire = Vec::with_capacity(MAX_DATAGRAM);
     let mut plain = Vec::with_capacity(MAX_MESSAGE);
@@ -43,6 +60,30 @@ pub(crate) async fn forward(
         tokio::select! {
             ready = local.readable() => {
                 ready?;
+                #[cfg(target_os = "linux")]
+                {
+                    match local.try_io(Interest::READABLE, || recv_batch.recv(local.as_fd())) {
+                        Ok(n) => {
+                            for i in 0..n {
+                                let Some((pkt, from)) = recv_batch.get(i) else { continue };
+                                // Forward only packets sent by this machine
+                                if !from.ip().is_loopback() || pkt.is_empty() {
+                                    continue;
+                                }
+                                if matches!(pkt[0], RELAY_PROBE | DIRECT_PROBE) {
+                                    probe_source = Some(from);
+                                }
+                                if obfuscator.wrap(&mut rng, now_ms, pkt, &mut wire).is_ok() {
+                                    relay_out.push(target.connect, &wire);
+                                }
+                            }
+                            relay_out.flush(relay.as_fd());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
                 for _ in 0..BATCH {
                     let (len, from) = match local.try_recv_from(&mut buf) {
                         Ok(got) => got,
@@ -64,6 +105,29 @@ pub(crate) async fn forward(
             }
             ready = relay.readable() => {
                 ready?;
+                #[cfg(target_os = "linux")]
+                {
+                    match relay.try_io(Interest::READABLE, || recv_batch.recv(relay.as_fd())) {
+                        Ok(n) => {
+                            for i in 0..n {
+                                let Some((pkt, _)) = recv_batch.get(i) else { continue };
+                                if obfuscator.unwrap(now_ms, &mut salts, pkt, &mut plain).is_err() {
+                                    continue;
+                                }
+                                let reply = matches!(plain.first(), Some(&(RELAY_REPLY | DIRECT_REPLY)));
+                                let to = if reply { probe_source } else { Some(wireguard) };
+                                if let Some(to) = to {
+                                    local_out.push(to, &plain);
+                                }
+                            }
+                            local_out.flush(local.as_fd());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        // An ICMP error on the connected socket surfaces as a failed receive
+                        Err(_) => {}
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
                 for _ in 0..BATCH {
                     // An ICMP error on the connected socket surfaces as a failed receive
                     let len = match relay.try_recv(&mut datagram) {

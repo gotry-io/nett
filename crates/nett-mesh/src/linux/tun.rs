@@ -5,7 +5,7 @@
 //! forwarding apply on the TUN with the kernel backend's rules (section 4.2).
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, IoSlice, Read as _, Write as _};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -61,21 +61,35 @@ impl LinuxTun {
     }
 }
 
-pub struct TunDevice(File);
+pub struct TunDevice {
+    file: File,
+    vnet_hdr: bool,
+}
 
 impl AsFd for TunDevice {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
+        self.file.as_fd()
     }
 }
 
 impl Tun for TunDevice {
     fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        (&self.0).read(buf)
+        (&self.file).read(buf)
     }
 
     fn send(&self, packet: &[u8]) -> io::Result<()> {
-        (&self.0).write(packet).map(drop)
+        (&self.file).write(packet).map(drop)
+    }
+
+    fn vnet_hdr(&self) -> bool {
+        self.vnet_hdr
+    }
+
+    fn send_with_prefix(&self, prefix: &[u8], payload: &[u8]) -> io::Result<()> {
+        let slices = [IoSlice::new(prefix), IoSlice::new(payload)];
+        rustix::io::writev(&self.file, &slices)
+            .map(drop)
+            .map_err(io::Error::from)
     }
 }
 
@@ -98,10 +112,12 @@ impl Platform for LinuxTun {
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open("/dev/net/tun")
             .map_err(os("open /dev/net/tun"))?;
-        sys::tun_set_iff(file.as_fd(), &spec.name).map_err(os("create the TUN interface"))?;
+        let vnet_hdr = sys::tun_set_iff_vnet(file.as_fd(), &spec.name)
+            .map_err(os("create the TUN interface"))?;
+        tracing::debug!(interface = %spec.name, vnet_hdr, "tun: interface created");
         self.name.clone_from(&spec.name);
         self.configure_link(spec)?;
-        Ok(TunDevice(file))
+        Ok(TunDevice { file, vnet_hdr })
     }
 
     fn configure(&mut self, spec: &InterfaceSpec) -> Result<(), DataPlaneError> {

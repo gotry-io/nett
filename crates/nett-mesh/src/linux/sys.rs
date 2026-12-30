@@ -45,6 +45,49 @@ pub(crate) fn peer_cred(fd: BorrowedFd<'_>) -> io::Result<(u32, u32)> {
 /// Associates an opened `/dev/net/tun` with the TUN interface named `name` (created if it does not
 /// exist); sent and received packets carry no extra header.
 pub(crate) fn tun_set_iff(fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+    tun_set_iff_flags(fd, name, (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short)
+}
+
+/// Associates an opened `/dev/net/tun` with the TUN interface named `name`, requesting
+/// `IFF_VNET_HDR` with TCP checksum and TSO offloads (ADR 0041). Returns `Ok(true)` when the
+/// interface uses the 10-byte `virtio_net_hdr` prefix, or falls back to plain `IFF_NO_PI` and
+/// returns `Ok(false)` on kernels that reject `IFF_VNET_HDR`.
+pub(crate) fn tun_set_iff_vnet(fd: BorrowedFd<'_>, name: &str) -> io::Result<bool> {
+    let vnet_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
+    match tun_set_iff_flags(fd, name, vnet_flags) {
+        Ok(()) => {}
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+            tracing::debug!(error = %e, "tun: kernel rejected IFF_VNET_HDR, falling back to plain TUN");
+            tun_set_iff(fd, name)?;
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    }
+    // Verify the kernel uses the standard 10-byte virtio_net_hdr before enabling TSO offloads.
+    let mut hdr_sz: libc::c_int = 0;
+    // SAFETY: `hdr_sz` is a local `c_int`; `TUNGETVNETHDRSZ` writes one `int` during this call
+    let got_sz = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNGETVNETHDRSZ, &raw mut hdr_sz) };
+    if got_sz == 0 && hdr_sz == 10 {
+        let offload: libc::c_ulong =
+            (libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6) as libc::c_ulong;
+        // SAFETY: `TUNSETOFFLOAD` takes an unsigned flag bitmask by value
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETOFFLOAD, offload) };
+        if rc != 0 {
+            tracing::debug!(
+                error = %io::Error::last_os_error(),
+                "tun: TUNSETOFFLOAD failed; continuing with vnet header only"
+            );
+        }
+    } else {
+        tracing::debug!(
+            hdr_sz,
+            "tun: unexpected virtio_net_hdr size; leaving TSO off"
+        );
+    }
+    Ok(true)
+}
+
+fn tun_set_iff_flags(fd: BorrowedFd<'_>, name: &str, flags: libc::c_short) -> io::Result<()> {
     if name.len() >= libc::IFNAMSIZ {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -57,9 +100,7 @@ pub(crate) fn tun_set_iff(fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
     }
     let mut request = libc::ifreq {
         ifr_name,
-        ifr_ifru: libc::__c_anonymous_ifr_ifru {
-            ifru_flags: (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short,
-        },
+        ifr_ifru: libc::__c_anonymous_ifr_ifru { ifru_flags: flags },
     };
     // SAFETY: `request` is a fully initialized ifreq with a NUL-terminated name; the kernel reads and writes
     // it only during this call
