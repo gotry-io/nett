@@ -21,7 +21,7 @@ and platform conditions live in each Cargo manifest.
 | `nett-mesh` | core trust | — | Desired state, engine, paths, data planes, local status and helper contracts |
 | `nett-site` | core mesh trust | — | Site state, changes, operations, composition and updates. The `signing` feature adds local storage and signing |
 | `nett-transport` | core mesh | — | TLS certificate pinning. The `forwarding` feature adds relay clients, loopback targets and queues |
-| `nett-relay` | core mesh transport trust | — | Relay assignments, forwarding, service, separate public TLS entry |
+| `nett-relay` | core mesh transport trust | — | Relay assignments, forwarding, service, separate public TLS and QUIC entry |
 | `nett-node` | core mesh proto relay transport trust | site | HTTPS and staged upgrades. The `agent` feature adds Hub sessions, enrollment, services and in-place updates |
 | `nett-hub` | core mesh node proto site trust | — | API, node gateway, SQLite, live views and release mirror |
 | `nett-cli` | core mesh node proto relay site transport trust | — | Commands, daemon composition, installation, rendering and diagnostics |

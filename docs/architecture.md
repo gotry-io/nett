@@ -33,7 +33,7 @@ External: phone ─standard WireGuard─► relay ─► each machine the rules 
 | Plane | Carries | Components | Does not depend on |
 |---|---|---|---|
 | Control plane | Desired state, inventory and link status, tasks | Hub ⇄ nett-node (WebSocket + Noise, see design/protocol.md) | The mesh: the Hub endpoint list keeps at least one endpoint that does not go through the mesh (protocol.md section 8) |
-| Mesh data plane | IP traffic between members | The mesh in the nett daemon (WireGuard, path layer, DNS, filtering, the relay, the transports) + nett-relay for the relay's TLS entry (see design/mesh.md) | The Hub being online; nett-node running (ADR 0013) |
+| Mesh data plane | IP traffic between members | The mesh in the nett daemon (WireGuard, path layer, DNS, filtering, the relay, the transports) + nett-relay for the relay's TLS and QUIC entry (see design/mesh.md) | The Hub being online; nett-node running (ADR 0013) |
 | Ingress plane | Traffic from public visitors through the Edge (the user's own reverse proxy) to services | Edge → mesh → service (section 8) | The Hub being online; nett-node running |
 
 The ingress plane depends on the mesh data plane. The control plane can use the mesh as a route (for example, connecting to the Hub through another ingress node), but cannot rely on the mesh alone; otherwise one faulty mesh configuration would leave nodes unable to receive a fix.
@@ -53,7 +53,7 @@ The ingress plane depends on the mesh data plane. The control plane can use the 
 **Three principles**
 
 1. **Management and traffic are separate**: when the Hub and the nodes are both stopped, websites and the mesh keep working; changes are temporarily impossible.
-2. **Privileged components are not exposed; exposed components are not privileged**: the nett daemon listens publicly only on UDP: its WireGuard port and, where the machine offers them, its obfuscated port and its relay's ports (its mesh provides DNS, probe responses and the ports its signed node policy serves only on the mesh address, ADR 0028); all public TCP listeners are handled by separate low-privilege processes (Edge, nett-relay for the relay's TLS entry, ADR 0032). The WireGuard UDP port is listened on by the kernel or the nett daemon, the obfuscated port by the nett daemon on the userspace data plane (ADR 0031), the relay's ports by the relay in the nett daemon; they answer only authenticated probes and handshakes and forward only what the relay's assignment allows, a datagram on an obfuscated port is opened with the site's key before anything else reads it, and none responds at all to unauthenticated packets.
+2. **Privileged components are not exposed; exposed components are not privileged**: the nett daemon listens publicly only on UDP: its WireGuard port and, where the machine offers them, its obfuscated port and its relay's ports (its mesh provides DNS, probe responses and the ports its signed node policy serves only on the mesh address, ADR 0028); all public TCP listeners, and the relay's QUIC port, are handled by separate low-privilege processes (Edge, nett-relay for the relay's TLS and QUIC entry, ADR 0032, ADR 0042). The WireGuard UDP port is listened on by the kernel or the nett daemon, the obfuscated port by the nett daemon on the userspace data plane (ADR 0031), the relay's ports by the relay in the nett daemon; they answer only authenticated probes and handshakes and forward only what the relay's assignment allows, a datagram on an obfuscated port is opened with the site's key before anything else reads it, and none responds at all to unauthenticated packets.
 3. **Decision and execution are separate; raising privileges requires a signature**: a compromised Hub cannot exceed its authority: signing happens on the user's own computer, and the content to be signed is computed and displayed locally by the signing tool, not through the Hub (ADR 0024, design/auth.md section 2). Mesh members, advertised routes and access rules are likewise composed of signed artifacts (ADR 0014).
 
 ## 3. nett-node
@@ -81,7 +81,7 @@ The mesh module and the following roles can be switched. `subnet_router` and `ed
 | Switch | Effect | Typically enabled on |
 |---|---|---|
 | **mesh** module | Runs the mesh; this machine joins the mesh directly (see above) | Nodes that join the mesh directly |
-| `relay` | Relays for other nodes in the nett daemon, and runs nett-relay while the relay serves TLS (section 6.4) | `public` nodes |
+| `relay` | Relays for other nodes in the nett daemon, and runs nett-relay while the relay serves TLS or QUIC (section 6.4) | `public` nodes |
 | `subnet_router` | Smart gateway; brings a LAN prefix into the mesh (section 6.6) | One per LAN |
 | `edge` | Declares that this machine runs an Edge and how to identify traffic sent by the Edge; an Edge address is allocated accordingly (section 8) | Ingress nodes |
 
@@ -340,7 +340,7 @@ At the code level, node, mesh, transport, relay and cli remain separate crates t
 | Service | Runs as | Keys held | Listens on | When it runs |
 |---|---|---|---|---|
 | The nett daemon (`nett daemon`: `nett.service` on Linux, `io.gotry.nett` on macOS) | root; on Linux with only `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, on a file system that is read-only except its directory, the program and nett's units (ADR 0013); runs directly on the system, not in a container (section 3); on userspace platforms it creates the TUN | Mesh private key, node identity key | Mesh address (DNS, probe responses, served ports); on userspace platforms, the WireGuard port | All nodes; with its own memory limit and a lower OOM priority |
-| `nett-relay` | A user systemd allocates while it runs (`DynamicUser`), may bind 443 | The relay's TLS certificate private key; does not hold the mesh private key | Public TCP 443, or behind a reverse proxy a local address only the proxy reaches | While the machine's relay serves TLS: nett-node enables or disables it with the desired state, and it fetches its ports from the nett daemon |
+| `nett-relay` | A user systemd allocates while it runs (`DynamicUser`), may bind 443 | The relay's TLS certificate private key; does not hold the mesh private key | Public TCP 443, or behind a reverse proxy a local address only the proxy reaches; public UDP 443 for QUIC | While the machine's relay serves TLS or QUIC: nett-node enables or disables it with the desired state, and it fetches its ports from the nett daemon |
 | `nett-hub` | A dedicated low-privilege user; can also run in a container (the Hub does not need to access the host) | Hub identity key | Local (exposed through the reverse proxy in front of the Hub) | The Hub host |
 | Reverse proxy in front of the Hub | Low privilege | Private key of the certificate for the Hub domain | Public 80, 443 | The Hub host |
 
