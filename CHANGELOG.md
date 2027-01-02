@@ -4,6 +4,8 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.21.0] - 2027-01-02
+
 - A relay can also be reached over QUIC, for networks that let UDP through only on port 443:
   `nett site relay <machine> --quic`, with UDP 443 (or `--quic-port`) open in the machine's firewall.
   Machines on such a network move to it on their own, which spares them the stalls of TLS on a lossy

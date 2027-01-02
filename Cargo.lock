@@ -1799,7 +1799,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nett-cli"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "nett-core"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "ml-kem",
  "serde",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "nett-hub"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "nett-lab"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "nett-mesh"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "base64 0.23.1",
  "blake2 0.11.0",
@@ -1926,7 +1926,7 @@ dependencies = [
 
 [[package]]
 name = "nett-node"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "nett-proto"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "base64 0.23.1",
  "blake2 0.11.0",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "nett-proto-gen"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "prost-build",
  "protox",
@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "nett-relay"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "blake2 0.11.0",
  "bytes",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "nett-site"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "nett-core",
  "nett-mesh",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "nett-transport"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "nett-trust"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "base64 0.23.1",
  "blake2 0.11.0",
