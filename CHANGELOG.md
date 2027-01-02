@@ -4,6 +4,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- When nett restarts on a relay, as after an upgrade, the other machines keep their TLS and QUIC paths
+  through it. The Hub could take them away until the relay's next status report, up to 15 seconds
+  later, which cut off machines on networks that block UDP for longer than the restart.
+
 ## [0.21.0] - 2027-01-02
 
 - A relay can also be reached over QUIC, for networks that let UDP through only on port 443:

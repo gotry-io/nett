@@ -92,6 +92,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The limits the user set on a machine are read with every reading of the desired state, whether that state is accepted or not, and before any peer at a start; a file that cannot be read keeps the limits in effect, or refuses everything when there are none yet (mesh.md section 12.2);
 - The DNS responder judges each query by the names and the devices in effect once the query has arrived, also among the queries it reads in one batch: a device's query sent after the machine learned the device is forwarded;
 - Until the daemon has read its desired state and its relay has opened the hand-off port, it answers nett-relay that it cannot tell yet, and only a relay that serves no TLS ends nett-relay: members' TLS connections stay open while the daemon restarts (status.md section 3.1);
+- A status that lacks the relay's certificate or the WireGuard port, as one sent right after the daemon starts does, leaves what the Hub learned of them; only a status without a relay clears the certificate (hub.md section 5);
 - A member is a WireGuard peer only while the desired state connects the pair, and goes with its learned endpoint, session and keepalive when the connection does (mesh.md section 4).
 
 **Guards**
@@ -131,6 +132,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `ci:Full flow of sudo nett install (needs root)` (an older configuration loaded with the file current is loaded again)
 - `nett-mesh:a_desired_state_for_the_other_data_plane_is_saved_and_asks_for_a_restart`
 - `nett-mesh:a_machine_forwards_for_its_devices_only` (a query sent right after the machine learned its device)
+- `nett-hub:a_relay_that_starts_again_keeps_its_learned_certificate_and_port`
 - `nett-mesh:a_peer_goes_with_its_connection`
 - `nett-mesh:limits_are_installed_on_their_own_and_fail_closed`
 - `lab:port-change`, `lab:relay-restart`, `lab:machine-obfs`, `lab:hub-relay`, `lab:limits` (each data plane)

@@ -798,8 +798,9 @@ async fn handle(
                 }
                 // From the status the Hub learns the relay's certificate (design/mesh.md section 5.3),
                 // the LAN addresses and the WireGuard port (section 6)
-                let fingerprint = value
-                    .pointer("/relay/fingerprint")
+                let relay = value.get("relay").filter(|r| !r.is_null());
+                let fingerprint = relay
+                    .and_then(|r| r.get("fingerprint"))
                     .and_then(serde_json::Value::as_str)
                     .and_then(|f| f.parse().ok());
                 let mut lan: Vec<nett_mesh::lan::LanAddress> = value
@@ -817,10 +818,15 @@ async fn handle(
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|p| u16::try_from(p).ok())
                     .filter(|p| *p != 0);
+                // A mesh that has just started knows neither its relay's certificate, until nett-relay
+                // asks it for its ports, nor its port, until its interface is up: what was learned
+                // stays, or a restart could take those paths from the other members
                 let change = |l: &mut Learned| {
-                    l.relay_fingerprint = fingerprint;
+                    if fingerprint.is_some() || relay.is_none() {
+                        l.relay_fingerprint = fingerprint;
+                    }
                     l.lan = lan;
-                    l.listen_port = listen_port;
+                    l.listen_port = listen_port.or(l.listen_port);
                 };
                 if let Err(e) = hub.learn(node, change, now()).await {
                     tracing::warn!(node_id = %node, error = %e, "recording what the status tells");

@@ -712,3 +712,164 @@ async fn the_hub_relays_and_upgrades_only_as_approved() {
     assert_eq!(push(&app, &token, &site, &approved).await.0, StatusCode::OK);
     assert_eq!(hub.release_for(&mac).await.map(|r| r.version), Some(next));
 }
+
+/// A mesh that reports the status it holds.
+struct Reporting(serde_json::Value);
+
+impl nett_mesh::status::StatusSource for Reporting {
+    fn snapshot(&self) -> Option<nett_mesh::status::StatusDoc> {
+        Some(serde_json::from_value(self.0.clone()).expect("a status"))
+    }
+    fn reload(&self) -> Option<nett_mesh::status::ReloadOutcome> {
+        None
+    }
+    fn coordinate(&self, _: std::os::unix::net::UnixStream) -> std::io::Result<()> {
+        Err(std::io::Error::other("no coordination in this test"))
+    }
+    fn whois(&self, _: std::net::IpAddr) -> Option<nett_mesh::status::Whois> {
+        None
+    }
+    fn probe(&self, _: nett_core::id::NodeId) -> Option<Option<usize>> {
+        None
+    }
+}
+
+/// A relay that starts again reports before nett-relay has told it the certificate, and may report
+/// before its interface is up: what it does not know yet takes no path from the other members. A new
+/// certificate replaces the one the Hub knows, and a machine that runs no relay has none.
+#[tokio::test]
+async fn a_relay_that_starts_again_keeps_its_learned_certificate_and_port() {
+    use nett_core::transport::CertFingerprint;
+    use nett_mesh::config::Candidate;
+
+    let (hub, app, token, site, mut state, _linked_tmp) =
+        linked("relearn", "https://127.0.0.1").await;
+    let vps = state
+        .machine(&name("edge-vps"))
+        .expect("edge-vps")
+        .node_id
+        .clone();
+    let mac = state.machine(&name("mac")).expect("mac").node_id.clone();
+    state
+        .set_relay(
+            &name("edge-vps"),
+            Some(nett_site::state::RelayRole {
+                port: 41822,
+                tls_port: Some(443),
+                fingerprint: None,
+                proxy: None,
+                obfs_port: None,
+                quic_port: Some(443),
+            }),
+            nett_site::state::RelayKey([7; 32]),
+            nett_mesh::config::ObfsPadding { min: 16, max: 16 },
+        )
+        .expect("a relay");
+    state
+        .allow(&["mac".into()], &["nas".into()], vec![tcp(22)], None)
+        .expect("allow");
+    resign(&site, &mut state);
+    assert_eq!(push(&app, &token, &site, &state).await.0, StatusCode::OK);
+    let url = serve(hub.clone()).await;
+
+    // One session of the relay's machine that reports this status; returns once the Hub has it
+    let session = async |relay: serde_json::Value, listen_port: Option<u16>| {
+        let (_dir_tmp, dir) = temp_dir("relearn-vps");
+        let agent = Node {
+            mesh: std::sync::Arc::new(Reporting(serde_json::json!({
+                "v": 1, "version": "0.21.0",
+                "node": {"id": vps, "name": "edge-vps", "admitted": true, "mesh": [], "edge": [],
+                         "routes": [], "reachability": "public", "dataplane": "kernel",
+                         "listen_port": listen_port, "nat": null, "clock_trusted": true,
+                         "started_at": "2027-01-02T00:00:00Z"},
+                "relay": relay,
+                "config": {"applied_at": null, "access_rules_version": 1},
+                "peers": [], "problems": [], "events": []
+            }))),
+            ..node(&url, vps.as_str(), identity(1), &dir)
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(nett_node::session::run(agent, async move {
+            stopped.await.ok();
+        }));
+        let reported = async || {
+            let rows = hub.db.nodes().await.expect("nodes");
+            let status = rows
+                .into_iter()
+                .find(|r| r.node_id == vps.as_str())
+                .and_then(|r| r.status)?;
+            let status: serde_json::Value = serde_json::from_str(&status).expect("a status");
+            (status["relay"]["fingerprint"] == relay["fingerprint"]
+                && status["relay"].is_null() == relay.is_null()
+                && status["node"]["listen_port"] == serde_json::json!(listen_port))
+            .then_some(())
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while reported().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the Hub has the status");
+        // The session ends after the Hub has handled the report
+        stop.send(()).ok();
+        task.await.expect("joined");
+        while hub.online().await.contains(&vps) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let relay = |fingerprint: Option<CertFingerprint>| {
+        serde_json::json!({"port": 41822, "tls_port": 443, "quic_port": 443, "members": 3,
+                           "links": 1, "fingerprint": fingerprint, "fetched_at": null})
+    };
+    // What mac is told of the relay's certificate, and what the Hub knows of the machine's port
+    let known = async || {
+        let current = hub.site().await.expect("site");
+        let mut told: Vec<CertFingerprint> = desired(&current, &mac)
+            .paths
+            .into_iter()
+            .flat_map(|p| p.candidates)
+            .filter_map(|c| match c {
+                Candidate::RelayTls {
+                    fingerprint: Some(f),
+                    ..
+                }
+                | Candidate::RelayQuic { fingerprint: f, .. } => Some(f),
+                _ => None,
+            })
+            .collect();
+        told.sort_unstable_by_key(ToString::to_string);
+        told.dedup();
+        let port = current
+            .state
+            .by_id(&vps)
+            .expect("edge-vps")
+            .learned
+            .listen_port;
+        (told, port, current.generation)
+    };
+    let (first, second): (CertFingerprint, CertFingerprint) = (
+        format!("sha256:{}", "a".repeat(64)).parse().expect("one"),
+        format!("sha256:{}", "b".repeat(64)).parse().expect("other"),
+    );
+
+    session(relay(Some(first)), Some(41820)).await;
+    let (told, port, generation) = known().await;
+    assert_eq!((told, port), (vec![first], Some(41820)));
+
+    session(relay(None), None).await;
+    assert_eq!(
+        known().await,
+        (vec![first], Some(41820), generation),
+        "nothing changed for the others"
+    );
+
+    session(relay(Some(second)), Some(41900)).await;
+    let (told, port, _) = known().await;
+    assert_eq!((told, port), (vec![second], Some(41900)));
+
+    session(serde_json::Value::Null, Some(41900)).await;
+    let current = hub.site().await.expect("site");
+    let learned = &current.state.by_id(&vps).expect("edge-vps").learned;
+    assert_eq!(learned.relay_fingerprint, None);
+}
