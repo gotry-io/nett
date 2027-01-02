@@ -898,7 +898,7 @@ jobs:
         timeout-minutes: 10
         run: |
           sudo apt-get -c .github/apt.conf update
-          sudo apt-get -c .github/apt.conf install -y --no-install-recommends wireguard-tools nftables iperf3 tcpdump
+          sudo apt-get -c .github/apt.conf install -y --no-install-recommends wireguard-tools nftables ethtool iperf3 tcpdump
       # Scenario 36 runs a stock Caddy as the reverse proxy in front of nett-relay
       - name: Install Caddy (fixed version, hash-verified)
         if: matrix.group == 'switch'

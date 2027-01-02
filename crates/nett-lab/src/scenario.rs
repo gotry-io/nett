@@ -3404,11 +3404,29 @@ fn bulk_transfer(
     port: u16,
     out: &Path,
 ) -> anyhow::Result<crate::measure::BulkResult> {
-    let addr = std::net::SocketAddr::new(to.mesh_ipv4.into(), port).to_string();
+    let netns = |node: &LabNode| -> anyhow::Result<String> {
+        let node = lab.underlay.node(&node.name).context("a node of the lab")?;
+        Ok(node.netns.clone())
+    };
+    let (from_ns, to_ns) = (netns(from)?, netns(to)?);
+    let at = std::net::SocketAddr::new(to.mesh_ipv4.into(), port);
+    bulk_between(lab, &from_ns, &to_ns, at, bytes, out)
+}
+
+/// [`bulk_transfer`] from one network namespace to an address in another.
+fn bulk_between(
+    lab: &mut Lab,
+    from: &str,
+    to: &str,
+    at: std::net::SocketAddr,
+    bytes: u64,
+    out: &Path,
+) -> anyhow::Result<crate::measure::BulkResult> {
+    let (addr, port) = (at.to_string(), at.port());
     let result_file = out.join(format!("bulk-{port}.json"));
     let bytes_arg = bytes.to_string();
-    lab.helper(
-        &to.name,
+    lab.helper_in(
+        to,
         &[
             "bulk-recv",
             "--listen",
@@ -3421,8 +3439,8 @@ fn bulk_transfer(
         &out.join(format!("bulk-{port}-recv.log")),
     )?;
     std::thread::sleep(Duration::from_millis(300));
-    lab.helper(
-        &from.name,
+    lab.helper_in(
+        from,
         &["bulk-send", "--to", &addr, "--bytes", &bytes_arg],
         &out.join(format!("bulk-{port}-send.log")),
     )?;
@@ -3432,11 +3450,7 @@ fn bulk_transfer(
             return serde_json::from_slice(&text).context("parsing the bulk transfer result");
         }
         if Instant::now() >= deadline {
-            anyhow::bail!(
-                "bulk transfer {} -> {} did not finish within the deadline",
-                from.name,
-                to.name
-            );
+            anyhow::bail!("bulk transfer {from} -> {to} did not finish within the deadline");
         }
         std::thread::sleep(Duration::from_millis(200));
     }

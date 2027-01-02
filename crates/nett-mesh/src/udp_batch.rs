@@ -1,10 +1,10 @@
 //! Batched UDP receive and send with Linux `UDP_GRO` and `UDP_SEGMENT` (ADR 0041):
 //! one `recvmmsg` drains coalesced or individual datagrams from a socket, and outgoing bursts
 //! to the same destination with uniform segment length use scatter-gather `UDP_SEGMENT`
-//! (`sendmsg`), falling back automatically to `sendmmsg` if the kernel or driver rejects GSO.
+//! (`sendmsg`) where the kernel has it, and `sendmmsg` elsewhere.
 //!
-//! `unsafe` is isolated to this module for `setsockopt`, `recvmmsg`, `sendmsg` and `CMSG_*`
-//! macros; every pointer and length is bounded by local buffers that outlive each syscall.
+//! `unsafe` is isolated to this module for `getsockopt`, `setsockopt`, `recvmmsg`, `sendmsg` and
+//! `CMSG_*` macros; every pointer and length is bounded by local buffers that outlive each syscall.
 
 use std::io::{self, IoSlice};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -30,6 +30,25 @@ const MAX_GSO_BYTES: usize = 65_000;
 const RECV_CMSG_SPACE: usize = 64;
 /// Control-message buffer size for one `UDP_SEGMENT` `u16` option.
 const SEND_CMSG_SPACE: usize = 64;
+
+/// Whether the kernel splits a send by `UDP_SEGMENT` (Linux 4.18). An older one ignores the control
+/// message and sends the whole run as one datagram without an error, so it is asked first, as
+/// wireguard-go does (`conn/features_linux.go`).
+fn splits_sends(fd: BorrowedFd<'_>) -> bool {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` and `len` are locals that outlive the call, and `len` is the size of `value`
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_UDP,
+            libc::UDP_SEGMENT,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    };
+    rc == 0
+}
 
 /// Enables `UDP_GRO` on a Linux UDP socket (best-effort; returns `true` if supported).
 pub fn enable_gro(fd: BorrowedFd<'_>) -> bool {
@@ -61,6 +80,8 @@ pub struct RecvBatch {
     slots: usize,
     slot_len: usize,
     gro: bool,
+    /// A coalesced datagram came since the last [`Self::release`].
+    grown: bool,
     /// Received datagrams: `(byte_offset_in_slab, len, source)`.
     received: Vec<(usize, usize, SocketAddr)>,
 }
@@ -85,6 +106,7 @@ impl RecvBatch {
             slots,
             slot_len,
             gro,
+            grown: false,
             received: Vec::with_capacity(SLOTS),
         }
     }
@@ -102,7 +124,8 @@ impl RecvBatch {
         let mut iovecs: [libc::iovec; SLOTS] = unsafe { std::mem::zeroed() };
         // SAFETY: as above
         let mut msgs: [libc::mmsghdr; SLOTS] = unsafe { std::mem::zeroed() };
-        let mut cbufs = [[0u8; RECV_CMSG_SPACE]; MAX_GRO_SLOTS];
+        // `usize` aligns each buffer for `cmsghdr`
+        let mut cbufs = [[0usize; RECV_CMSG_SPACE / std::mem::size_of::<usize>()]; MAX_GRO_SLOTS];
 
         for i in 0..slots {
             let base = i * slot_len;
@@ -145,6 +168,7 @@ impl RecvBatch {
                 continue;
             };
             let total = (msg.msg_len as usize).min(slot_len);
+            self.grown |= total > MAX_DATAGRAM;
             let base = slot * slot_len;
             let gro_size = if self.gro {
                 parse_udp_gro_cmsg(&msg.msg_hdr)
@@ -166,6 +190,16 @@ impl RecvBatch {
             }
         }
         Ok(self.received.len())
+    }
+
+    /// Gives back the memory coalesced datagrams took, up to 64 KiB a slot: fresh zeroed memory
+    /// takes its place, which the system backs again only as it is written (hard rule 14).
+    pub fn release(&mut self) {
+        if std::mem::take(&mut self.grown) {
+            self.received.clear();
+            self.slab = Vec::new();
+            self.slab = vec![0; self.slots * self.slot_len];
+        }
     }
 
     /// Datagram `i` from the last [`Self::recv`] call and its source address.
@@ -222,69 +256,58 @@ fn parse_udp_gro_cmsg(hdr: &libc::msghdr) -> Option<usize> {
     None
 }
 
-/// Batched UDP sender with `UDP_SEGMENT` GSO and automatic `sendmmsg` fallback (ADR 0041).
+/// Batched UDP sender for one socket, with `UDP_SEGMENT` GSO where the kernel has it and `sendmmsg`
+/// elsewhere (ADR 0041).
+#[derive(Default)]
 pub struct UdpSender {
-    gso_enabled: bool,
+    /// Whether runs go out as one segmented send; asked of the kernel at the first send.
+    gso: Option<bool>,
 }
 
 impl UdpSender {
     pub fn new() -> Self {
-        Self { gso_enabled: true }
+        Self::default()
     }
 
     /// Sends `datagrams` from `fd` in order. Consecutive datagrams to the same destination with
-    /// uniform segment length are sent via a single scatter-gather `UDP_SEGMENT` `sendmsg`;
-    /// everything else (or when the kernel/driver rejects GSO) falls back to `sendmmsg`.
+    /// uniform segment length are sent via a single scatter-gather `UDP_SEGMENT` `sendmsg`, and
+    /// everything else via `sendmmsg`. What does not go out at once is dropped, as a lost packet.
     pub fn send<B: AsRef<[u8]>>(&mut self, fd: BorrowedFd<'_>, datagrams: &[(SocketAddr, B)]) {
+        let mut gso = *self.gso.get_or_insert_with(|| splits_sends(fd));
         let mut i = 0usize;
         while i < datagrams.len() {
-            if self.gso_enabled
-                && let Some((end, seg_len)) = gso_run(datagrams, i)
-            {
+            if gso && let Some((end, seg_len)) = gso_run(datagrams, i) {
                 match send_gso(fd, datagrams[i].0, seg_len, &datagrams[i..end]) {
-                    Ok(()) => {
-                        i = end;
-                        continue;
-                    }
-                    Err(e) if is_would_block(&e) => {
-                        // Full send buffer: drop like packet loss
-                        i = end;
-                        continue;
-                    }
-                    Err(e) if is_gso_unsupported(&e) => {
-                        tracing::debug!(
-                            error = %e,
-                            "udp: UDP_SEGMENT rejected by kernel/driver, falling back to sendmmsg"
-                        );
-                        self.gso_enabled = false;
+                    Ok(()) => {}
+                    Err(e) if is_would_block(&e) => {}
+                    Err(e) => {
+                        if gso_unavailable(&e) {
+                            tracing::debug!(
+                                error = %e,
+                                "udp: the network card does not compute checksums; sending with sendmmsg"
+                            );
+                            gso = false;
+                            self.gso = Some(false);
+                        }
+                        // Any other error is about this destination, such as a path narrower than
+                        // one segment, which plain datagrams may still cross in fragments
                         send_mmsg(fd, &datagrams[i..end]);
-                        i = end;
-                        continue;
-                    }
-                    Err(_) => {
-                        // Transient send error (e.g. ENETUNREACH): drop like sendmmsg
-                        i = end;
-                        continue;
                     }
                 }
+                i = end;
+                continue;
             }
             // Collect consecutive datagrams that do not start a GSO run into one sendmmsg batch
             let start = i;
             i += 1;
             while i < datagrams.len() && i - start < SLOTS {
-                if self.gso_enabled && gso_run(datagrams, i).is_some() {
+                if gso && gso_run(datagrams, i).is_some() {
                     break;
                 }
                 i += 1;
             }
             send_mmsg(fd, &datagrams[start..i]);
         }
-    }
-}
-
-impl Default for UdpSender {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -334,9 +357,9 @@ impl SendBatch {
         self.ranges.clear();
     }
 
-    /// Releases slab memory when idle (hard rule 14).
-    pub fn release_if_empty(&mut self) {
-        if self.ranges.is_empty() && self.slab.capacity() > 0 {
+    /// Gives back the memory a burst took, once it has gone out (hard rule 14).
+    pub fn release(&mut self) {
+        if self.ranges.is_empty() && self.slab.capacity() > 2 * MAX_DATAGRAM {
             self.slab = Vec::new();
             self.ranges = Vec::new();
         }
@@ -386,18 +409,10 @@ fn is_would_block(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock)
 }
 
-fn is_gso_unsupported(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(
-            libc::EIO
-                | libc::EINVAL
-                | libc::ENOPROTOOPT
-                | libc::EMSGSIZE
-                | libc::EOPNOTSUPP
-                | libc::ENOSYS
-        )
-    )
+/// The error of a segmented send through a network card without transmit checksums (`udp(7)`), the
+/// one wireguard-go stops segmenting for (`conn/errors_linux.go`).
+fn gso_unavailable(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EIO)
 }
 
 /// Sends a uniform-length run of datagrams to `to` in one scatter-gather `UDP_SEGMENT` `sendmsg`.
@@ -458,7 +473,8 @@ fn send_gso<B: AsRef<[u8]>>(
     }
 }
 
-/// Sends `datagrams` from `fd`, [`SLOTS`] per `sendmmsg` system call, in order.
+/// Sends `datagrams` from `fd`, [`SLOTS`] per `sendmmsg` system call, in order. One that cannot go
+/// out, such as to a destination without a route, is left out, and the ones after it still go.
 fn send_mmsg<B: AsRef<[u8]>>(fd: BorrowedFd<'_>, datagrams: &[(SocketAddr, B)]) {
     for chunk in datagrams.chunks(SLOTS) {
         let addrs: Vec<_> = chunk.iter().map(|(to, _)| to.as_any()).collect();
@@ -479,8 +495,9 @@ fn send_mmsg<B: AsRef<[u8]>>(fd: BorrowedFd<'_>, datagrams: &[(SocketAddr, B)]) 
         let mut sent = 0;
         while sent < msgs.len() {
             match rustix::net::sendmmsg(fd, &mut msgs[sent..], SendFlags::DONTWAIT) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => sent += n,
+                Ok(n) => sent += n.max(1),
+                Err(rustix::io::Errno::AGAIN) => return,
+                Err(_) => sent += 1,
             }
         }
     }
@@ -656,14 +673,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
 
         let mut batch = RecvBatch::with_gro(gro, 4);
-        let mut got = Vec::new();
-        while let Ok(n) = batch.recv(rx.as_fd()) {
-            for i in 0..n {
-                let (d, _) = batch.get(i).expect("datagram");
-                got.push(d.to_vec());
+        // Again after the memory was given back
+        for _ in 0..2 {
+            let mut got = Vec::new();
+            while let Ok(n) = batch.recv(rx.as_fd()) {
+                for i in 0..n {
+                    let (d, _) = batch.get(i).expect("datagram");
+                    got.push(d.to_vec());
+                }
             }
+            assert_eq!(got, expected);
+            assert_eq!(batch.grown, gro);
+            batch.release();
+            assert!(!batch.grown && batch.get(0).is_some() != gro);
+            sender.send(tx.as_fd(), &datagrams);
+            std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(got, expected);
     }
 
     /// `SendBatch` works on a connected UDP socket (as used by `nett-transport`'s obfuscated
@@ -677,12 +702,14 @@ mod tests {
         tx.connect(dst).expect("connect");
 
         let mut out = SendBatch::new();
-        let expected = vec![vec![5u8; 1100], vec![6u8; 1100], vec![7u8; 400]];
+        let expected = vec![vec![5u8; 2000], vec![6u8; 2000], vec![7u8; 400]];
         for pkt in &expected {
             out.push(dst, pkt);
         }
         out.flush(tx.as_fd());
-        assert!(out.is_empty());
+        assert!(out.slab.capacity() > 0);
+        out.release();
+        assert!(out.is_empty() && out.slab.capacity() == 0);
         std::thread::sleep(Duration::from_millis(50));
 
         let mut batch = RecvBatch::new();
@@ -694,5 +721,45 @@ mod tests {
             }
         }
         assert_eq!(got, expected);
+    }
+
+    /// A kernel that does not know `UDP_SEGMENT` ignores it in a send, so what it answers when asked
+    /// decides; a socket of another family stands in for one here.
+    #[test]
+    fn a_socket_that_does_not_know_segmented_sends_gets_none() {
+        assert!(splits_sends(receiver().as_fd()));
+        let other = std::os::unix::net::UnixDatagram::unbound().expect("socket");
+        assert!(!splits_sends(other.as_fd()));
+    }
+
+    /// What cannot go to one destination, one datagram or a run of them, holds back nothing for the
+    /// others: a broadcast address takes nothing from a socket not set up for it.
+    #[test]
+    fn a_destination_that_fails_holds_back_nothing_for_the_others() {
+        let rx = receiver();
+        let good = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), at(&rx).port());
+        let refused = SocketAddr::new(Ipv4Addr::BROADCAST.to_ipv6_mapped().into(), 9);
+        let tx = receiver();
+        for gso in [true, false] {
+            let mut sender = UdpSender { gso: Some(gso) };
+            let datagrams: Vec<(SocketAddr, Vec<u8>)> = [
+                (refused, vec![1u8; 100]),
+                (good, vec![2u8; 100]),
+                (refused, vec![3u8; 100]),
+                (refused, vec![4u8; 100]),
+                (good, vec![5u8; 100]),
+                (good, vec![6u8; 100]),
+            ]
+            .into();
+            sender.send(tx.as_fd(), &datagrams);
+            std::thread::sleep(Duration::from_millis(50));
+            let mut batch = RecvBatch::new();
+            let n = batch.recv(rx.as_fd()).expect("received");
+            let got: Vec<u8> = (0..n)
+                .map(|i| batch.get(i).expect("datagram").0[0])
+                .collect();
+            assert_eq!(got, [2, 5, 6], "segmented sends: {gso}");
+            assert_eq!(sender.gso, Some(gso), "one destination decides nothing");
+        }
     }
 }

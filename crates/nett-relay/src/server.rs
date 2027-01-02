@@ -220,6 +220,7 @@ pub async fn serve(
     // it and save the latest state the next second
     let mut saving: Option<tokio::task::JoinHandle<()>> = None;
     let mut dropped: u64 = 0;
+    let mut turn = nett_transport::Turn::default();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -229,7 +230,6 @@ pub async fn serve(
                 let now = clock();
                 #[cfg(target_os = "linux")]
                 {
-                    linux_out.active = true;
                     match udp.try_io(Interest::READABLE, || linux_recv.recv(udp.as_fd())) {
                         Ok(n) => {
                             for i in 0..n {
@@ -247,6 +247,7 @@ pub async fn serve(
                                 );
                             }
                             linux_out.flush(&udp, handoff.as_ref(), obfs.as_ref());
+                            turn.took(n).await;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => return Err(e),
@@ -265,6 +266,8 @@ pub async fn serve(
                         Err(e) => return Err(e),
                     }
                 }
+                #[cfg(not(target_os = "linux"))]
+                turn.took(BATCH).await;
             }
             ready = readable_on(handoff.as_ref()) => {
                 ready?;
@@ -272,7 +275,6 @@ pub async fn serve(
                 let now = clock();
                 #[cfg(target_os = "linux")]
                 {
-                    linux_out.active = true;
                     match h.try_io(Interest::READABLE, || linux_recv.recv(h.as_fd())) {
                         Ok(n) => {
                             for i in 0..n {
@@ -292,6 +294,7 @@ pub async fn serve(
                                 }
                             }
                             linux_out.flush(&udp, handoff.as_ref(), obfs.as_ref());
+                            turn.took(n).await;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => return Err(e),
@@ -321,13 +324,14 @@ pub async fn serve(
                         ),
                     }
                 }
+                #[cfg(not(target_os = "linux"))]
+                turn.took(BATCH).await;
             }
             ready = readable_on(obfs.as_ref().map(|o| &o.socket)) => {
                 ready?;
                 let now = clock();
                 #[cfg(target_os = "linux")]
                 {
-                    linux_out.active = true;
                     let recv_res = {
                         let Some(o) = obfs.as_ref() else { continue };
                         o.socket.try_io(Interest::READABLE, || linux_recv.recv(o.socket.as_fd()))
@@ -355,6 +359,7 @@ pub async fn serve(
                                 );
                             }
                             linux_out.flush(&udp, handoff.as_ref(), obfs.as_ref());
+                            turn.took(n).await;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => return Err(e),
@@ -382,6 +387,8 @@ pub async fn serve(
                     let outcome = relay.handle_with_clock(from, &plain, now, now_ms);
                     dispatch(&udp, handoff.as_ref(), obfs.as_mut(), &mut wire, &conns.by_id, from, &plain, outcome, &mut dropped);
                 }
+                #[cfg(not(target_os = "linux"))]
+                turn.took(BATCH).await;
             }
             Some(update) = next_update(&mut updates) => {
                 if let Some(o) = obfs.as_mut() {
@@ -401,10 +408,8 @@ pub async fn serve(
                 relay.expire(now);
                 #[cfg(target_os = "linux")]
                 {
-                    if !linux_out.active {
-                        linux_out.release_if_idle();
-                    }
-                    linux_out.active = false;
+                    linux_recv.release();
+                    linux_out.release();
                 }
                 // A connection that has not authenticated in time, or that went quiet
                 let gone: Vec<SocketAddr> = conns
@@ -468,7 +473,6 @@ struct LinuxOut {
     udp_out: nett_mesh::udp_batch::SendBatch,
     handoff_out: nett_mesh::udp_batch::SendBatch,
     obfs_out: nett_mesh::udp_batch::SendBatch,
-    active: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -478,9 +482,9 @@ impl LinuxOut {
             udp_out: nett_mesh::udp_batch::SendBatch::new(),
             handoff_out: nett_mesh::udp_batch::SendBatch::new(),
             obfs_out: nett_mesh::udp_batch::SendBatch::new(),
-            active: false,
         }
     }
+
     #[allow(clippy::too_many_arguments)]
     fn queue(
         &mut self,
@@ -526,20 +530,16 @@ impl LinuxOut {
         self.udp_out.flush(udp.as_fd());
         if let Some(h) = handoff {
             self.handoff_out.flush(h.as_fd());
-        } else {
-            self.handoff_out.release_if_empty();
         }
         if let Some(o) = obfs {
             self.obfs_out.flush(o.socket.as_fd());
-        } else {
-            self.obfs_out.release_if_empty();
         }
     }
 
-    fn release_if_idle(&mut self) {
-        self.udp_out.release_if_empty();
-        self.handoff_out.release_if_empty();
-        self.obfs_out.release_if_empty();
+    fn release(&mut self) {
+        self.udp_out.release();
+        self.handoff_out.release();
+        self.obfs_out.release();
     }
 }
 
@@ -1237,5 +1237,68 @@ pub(crate) mod tests {
             "relay did not answer while saving was stuck: {replied:?}"
         );
         assert!(saved.is_some(), "state saved on exit");
+    }
+
+    /// Packets waiting on any of the relay's sockets let the runtime's other tasks run in between,
+    /// so a flood that always leaves more waiting does not keep them from running.
+    #[test]
+    fn other_tasks_run_while_packets_wait() {
+        const WAITING: usize = 250;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for flooded in 0..3 {
+            runtime.block_on(async {
+                let [udp, handoff, obfs] = [(); 3].map(|()| {
+                    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket");
+                    socket.set_nonblocking(true).expect("nonblocking");
+                    socket
+                });
+                let target = [&udp, &handoff, &obfs][flooded]
+                    .try_clone()
+                    .expect("socket");
+                let socket = |s| UdpSocket::from_std(s).expect("tokio socket");
+                let obfs = ObfsIngress {
+                    socket: socket(obfs),
+                    obfuscator: Obfuscator::new(
+                        &ObfsKey::from_bytes([7; 32]),
+                        ObfsPadding { min: 8, max: 64 },
+                    )
+                    .expect("padding"),
+                    rng: ObfsRng::new(),
+                    salts: Salts::default(),
+                    members: HashMap::new(),
+                };
+                let relay = Relay::new(&[], &[]).expect("assignment");
+                let to = target.local_addr().expect("addr");
+                let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
+                for _ in 0..WAITING {
+                    sender.send_to(&[9; 40], to).expect("sent");
+                }
+                let serving = serve(
+                    socket(udp),
+                    Some(socket(handoff)),
+                    Some(obfs),
+                    relay,
+                    None,
+                    None,
+                    std::future::pending(),
+                );
+                let mut serving = tokio::spawn(async move { drop(serving.await) });
+                let mut turns = 0;
+                let mut left = [0u8; 64];
+                while target.peek_from(&mut left).is_ok() {
+                    tokio::task::yield_now().await;
+                    turns += 1;
+                }
+                assert!(
+                    turns >= 4,
+                    "socket {flooded}: {WAITING} packets left others {turns} turns"
+                );
+                serving.abort();
+                drop((&mut serving).await);
+            });
+        }
     }
 }

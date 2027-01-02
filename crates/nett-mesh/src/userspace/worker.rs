@@ -352,7 +352,10 @@ impl<S: Sessions, T: Tun> Loop<S, T> {
                 self.plane.tick(now, &mut out);
                 self.flows.expire(now);
                 #[cfg(target_os = "linux")]
-                self.batch.tun_gro.on_tick();
+                {
+                    self.batch.tun_gro.on_tick();
+                    self.batch.recv.release();
+                }
                 self.execute(&mut out);
                 next_tick = Instant::now() + TIMER_TICK;
             }

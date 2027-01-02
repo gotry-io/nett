@@ -160,10 +160,12 @@ pub(crate) fn split_tun_gso(raw: &mut [u8], scratch: &mut [u8], mut emit: impl F
         return;
     }
     let ip_hdr_len = if is_v6 {
-        if pkt[0] >> 4 != 6 || pkt.len() < IPV6_HEADER + TCP_MIN_HEADER || pkt[6] != PROTO_TCP {
+        // Extension headers may stand before the TCP header; the kernel says where it starts
+        let len = usize::from(hdr.csum_start);
+        if pkt[0] >> 4 != 6 || len < IPV6_HEADER || pkt.len() < len + TCP_MIN_HEADER {
             return;
         }
-        IPV6_HEADER
+        len
     } else {
         if pkt[0] >> 4 != 4 {
             return;
@@ -211,7 +213,7 @@ pub(crate) fn split_tun_gso(raw: &mut [u8], scratch: &mut [u8], mut emit: impl F
         let seg_len = total_hdr + chunk.len();
         scratch[total_hdr..seg_len].copy_from_slice(chunk);
         if is_v6 {
-            let Ok(v6_payload) = u16::try_from(tcp_hdr_len + chunk.len()) else {
+            let Ok(v6_payload) = u16::try_from(seg_len - IPV6_HEADER) else {
                 return;
             };
             scratch[4..6].copy_from_slice(&v6_payload.to_be_bytes());
@@ -449,13 +451,15 @@ impl TcpGro {
         }
         let ip_len = entry.buf.len() - VNET_HDR_LEN;
         let total_hdr = entry.ip_hdr_len + entry.tcp_hdr_len;
+        // The checksum field takes the uncomplemented pseudo-header sum over the whole TCP length,
+        // which Linux adjusts to each segment's when it splits the frame again to forward it
+        // (`tcp_gso_segment`, v6.12)
         let gso_type = {
             let pkt = &mut entry.buf[VNET_HDR_LEN..];
             if entry.is_v6 {
                 let v6_payload = (ip_len - IPV6_HEADER) as u16;
                 pkt[4..6].copy_from_slice(&v6_payload.to_be_bytes());
-                // Linux GSO expects the uncomplemented pseudo-header sum with length = 0
-                let pseudo = pseudo_v6(&pkt[8..24], &pkt[24..40], PROTO_TCP, 0);
+                let pseudo = pseudo_v6(&pkt[8..24], &pkt[24..40], PROTO_TCP, u32::from(v6_payload));
                 let partial = fold_u128(pseudo);
                 pkt[IPV6_HEADER + TCP_CSUM_OFFSET..IPV6_HEADER + TCP_CSUM_OFFSET + 2]
                     .copy_from_slice(&partial.to_be_bytes());
@@ -466,7 +470,8 @@ impl TcpGro {
                 pkt[10..12].fill(0);
                 let ip_csum = ipv4_checksum(&pkt[..IPV4_MIN_HEADER]);
                 pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-                let pseudo = pseudo_v4(&pkt[12..16], &pkt[16..20], PROTO_TCP, 0);
+                let tcp_len = (ip_len - IPV4_MIN_HEADER) as u16;
+                let pseudo = pseudo_v4(&pkt[12..16], &pkt[16..20], PROTO_TCP, tcp_len);
                 let partial = fold_u128(pseudo);
                 pkt[IPV4_MIN_HEADER + TCP_CSUM_OFFSET..IPV4_MIN_HEADER + TCP_CSUM_OFFSET + 2]
                     .copy_from_slice(&partial.to_be_bytes());
@@ -768,6 +773,10 @@ mod tests {
         assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
         assert_eq!(hdr.gso_size, 1200);
         assert_eq!(vnets[0].len(), VNET_HDR_LEN + 40 + 3933);
+        // As in a packet of that length from the kernel's own TCP
+        let pkt = &vnets[0][VNET_HDR_LEN..];
+        let pseudo = pseudo_v4(&pkt[12..16], &pkt[16..20], PROTO_TCP, 20 + 3933);
+        assert_eq!(pkt[36..38], fold_u128(pseudo).to_be_bytes());
 
         // Splitting that GRO frame back yields the exact 4 original payloads
         let mut scratch = vec![0u8; 65_536];
@@ -800,6 +809,48 @@ mod tests {
         assert_eq!(hdr6.gso_type, VIRTIO_NET_HDR_GSO_TCPV6);
         assert_eq!(hdr6.gso_size, 1100);
         assert_eq!(vnets[0].len(), VNET_HDR_LEN + 60 + 3300);
+        let pkt = &vnets[0][VNET_HDR_LEN..];
+        let pseudo = pseudo_v6(&pkt[8..24], &pkt[24..40], PROTO_TCP, 20 + 3300);
+        assert_eq!(pkt[56..58], fold_u128(pseudo).to_be_bytes());
+    }
+
+    /// A frame with an IPv6 extension header splits into packets that each carry it.
+    #[test]
+    fn split_gso_v6_keeps_extension_headers() {
+        let payload: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        let plain = build_ipv6_tcp(7000, 1, 0x10, &payload);
+        // An 8-byte destination options header between the IPv6 and the TCP header
+        let mut pkt = plain[..IPV6_HEADER].to_vec();
+        pkt[6] = 60;
+        pkt[4..6].copy_from_slice(&(8 + 20 + 2500u16).to_be_bytes());
+        pkt.extend_from_slice(&[PROTO_TCP, 0, 1, 4, 0, 0, 0, 0]);
+        pkt.extend_from_slice(&plain[IPV6_HEADER..]);
+        let mut raw = vec![0u8; VNET_HDR_LEN];
+        VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
+            hdr_len: 68,
+            gso_size: 1000,
+            csum_start: 48,
+            csum_offset: 16,
+        }
+        .write(&mut raw);
+        raw.extend_from_slice(&pkt);
+        let mut segs = Vec::new();
+        split_tun_gso(&mut raw, &mut vec![0u8; 65_536], |s| segs.push(s.to_vec()));
+        let mut reassembled = Vec::new();
+        for seg in &segs {
+            assert_eq!(seg[40..48], pkt[40..48]);
+            let tcp_len = seg.len() - 48;
+            assert_eq!(
+                usize::from(u16::from_be_bytes([seg[4], seg[5]])),
+                8 + tcp_len
+            );
+            let pseudo = pseudo_v6(&seg[8..24], &seg[24..40], PROTO_TCP, tcp_len as u32);
+            assert_eq!(fold_u128(checksum_add(pseudo, &seg[48..])), 0xffff);
+            reassembled.extend_from_slice(&seg[68..]);
+        }
+        assert_eq!((segs.len(), reassembled), (3, payload));
     }
 
     #[test]

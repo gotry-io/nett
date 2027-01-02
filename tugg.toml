@@ -9,7 +9,7 @@ caches = ["target"]
 shared-caches = ["/usr/local/cargo/registry", "/usr/local/cargo/git"]
 
 [[environment.install]]
-run = "apt-get update -q && apt-get install -qy --no-install-recommends wireguard-tools nftables iptables iperf3 tcpdump iproute2 iputils-ping procps kmod"
+run = "apt-get update -q && apt-get install -qy --no-install-recommends wireguard-tools nftables iptables iperf3 tcpdump iproute2 ethtool iputils-ping bind9-dnsutils procps kmod"
 
 [[environment.install]]
 run = "rustup toolchain install --no-self-update"

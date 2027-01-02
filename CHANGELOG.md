@@ -4,6 +4,10 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- On Linux, relays, obfuscated connections and machines without kernel WireGuard carry more traffic
+  with less CPU: packets cross between nett and the system in large blocks where the kernel offers it
+  (ADR 0041).
+
 ## [0.20.1] - 2026-12-29
 
 - `nett` is about a quarter smaller, and on Linux its processes hold less memory: most of what a

@@ -242,12 +242,13 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every wait has a total time limit, and a backoff starts over once things work again; a transfer whose length depends on the link instead stops when it makes no progress, and holds up nothing while it runs. A slow disk, a slow client or a flood never stalls forwarding or a server: costly work runs off the loop, and floods are capped per source before it. A process that stops lets its sessions finish and record their end.
 
-**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a loop that waits for a connection to take what it sends does not read it meanwhile, so a peer that speaks counts as silent, or one way of a tunnel stops the other; a connection whose line went dead without a word is held until the system gives up on it; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a reconnect wait only grows; a wait that grows with each attempt is shared by several paths, so the one that works gets its turn late; a new connection waits for what another component sends on its own schedule; a command reports done while the service is still exiting; a server exits under its long-lived connections.
+**Breaks when** disk writes run in the forwarding loop; a join or another wait runs on the thread the relay forwards on; a time limit applies to each read instead of the whole request; every handshake is handled before any limit; a connection's handshake runs in the loop that accepts connections, so one that says nothing holds up the others; a loop that waits for a connection to take what it sends does not read it meanwhile, so a peer that speaks counts as silent, or one way of a tunnel stops the other; a connection whose line went dead without a word is held until the system gives up on it; a connection or a request anyone can send is kept however many arrive and however slowly; a server waits without limit for such connections before it stops; a loop that always finds more on its socket never lets the other tasks of its thread run, since waiting for a socket and then taking from it in a batch counts nothing against the runtime's budget; a reconnect wait only grows; a wait that grows with each attempt is shared by several paths, so the one that works gets its turn late; a new connection waits for what another component sends on its own schedule; a command reports done while the service is still exiting; a server exits under its long-lived connections.
 
 **Where it holds**
 
 - The relay saves its state on a blocking thread, one save at a time (mesh.md section 5.2);
 - The relay shares the nett daemon's runtime (ADR 0032): what the daemon does as it stops that waits (joining the local sockets' threads, which wait out their poll, and stopping the mesh's thread) runs on blocking threads, and the relay stops last, so a restart interrupts the connections through it only for the restart itself;
+- The loops of the relay and the transports let the other tasks of the nett daemon's runtime run after every 32 datagrams (ADR 0041);
 - The local socket gives each request and the input after it a total time limit (status.md section 4);
 - The userspace data plane caps handshake messages per source and in total before the session layer (userspace.md section 4.1);
 - The Hub handles a bounded number of connections, each in a task of its own off the loop that accepts them, with a time limit on its TLS handshake and on its request head; a connection carries one request, so none is kept open idle; the Hub reads a few link requests at a time, each within a time limit; and when it stops, a connection that has sent nothing ends and the requests being answered get a bounded time (hub.md sections 4 and 8, protocol.md section 11);
@@ -267,6 +268,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - `nett-relay:a_stuck_state_write_does_not_hold_up_forwarding`
 - `lab:relay-restart` (the pair stays on the restarted relay, and no gap within 3 s of the restart lasts more than 0.5 s)
+- `nett-relay:other_tasks_run_while_packets_wait`
 - `nett-mesh:a_slow_client_cannot_hold_the_socket_past_the_time_limit`
 - `nett-mesh:handshake_floods_are_capped_per_source_and_in_total`
 - `nett-mesh:answers_about_the_traffic_are_for_members_and_bounded`
@@ -305,9 +307,9 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 ## 5. Platform behavior is tested on the platform
 
-**Holds**: what nett assumes about an operating system (where a packet to the machine's own address goes, which checksums it fills, which socket options apply, how a service manager hands over credentials, what a peer in another PID namespace looks like) is tested on that system, as root where it needs root.
+**Holds**: what nett assumes about an operating system (where a packet to the machine's own address goes, which checksums it fills and expects, which socket options apply, how a service manager hands over credentials, what a peer in another PID namespace looks like) is tested on that system, as root where it needs root.
 
-**Breaks when** behavior is reasoned from another platform or from documentation, or code is built only against another C library than the one releases link, and only the real system shows the difference.
+**Breaks when** behavior is reasoned from another platform or from documentation, code is built only against another C library than the one releases link, or a kernel is expected to refuse an option it does not know, where an older one ignores it, and only the real system shows the difference.
 
 **Where it holds**
 
@@ -320,6 +322,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A kernel without the WireGuard family gets the userspace data plane, and tearing down there leaves nftables alone: only the kernel data plane makes nett's tables, and a kernel without nftables may not answer at all (dsm.md section 5).
 - On macOS a public certificate is verified by the system, and no root certificates are read into the nett service: reading them through the Security framework leaves several megabytes in the allocator at each connection, which Linux returns (hub.md section 4).
 - Calls into the C library are built for musl, which releases link, as well as for glibc, which the tests and the lab run on: the two declare some arguments differently, such as the flags of `recvmmsg` (userspace.md section 4);
+- A socket sends runs of datagrams as one segmented send only where the kernel says it knows the option: one before Linux 4.18, as on Synology DSM, ignores it and sends the run as one large datagram (ADR 0041);
+- A frame of TCP segments the Linux userspace data plane coalesces carries the checksum start Linux expects, over the whole TCP length: the machine's own TCP takes a wrong one unseen, and a gateway that splits the frame to forward it sends segments nobody accepts (ADR 0041);
 - On macOS the nett service runs without the allocator's nano zone, which keeps a page per size and CPU it has used and held megabytes for kilobytes of live objects; the running service is checked for it, since only the system shows which zones a process uses (architecture.md section 13.1);
 - On macOS the allocator keeps the heap pages a burst freed, counted in the footprint: until it is told to let them go on macOS 15, until the system runs short of memory on macOS 27. The nett service hands them back every 30 seconds and starts with the allocator set not to keep them, a test measures the footprint fall to what is still in use with the service's settings, and CI runs it on both systems (architecture.md section 13.1);
 - On a Docker host a container's connection into the mesh leaves behind Docker's masquerade, and its replies arrive on `nett0` to be forwarded to the container; a drop in any base chain is final, whatever accepts other tables hold, so nett's forwarding chain passes connections already established before it drops anything, and the lab runs containers behind a smart gateway and on a member beside it (mesh.md section 10.1);
@@ -330,6 +334,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_packet_to_this_machines_own_address_goes_back_with_its_checksum`
 - `nett-mesh:this_machines_own_dns_query_is_answered_in_the_data_plane`
 - `nett-mesh:fills_in_a_checksum_the_system_left_out`
+- `nett-mesh:a_socket_that_does_not_know_segmented_sends_gets_none`
+- `nett-mesh:gro_coalesces_v4_and_v6_and_roundtrips_through_gso_split`
 - `nett-mesh:underlay_follows_the_physical_interface_for_ipv4_too`
 - `nett-mesh:a_mac_forwards_to_the_routes_it_advertises`
 - `nett-mesh:a_peer_in_another_pid_namespace_is_identified`
@@ -343,7 +349,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `ci:utun, addresses, routes and forwarding (needs root)`
 - `ci:Build this version and 99.0.0 of nett and nett-hub, statically linked`
 - `ci:Full flow of sudo nett install (needs root)`
-- `lab:gateway` (iptables reads the `FORWARD` chain with nett's rules in it; containers on both gateways reach other members)
+- `lab:gateway` (a transfer goes through a gateway whose card computes no checksums; iptables reads the `FORWARD` chain with nett's rules in it; containers on both gateways reach other members)
 
 ## 6. A mechanism some roles skip is not what all roles rely on
 
@@ -493,17 +499,17 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every TCP connection that carries a tunnel's packets or a forwarded stream sends each write at once: as the UDP path would for a tunnel, and as the two ends would see it without a forwarder in between. Every UDP socket that carries a tunnel's packets holds a burst, so a short delay in reading it drops nothing.
 
-**Breaks when** a socket keeps Nagle's algorithm: a small packet waits until the one before it is acknowledged, and with probes and keepalives sharing the connection most requests through it wait a round trip and the peer's delayed acknowledgement more; or a UDP socket keeps the system's default receive buffer, which holds less than 2 ms at gigabit rates, and TCP inside the tunnel reads the drops as congestion; or WireGuard is pointed at a loopback port its transport has not opened yet, and the first handshake is refused and waits for WireGuard's retry 5 seconds later; or what was held while a relay could not be reached goes out first once it can, and the relay refuses the old probe and the connection with it; or a change to some transport targets starts every target again and drops their connections.
+**Breaks when** a socket keeps Nagle's algorithm: a small packet waits until the one before it is acknowledged, and with probes and keepalives sharing the connection most requests through it wait a round trip and the peer's delayed acknowledgement more; or a UDP socket keeps the system's default receive buffer, which holds less than 2 ms at gigabit rates, and TCP inside the tunnel reads the drops as congestion; or WireGuard is pointed at a loopback port its transport has not opened yet, and the first handshake is refused and waits for WireGuard's retry 5 seconds later; or what was held while a relay could not be reached goes out first once it can, and the relay refuses the old probe and the connection with it; or a loop queues one batch after another for a connection before the connection gets to send any, and a burst longer than the queue loses all but its end; or an error about one destination drops what goes to the others in the same batch; or a change to some transport targets starts every target again and drops their connections.
 
 **Where it holds**
 
 - Both ends of a TLS relay connection turn Nagle's algorithm off: the TLS transport when it connects, nett-relay when it accepts (mesh.md section 5.3);
 - A served port's forwarder turns it off on both of its connections;
-- A TLS relay connection that falls behind sends its newest packets: each end's send queue keeps 32 and drops the oldest, and the probe that opens the connection goes first and is never dropped (mesh.md section 5.3);
+- A TLS relay connection that falls behind sends its newest packets: each end's send queue keeps 32 and drops the oldest, and the probe that opens the connection goes first and is never dropped (mesh.md section 5.3). The loop that fills the queue lets the connection take each batch before the next;
 - Every socket that carries tunnel traffic asks for a 1 MiB receive buffer: the WireGuard port socket, the relay's sockets, and the transports' loopback ports and the obfuscated transport's socket to its relay (userspace.md section 4);
 - What waits for a TLS relay connection is dropped after 10 seconds (mesh.md section 5.3);
 - The mesh opens each new loopback port of the transports before it points WireGuard at it, and the transports take it from there; targets that stay keep their task and connection when others change (mesh.md section 5.3);
-- On Linux the userspace data plane takes up to 64 datagrams per `recvmmsg` and sends what each wakeup produced with `sendmmsg`, in order per socket, so a burst costs a system call per batch; a datagram longer than its 2048-byte slot is not a tunnel's and is dropped (userspace.md section 4).
+- On Linux the userspace data plane, the relay and the obfuscated transport receive and send in batches, in order per socket, so a burst costs a system call per batch; a datagram longer than 2048 bytes is not a tunnel's and is dropped, and one that cannot go out holds back none of the others (userspace.md section 4, ADR 0041).
 
 **Guards**
 
@@ -518,6 +524,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-transport:a_target_that_stays_keeps_its_task_when_others_change`
 - `nett-mesh:a_batch_takes_what_is_queued_and_leaves_out_what_is_too_long`
 - `nett-mesh:datagrams_go_out_in_order_batch_after_batch`
+- `nett-mesh:a_destination_that_fails_holds_back_nothing_for_the_others`
+- `nett-relay:a_burst_longer_than_the_queues_crosses_a_tls_connection`
 
 **Not yet guarded**: the served port's forwarder. Its two sockets live inside the task that copies one to the other, and a test sees only their far ends, whose setting says nothing about the forwarder's; the setting sits beside the copy, in one place. The same holds for each transport's request for a larger receive buffer, one call beside the socket it opens; the throughput scenario (design/obfuscation.md section 9) shows a missing one as retransmissions, and runs before releases that change a transport rather than in CI, since its numbers need a quiet machine.
 

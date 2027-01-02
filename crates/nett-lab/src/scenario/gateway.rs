@@ -15,6 +15,8 @@
 //! - a container on g and one on m, each on a bridge network behind its gateway's masquerade as
 //!   Docker runs them, reach a port on the other gateway: the replies arrive on `nett0` to be
 //!   forwarded to the container;
+//! - a transfer from phone to the host goes through at speed while g's LAN card computes no
+//!   checksums, so that Linux splits and completes what g's data plane coalesced (ADR 0041);
 //! - m had its own route to the host's IPv6 address before g advertised it: that route stays, and
 //!   once it is removed m routes the address through the mesh within a check of its routes and
 //!   reaches the host over IPv6, which sees g's IPv6 address;
@@ -35,7 +37,7 @@ use anyhow::Context as _;
 
 use super::devices::{until, wireguard_device};
 use super::hub::HubLab;
-use super::{Lab, Report, nett_status};
+use super::{Lab, Report, bulk_between, nett_status};
 use crate::cmd::{run, run_in};
 use crate::net::{
     CONTAINER_NETNS, DEVICE_NETNS, INET_NETNS, LAN_HOST_NETNS, Underlay, add_netns, attach, netns,
@@ -63,6 +65,11 @@ const HOST: u8 = 50;
 /// publishes to it.
 const PUBLISHED: u8 = 51;
 const PUBLISHED_PORT: u16 = 9090;
+/// A transfer through g, and the least it must reach: a transfer whose coalesced packets the host
+/// refuses crawls along on what TCP sends again one by one.
+const TRANSFER: u64 = 64 << 20;
+const TRANSFER_PORT: u16 = 5201;
+const TRANSFER_MBPS: u64 = 50;
 /// The port on m that g's container connects to.
 const M_PORT: u16 = 7070;
 
@@ -407,6 +414,21 @@ pub fn gateway(topology: &Path, nett: &Path, out: &Path) -> anyhow::Result<Repor
         only(0, IpAddr::V4(g_v4)) && only(1, IpAddr::V4(g_v4)),
         format!("the host saw {:?} and {:?}", seen(0), seen(1)),
     );
+
+    run_in(&ns_g, "ethtool", ["-K", "eth0", "tx", "off"])?;
+    let to = SocketAddr::new(IpAddr::V4(host_v4), TRANSFER_PORT);
+    let moved = bulk_between(&mut lab, phone_ns, LAN_HOST_NETNS, to, TRANSFER, out);
+    report.check(
+        "phone:a-transfer-reaches-the-host",
+        moved
+            .as_ref()
+            .is_ok_and(|r| r.complete() && r.mbps() >= TRANSFER_MBPS),
+        moved.map_or_else(
+            |e| format!("{e:#}"),
+            |r| format!("{r:?}; {} Mbit/s", r.mbps()),
+        ),
+    );
+    run_in(&ns_g, "ethtool", ["-K", "eth0", "tx", "on"])?;
 
     // m's own route to the host's IPv6 address stays; once it goes, nett's takes its place
     let m_route = run_in(&ns_m, "ip", ["-6", "route", "show", &held]).unwrap_or_default();

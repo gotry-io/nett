@@ -199,6 +199,8 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
                 if !pending.is_empty() {
                     tx.push_batch(&mut pending);
                 }
+                // The connection takes what was queued before the next packets push it out
+                tokio::task::yield_now().await;
             }
         }
     });
@@ -775,6 +777,92 @@ mod tests {
 
             drop(stop);
             forwarding.await.expect("stopped cleanly");
+        });
+    }
+
+    /// A burst longer than the queues at both ends crosses whole, each way, on a connection that
+    /// takes it: each end lets the connection send what it queued before it queues more.
+    #[test]
+    fn a_burst_longer_than_the_queues_crosses_a_tls_connection() {
+        use nett_core::transport::{RELAY_PROBE, TlsTarget, TransportConfig};
+        const BURST: usize = 3 * queue::SEND_QUEUE;
+        let (cert, _dir) = entry();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let [relay, wireguard] = [(); 2].map(|()| {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket");
+                socket.set_nonblocking(true).expect("nonblocking");
+                let socket = UdpSocket::from_std(socket).expect("socket");
+                nett_mesh::sockbuf::enlarge_receive_buffer(&socket);
+                socket
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+            let connect = listener.local_addr().expect("addr");
+            let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
+            let server = tokio::spawn(serve(
+                TlsIngress {
+                    listener,
+                    acceptor: Some(cert_acceptor(&cert).expect("acceptor")),
+                },
+                handoff,
+                std::future::pending(),
+            ));
+            let listen = std::net::UdpSocket::bind("127.0.0.1:0")
+                .and_then(|s| s.local_addr())
+                .expect("free port");
+            let mesh = Arc::new(ProbingMesh {
+                config: TransportConfig {
+                    wireguard_port: wireguard.local_addr().expect("addr").port(),
+                    targets: vec![TlsTarget {
+                        listen,
+                        connect,
+                        check: TlsCheck::Fingerprint(cert.fingerprint()),
+                    }],
+                    interface: None,
+                    obfs: vec![],
+                },
+                probes: std::net::UdpSocket::bind("127.0.0.1:0").expect("probes"),
+                asked: AtomicUsize::new(0),
+            });
+            let forwarding = tokio::spawn(nett_transport::forward::run(
+                mesh,
+                Arc::default(),
+                std::future::pending(),
+            ));
+            let mut buf = [0u8; 2048];
+            let member = loop {
+                wireguard
+                    .send_to(&[RELAY_PROBE, 1], listen)
+                    .await
+                    .expect("probe");
+                let got = relay.recv_from(&mut buf);
+                if let Ok(got) = tokio::time::timeout(Duration::from_millis(200), got).await {
+                    break got.expect("the relay gets the probe").1;
+                }
+            };
+            while relay.try_recv_from(&mut buf).is_ok() {}
+            for (from, to, into) in [(&wireguard, listen, &relay), (&relay, member, &wireguard)] {
+                for n in 0..BURST {
+                    let mut packet = [4u8; 1312];
+                    packet[1] = n as u8;
+                    from.try_send_to(&packet, to).expect("sent");
+                }
+                let mut arrived = Vec::new();
+                while let Ok(got) =
+                    tokio::time::timeout(Duration::from_millis(500), into.recv_from(&mut buf)).await
+                {
+                    got.expect("received");
+                    if buf[0] == 4 {
+                        arrived.push(usize::from(buf[1]));
+                    }
+                }
+                assert_eq!(arrived, (0..BURST).collect::<Vec<_>>());
+            }
+            forwarding.abort();
+            server.abort();
         });
     }
 }

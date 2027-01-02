@@ -351,6 +351,8 @@ async fn forward_tls(
                 } else {
                     pending.clear();
                 }
+                // The connection takes what was queued before the next packets push it out
+                tokio::task::yield_now().await;
             }
             Some(first) = events.recv() => {
                 let mut next = Some(first);

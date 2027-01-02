@@ -22,6 +22,9 @@ use nett_mesh::probe::{DIRECT_PROBE, DIRECT_REPLY};
 /// reactor overhead per packet and neither side starves the other.
 #[cfg(not(target_os = "linux"))]
 const BATCH: usize = 64;
+/// How long after a burst its memory goes back to the system (hard rule 14).
+#[cfg(target_os = "linux")]
+const RELEASE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) async fn forward(
     target: &ObfsTarget,
@@ -43,10 +46,13 @@ pub(crate) async fn forward(
             nett_mesh::udp_batch::SendBatch::new(),
         )
     };
+    // When the memory of a burst goes back: only Linux receives and sends in large batches
+    let mut release: Option<tokio::time::Instant> = None;
     let obfuscator = Obfuscator::new(&ObfsKey::from_bytes(target.key.0), target.padding)
         .map_err(std::io::Error::other)?;
     let mut rng = ObfsRng::new();
     let mut salts = Salts::default();
+    let mut turn = crate::Turn::default();
     // The mesh port that sent the probe: replies to probes go back to it
     let mut probe_source: Option<SocketAddr> = None;
     #[cfg(not(target_os = "linux"))]
@@ -58,6 +64,15 @@ pub(crate) async fn forward(
     tracing::info!(to = %target.connect, listen = %target.listen, "obfuscated transport ready");
     loop {
         tokio::select! {
+            () = crate::at(release), if release.is_some() => {
+                release = None;
+                #[cfg(target_os = "linux")]
+                {
+                    recv_batch.release();
+                    relay_out.release();
+                    local_out.release();
+                }
+            }
             ready = local.readable() => {
                 ready?;
                 #[cfg(target_os = "linux")]
@@ -78,6 +93,10 @@ pub(crate) async fn forward(
                                 }
                             }
                             relay_out.flush(relay.as_fd());
+                            if n > 1 && release.is_none() {
+                                release = Some(tokio::time::Instant::now() + RELEASE);
+                            }
+                            turn.took(n).await;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(e) => return Err(e),
@@ -102,6 +121,8 @@ pub(crate) async fn forward(
                         drop(relay.try_send(&wire));
                     }
                 }
+                #[cfg(not(target_os = "linux"))]
+                turn.took(BATCH).await;
             }
             ready = relay.readable() => {
                 ready?;
@@ -121,6 +142,10 @@ pub(crate) async fn forward(
                                 }
                             }
                             local_out.flush(local.as_fd());
+                            if n > 1 && release.is_none() {
+                                release = Some(tokio::time::Instant::now() + RELEASE);
+                            }
+                            turn.took(n).await;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         // An ICMP error on the connected socket surfaces as a failed receive
@@ -144,6 +169,8 @@ pub(crate) async fn forward(
                         drop(local.try_send_to(&plain, to));
                     }
                 }
+                #[cfg(not(target_os = "linux"))]
+                turn.took(BATCH).await;
             }
         }
     }
