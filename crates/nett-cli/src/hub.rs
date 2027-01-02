@@ -45,7 +45,9 @@ pub const INSTALL_SCRIPT: &str = "curl -fsSL https://nett.gotry.io/install.sh | 
 const ENROLL_MINUTES: i64 = 30;
 pub const ENROLL_VALIDITY_SECS: i64 = ENROLL_MINUTES * 60;
 /// Release 0.20 is the first that reads a site with hybrid keys (ADR 0040).
-const HYBRID_SINCE: u64 = 20;
+pub const HYBRID_SINCE: u64 = 20;
+/// Release 0.21 is the first that reads a relay's QUIC port and the paths over it (ADR 0042).
+pub const QUIC_SINCE: u64 = 21;
 /// Upper bound for waiting for the machines to confirm after a push (design/hub.md section 3.2).
 const WAIT_APPLIED: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(300);
@@ -497,15 +499,15 @@ fn runs(running: &str, minor: u64) -> anyhow::Result<bool> {
     Ok(running.parse::<Version>().is_ok_and(|v| v >= needed))
 }
 
-/// Refuses while the Hub or a member runs a release that cannot read a site with hybrid keys, as
-/// those before 0.20 cannot, or while a member's release is not known (design/site.md section 3.2):
-/// such a machine would keep the configuration it has, and take no change after this one.
-pub fn require_hybrid(hub: &SiteHub, state: &State) -> anyhow::Result<()> {
+/// Refuses `what` while the Hub or a member runs a release before 0.`minor`, which cannot read it,
+/// or while a member's release is not known (design/site.md sections 3.2 and 4.1): such a machine
+/// would keep the configuration it has, and take no change after this one.
+pub fn require_release(hub: &SiteHub, state: &State, minor: u64, what: &str) -> anyhow::Result<()> {
     let status = fetch_status(hub).context("reading which releases run; a change needs the Hub")?;
-    let older = cannot_read_hybrid(&status, state)?;
+    let older = before(minor, &status, state)?;
     ensure!(
         older.is_empty(),
-        "the new recovery key needs nett 0.20 or later on the Hub and on every machine:\n  {}\n\
+        "{what} needs nett 0.{minor} or later on the Hub and on every machine:\n  {}\n\
          `nett site upgrade` upgrades them, and `nett site remove` removes a machine that is gone. \
          Nothing was changed",
         older.join("\n  ")
@@ -513,10 +515,10 @@ pub fn require_hybrid(hub: &SiteHub, state: &State) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What the Hub and the members that cannot read a site with hybrid keys run, a line each.
-fn cannot_read_hybrid(status: &StatusResponse, state: &State) -> anyhow::Result<Vec<String>> {
+/// What the Hub and the members run where that is a release before 0.`minor`, a line each.
+fn before(minor: u64, status: &StatusResponse, state: &State) -> anyhow::Result<Vec<String>> {
     let mut older = Vec::new();
-    if !runs(&status.hub_version, HYBRID_SINCE)? {
+    if !runs(&status.hub_version, minor)? {
         older.push(format!("the Hub runs {}", status.hub_version));
     }
     for (name, _) in state.machines.iter().filter(|(_, m)| m.keys.is_some()) {
@@ -527,7 +529,7 @@ fn cannot_read_hybrid(status: &StatusResponse, state: &State) -> anyhow::Result<
             .and_then(|m| m.nett_version.as_deref());
         match reported {
             None => older.push(format!("{name} has never connected to the Hub")),
-            Some(v) if !runs(v, HYBRID_SINCE)? => older.push(format!("{name} runs {v}")),
+            Some(v) if !runs(v, minor)? => older.push(format!("{name} runs {v}")),
             Some(_) => {}
         }
     }
@@ -1811,7 +1813,7 @@ mod tests {
     /// A site gets hybrid keys once the Hub and every member run a release that reads them; a machine
     /// waiting to join has none yet (design/site.md section 3.2).
     #[test]
-    fn hybrid_keys_wait_for_every_member() {
+    fn what_an_earlier_release_cannot_read_waits_for_every_member() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let dir = tmp.path().join("site");
         SiteDir::init(&dir, "https://nett.invalid").expect("init");
@@ -1854,9 +1856,8 @@ mod tests {
                 .collect(),
             backup: None,
         };
-        // This build carries the version before 0.20 until that release
         let current = env!("CARGO_PKG_VERSION");
-        let asked = |s: &StatusResponse| cannot_read_hybrid(s, &state).expect("read");
+        let asked = |s: &StatusResponse| before(HYBRID_SINCE, s, &state).expect("read");
         assert!(
             asked(&status(
                 current,
@@ -1871,6 +1872,11 @@ mod tests {
                 "mac runs 0.19.2",
                 "nas has never connected to the Hub"
             ]
+        );
+        let quic = status(current, [Some("0.20.0"), Some(current), Some(current)]);
+        assert_eq!(
+            before(QUIC_SINCE, &quic, &state).expect("read"),
+            ["mac runs 0.20.0"]
         );
     }
 

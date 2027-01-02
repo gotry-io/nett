@@ -14,7 +14,7 @@ A relay on `public` nodes, in two parts (ADR 0032): the nett daemon forwards pac
 | Function | Description |
 |---|---|
 | Packet relay | Forwards WireGuard-encrypted packets without seeing their contents. **Each relay uses only one UDP port** and determines the destination from the WireGuard messages themselves (see below) |
-| Transport entry point | Accepts TCP/TLS 443 transport (QUIC later) and hands packets to the relay in the nett daemon, which passes them on, to the local WireGuard too; the UDP relay port does the same for a member that reaches this machine through its relay |
+| Transport entry point | Accepts the TCP/TLS 443 and QUIC (UDP 443, ADR 0042) transports and hands packets to the relay in the nett daemon, which passes them on, to the local WireGuard too; the UDP relay port does the same for a member that reaches this machine through its relay |
 | Probe responses | Answers path-layer measurement probes; does not respond to unauthenticated probes |
 
 **Single-port relay**: `mac1` in a handshake initiation and a handshake response is computed with the receiver's public key as the key, so the relay can determine the receiver by trying the known public keys one by one. When forwarding a handshake initiation, it first records the initiator's session index and source (a pending entry), so a cookie reply can be sent back accordingly; after receiving the handshake response, it records both session indexes; subsequent data messages are forwarded by receiver index. The relay needs no private key.

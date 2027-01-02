@@ -23,7 +23,7 @@ nett only does the mesh (ADR 0019). M1 is divided into stages that run in order,
 | M1 | 8. Home gateways | Done; the Home Assistant OS app is unscheduled |
 | M1 | 9. Several signing devices | Done |
 | M1 | Acceptance | Done; a Mac laptop changing networks and waking from sleep is in M2 |
-| M2 | Mesh enhancements | In progress: obfuscated UDP, a Mac as a smart gateway, measurement by a pair's own traffic, the post-quantum key exchange, and post-quantum release signatures, site signatures and Hub backups are done; post-quantum identities (ADR 0040) remain, the rest are directions |
+| M2 | Mesh enhancements | In progress: obfuscated UDP, QUIC through relays, a Mac as a smart gateway, measurement by a pair's own traffic, the post-quantum key exchange, and post-quantum release signatures, site signatures and Hub backups are done; post-quantum identities (ADR 0040) remain, the rest are directions |
 | M3 | Clients | Directions |
 
 ## P0: Kickoff
@@ -165,7 +165,7 @@ Every criterion is met; each says where.
   - [x] Release signatures of two kinds, both required, and Hub backups sealed with X25519 and ML-KEM-768 together, with `nett site backup-key` to move a site to such a key. It comes with 0.19
   - [x] Site signatures of two kinds (P-384 and SLH-DSA), a trust root that moves to a new recovery key signed by the old and the new, and a member's keys in its signed node policy, with `nett site recovery-key` to move a site. It comes with 0.20
   - [ ] A secret derived from the relay key in the key exchange between members and in the channel to the Hub, so that breaking X25519 is not enough to stand in for a machine
-- Then QUIC transport
+- [x] QUIC transport through relays (ADR 0042), for networks that let UDP through only on port 443: a pair moves to it there, to TLS where all UDP is blocked or the path is too narrow for it, and back to direct ([design/mesh.md](design/mesh.md) section 5.3.1; CI, scenario 44). It comes with 0.21
 - Hole punching when both sides are behind symmetric NAT (port guessing)
 - A Mac laptop changing networks and waking from sleep, measured when one joins a site (the mesh's handling of network changes is in [design/userspace.md](design/userspace.md) section 6.4)
 

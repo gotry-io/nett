@@ -19,6 +19,10 @@ pub mod forward;
 mod obfuscated;
 #[cfg(any(test, feature = "forwarding"))]
 pub mod queue;
+#[cfg(any(test, feature = "forwarding"))]
+pub mod quic;
+#[cfg(any(test, feature = "forwarding"))]
+mod standby;
 
 /// Lets the runtime's other tasks run after every 32 datagrams a forwarding loop takes. Waiting for
 /// a socket with `readable` and taking from it with the `try_` calls counts nothing against tokio's

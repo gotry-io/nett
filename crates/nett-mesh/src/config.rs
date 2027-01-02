@@ -12,8 +12,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use nett_core::id::{CredentialId, NodeId};
 use nett_core::name::NodeName;
 use nett_core::transport::{
-    CertFingerprint, DomainName, MAX_TARGETS, ObfsKeyBytes, ObfsTarget, TlsCheck, TlsTarget,
-    TransportConfig,
+    CertFingerprint, DomainName, MAX_TARGETS, ObfsKeyBytes, ObfsTarget, QuicTarget, TlsCheck,
+    TlsTarget, TransportConfig,
 };
 use nett_trust::admission::AdmissionMaterial;
 use nett_trust::anchors::{AnchorsError, TrustAnchors, TrustAnchorsDoc};
@@ -125,6 +125,9 @@ pub struct RelayDoc {
     /// TCP port of the TLS transport; absent when the relay serves UDP only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_port: Option<u16>,
+    /// UDP port of the QUIC transport (ADR 0042); absent when the relay does not serve QUIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
     /// Behind a reverse proxy that holds the TLS port: the local address nett-relay listens on for
     /// the proxy's WebSocket connections, instead of serving TLS itself (design/mesh.md section 5.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +227,8 @@ pub enum PathTransport {
     Udp,
     /// Obfuscated UDP (design/obfuscation.md).
     Obfs,
+    /// QUIC datagrams over UDP 443, through a relay (ADR 0042).
+    Quic,
     /// TLS, through a relay (design/mesh.md section 5.3).
     Tls,
 }
@@ -250,6 +255,7 @@ impl PathTransport {
         match self {
             PathTransport::Udp => "udp",
             PathTransport::Obfs => "obfs",
+            PathTransport::Quic => "quic",
             PathTransport::Tls => "tls",
         }
     }
@@ -300,6 +306,15 @@ pub enum Candidate {
         padding: ObfsPadding,
         token: ProbeToken,
     },
+    /// QUIC transport via a relay (ADR 0042): the relay's public QUIC UDP address and pinned
+    /// certificate fingerprint; the token authenticates the first probe on the QUIC connection.
+    /// The endpoint in WireGuard is the QUIC transport's loopback port.
+    RelayQuic {
+        relay: NodeId,
+        address: SocketAddr,
+        fingerprint: CertFingerprint,
+        token: ProbeToken,
+    },
     /// LAN direct path (design/mesh.md section 6): the peer's LAN address and WireGuard port, composed by
     /// the Hub when both are on the same LAN.
     Lan { endpoint: SocketAddr },
@@ -315,12 +330,15 @@ pub const TLS_LOOPBACK_BASE: u16 = 41830;
 /// The obfuscated transport's loopback ports, allocated the same way, relays first and then peers'
 /// obfuscated ports in the order of their addresses (design/obfuscation.md section 7).
 pub const OBFS_LOOPBACK_BASE: u16 = 41850;
+/// The QUIC transport's loopback ports, allocated in order of the relays' node IDs (ADR 0042).
+pub const QUIC_LOOPBACK_BASE: u16 = 41880;
 /// The machine's own UDP ports a transport's loopback ports may have to go around: its WireGuard
-/// port, its obfuscated port, its relay port and its relay's obfuscated port. Each binds every local
-/// address, loopback included.
-const OWN_UDP_PORTS: u16 = 4;
+/// port, its obfuscated port, its relay port, its relay's obfuscated port and its relay's QUIC
+/// port. Each binds every local address, loopback included.
+const OWN_UDP_PORTS: u16 = 5;
 const TLS_LOOPBACK_LAST: u16 = TLS_LOOPBACK_BASE + MAX_TARGETS as u16 + OWN_UDP_PORTS - 1;
 const OBFS_LOOPBACK_LAST: u16 = OBFS_LOOPBACK_BASE + MAX_TARGETS as u16 + OWN_UDP_PORTS - 1;
+const QUIC_LOOPBACK_LAST: u16 = QUIC_LOOPBACK_BASE + MAX_TARGETS as u16 + OWN_UDP_PORTS - 1;
 
 /// Size limit of each file in the desired state file and the trust store (design/mesh.md section 17).
 pub const MAX_DESIRED_BYTES: u64 = 4 << 20;
@@ -347,6 +365,7 @@ pub fn is_reserved_port(port: u16) -> bool {
 pub fn is_loopback_port(port: u16) -> bool {
     (TLS_LOOPBACK_BASE..=TLS_LOOPBACK_LAST).contains(&port)
         || (OBFS_LOOPBACK_BASE..=OBFS_LOOPBACK_LAST).contains(&port)
+        || (QUIC_LOOPBACK_BASE..=QUIC_LOOPBACK_LAST).contains(&port)
 }
 
 /// Loopback ports from `base`, going around the machine's own UDP ports.
@@ -427,6 +446,10 @@ pub enum ConfigError {
     TlsCheck(NodeId),
     #[error("paths list more than {MAX_TARGETS} TLS relays")]
     TooManyTlsRelays,
+    #[error("QUIC relay {0} is listed with different addresses or certificate fingerprints")]
+    QuicTargetConflict(NodeId),
+    #[error("paths list more than {MAX_TARGETS} QUIC relays")]
+    TooManyQuicRelays,
     #[error("obfuscated port {0} is listed with different keys or padding")]
     ObfsTargetConflict(String),
     #[error("paths list more than {MAX_TARGETS} obfuscated ports, relays' and peers' together")]
@@ -478,6 +501,9 @@ pub struct DesiredMesh {
     obfs_targets: Vec<ObfsTarget>,
     obfs_endpoints: BTreeMap<NodeId, SocketAddr>,
     peer_obfs_endpoints: BTreeMap<SocketAddr, SocketAddr>,
+    /// QUIC targets and loopback ports, allocated in order of the relays' node IDs (ADR 0042).
+    quic_targets: Vec<QuicTarget>,
+    quic_endpoints: BTreeMap<NodeId, SocketAddr>,
     /// The document before validation: saved into the trust store after the whole is accepted, and used when
     /// the desired state file is rejected at startup.
     doc: DesiredMeshDoc,
@@ -515,6 +541,17 @@ impl DesiredMesh {
         &self.peer_obfs_endpoints
     }
 
+    /// The endpoint in WireGuard of each QUIC relay: the loopback port the QUIC transport opens for
+    /// it (ADR 0042).
+    pub fn quic_endpoints(&self) -> &BTreeMap<NodeId, SocketAddr> {
+        &self.quic_endpoints
+    }
+
+    /// QUIC targets of the QUIC transport: loopback port, relay address and pinned fingerprint.
+    pub fn quic_targets(&self) -> &[QuicTarget] {
+        &self.quic_targets
+    }
+
     /// The peers' obfuscated ports this machine reaches, with their keys and padding ranges.
     pub fn peer_obfs_ports(&self) -> impl Iterator<Item = (SocketAddr, &ObfsSecret, ObfsPadding)> {
         self.paths
@@ -546,6 +583,7 @@ impl DesiredMesh {
                 .filter(|t| !(inline_obfs && peers.contains(&t.listen)))
                 .cloned()
                 .collect(),
+            quic: self.quic_targets.clone(),
         }
     }
 
@@ -620,15 +658,15 @@ impl DesiredMesh {
         if let Some(obfs) = &doc.obfs {
             check_own_obfs(&doc, obfs)?;
         }
-        let own: Vec<u16> = doc
+        let mut own: Vec<u16> = doc
             .listen_port
             .into_iter()
             .chain(doc.obfs.as_ref().map(|o| o.port))
-            .chain(
-                doc.relay
-                    .iter()
-                    .flat_map(|r| std::iter::once(r.port).chain(r.obfs.as_ref().map(|o| o.port))),
-            )
+            .chain(doc.relay.iter().flat_map(|r| {
+                std::iter::once(r.port)
+                    .chain(r.obfs.as_ref().map(|o| o.port))
+                    .chain(r.quic_port)
+            }))
             .collect();
         let mut tls_endpoints = BTreeMap::new();
         let mut targets = Vec::new();
@@ -641,6 +679,7 @@ impl DesiredMesh {
                 check,
             });
         }
+        own.extend(tls_endpoints.values().map(SocketAddr::port));
         // The obfuscated ports this machine reaches: relays' by node ID, then peers' by address
         type Port<'a> = (SocketAddr, &'a ObfsSecret, ObfsPadding);
         let mut relays: BTreeMap<NodeId, Port> = BTreeMap::new();
@@ -705,6 +744,41 @@ impl DesiredMesh {
                 padding,
             });
         }
+        own.extend(obfs_targets.iter().map(|t| t.listen.port()));
+        let mut quic: BTreeMap<NodeId, (SocketAddr, CertFingerprint)> = BTreeMap::new();
+        for c in doc.paths.iter().flat_map(|p| &p.candidates) {
+            if let Candidate::RelayQuic {
+                relay,
+                address,
+                fingerprint,
+                ..
+            } = c
+            {
+                let target = (*address, *fingerprint);
+                if quic
+                    .insert(relay.clone(), target)
+                    .is_some_and(|prev| prev != target)
+                {
+                    return Err(ConfigError::QuicTargetConflict(relay.clone()));
+                }
+            }
+        }
+        if quic.len() > MAX_TARGETS {
+            return Err(ConfigError::TooManyQuicRelays);
+        }
+        let mut quic_endpoints = BTreeMap::new();
+        let mut quic_targets = Vec::new();
+        for (port, (relay, (connect, fingerprint))) in
+            loopback_ports(QUIC_LOOPBACK_BASE, &own).zip(quic)
+        {
+            let listen = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+            quic_endpoints.insert(relay, listen);
+            quic_targets.push(QuicTarget {
+                listen,
+                connect,
+                fingerprint,
+            });
+        }
         if let Some(relay) = &doc.relay {
             check_relay(relay, &doc.prefixes)?;
         }
@@ -750,6 +824,8 @@ impl DesiredMesh {
             obfs_targets,
             obfs_endpoints,
             peer_obfs_endpoints,
+            quic_targets,
+            quic_endpoints,
             doc: source,
         })
     }
@@ -763,8 +839,11 @@ fn check_own_obfs(doc: &DesiredMeshDoc, obfs: &ObfsPortDoc) -> Result<(), Config
             "only a public machine offers one: others reach it at its public address".into(),
         ));
     }
-    let relay_port =
-        |r: &RelayDoc| r.port == obfs.port || r.obfs.as_ref().map(|o| o.port) == Some(obfs.port);
+    let relay_port = |r: &RelayDoc| {
+        r.port == obfs.port
+            || r.obfs.as_ref().map(|o| o.port) == Some(obfs.port)
+            || r.quic_port == Some(obfs.port)
+    };
     if obfs.port == 0
         || is_reserved_port(obfs.port)
         || doc.listen_port == Some(obfs.port)
@@ -789,9 +868,19 @@ fn check_own_obfs(doc: &DesiredMeshDoc, obfs: &ObfsPortDoc) -> Result<(), Config
 /// The relay section is consistent: ports in range, members listed once, links between listed
 /// members, and nett-relay behind a proxy only on an address the proxy reaches from this machine.
 fn check_relay(relay: &RelayDoc, prefixes: &MeshPrefixes) -> Result<(), ConfigError> {
-    if relay.port == 0 || relay.tls_port == Some(0) || relay.proxied.is_some_and(|a| a.port() == 0)
+    if relay.port == 0
+        || relay.tls_port == Some(0)
+        || relay.quic_port == Some(0)
+        || relay.proxied.is_some_and(|a| a.port() == 0)
     {
         return Err(ConfigError::Relay("ports must not be 0".into()));
+    }
+    if let Some(qp) = relay.quic_port
+        && (qp == relay.port || relay.obfs.as_ref().map(|o| o.port) == Some(qp))
+    {
+        return Err(ConfigError::Relay(
+            "the QUIC port must differ from the relay's UDP and obfuscated ports".into(),
+        ));
     }
     if let Some(listen) = relay.proxied {
         if relay.tls_port.is_none() {
@@ -939,6 +1028,7 @@ mod tests {
             port: 41822,
             tls_port: None,
             proxied: None,
+            quic_port: None,
             members: vec![RelayMemberDoc {
                 node: node_id(1),
                 address: None,
@@ -995,6 +1085,7 @@ mod tests {
             port: 41822,
             tls_port: None,
             proxied: None,
+            quic_port: None,
             members: vec![RelayMemberDoc {
                 node: node_id(1),
                 address: None,
@@ -1022,6 +1113,7 @@ mod tests {
             port: 41822,
             tls_port: None,
             proxied: None,
+            quic_port: None,
             members: (0..=MAX_MEMBERS as u64)
                 .map(|n| RelayMemberDoc {
                     node: NodeId::from_parts(n, [0; 10]),
@@ -1142,6 +1234,7 @@ mod tests {
             port: OBFS_LOOPBACK_BASE + 2,
             tls_port: Some(443),
             proxied: None,
+            quic_port: None,
             members: vec![],
             links: vec![],
             devices: vec![],
@@ -1290,6 +1383,7 @@ mod tests {
                 port: 41822,
                 tls_port,
                 proxied: Some(listen.parse().expect("addr")),
+                quic_port: None,
                 members: vec![],
                 links: vec![],
                 devices: vec![],

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -26,9 +27,13 @@ use crate::server::{AUTH_TIMEOUT, MAX_TLS_CONNECTIONS, MAX_UNAUTHENTICATED, MEMB
 use nett_core::transport::MAX_MESSAGE;
 use nett_transport::forward::{CLOSE_TIMEOUT, KEEPALIVE};
 use nett_transport::queue;
+use nett_transport::quic::{QUIC_ALPN, full_size, takes_full_size};
 
-/// Time limit for the TLS and WebSocket handshakes.
+/// Time limit for the TLS, QUIC and WebSocket handshakes.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// What one connection request may leave waiting until it is taken: its first flight, a few
+/// datagrams.
+const QUIC_INCOMING_BUFFER: u64 = 16 * 1024;
 
 /// The TLS entry: the listening socket, and the server configuration when nett-relay serves TLS
 /// itself; without one, a reverse proxy has terminated TLS and connections arrive as plain
@@ -36,6 +41,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct TlsIngress {
     pub listener: TcpListener,
     pub acceptor: Option<TlsAcceptor>,
+}
+
+/// The QUIC entry: a listening QUIC endpoint carrying tunnel packets in RFC 9221 unreliable
+/// datagrams (ADR 0042).
+pub struct QuicIngress {
+    pub endpoint: quinn::Endpoint,
 }
 
 /// Listens for the TLS entry on `addr`.
@@ -48,6 +59,14 @@ pub fn tls_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
     socket.listen(1024)
+}
+
+/// Listens for the QUIC entry on `addr` using `config` (ADR 0042).
+pub fn quic_endpoint(
+    addr: SocketAddr,
+    config: quinn::ServerConfig,
+) -> std::io::Result<quinn::Endpoint> {
+    nett_transport::quic::endpoint(std::net::UdpSocket::bind(addr)?, Some(config))
 }
 
 /// The connections open, and those among them the relay has not answered yet.
@@ -87,10 +106,25 @@ impl Drop for Counted {
     }
 }
 
-/// Accepts connections until `shutdown` completes and hands each to the relay's hand-off port on the
-/// loopback address, the one `handoff` holds at the time.
+async fn accept_tcp(tls: Option<&TlsIngress>) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match tls {
+        Some(ingress) => ingress.listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn accept_quic(quic: Option<&QuicIngress>) -> Option<quinn::Incoming> {
+    match quic {
+        Some(ingress) => ingress.endpoint.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Accepts TLS and/or QUIC connections until `shutdown` completes and hands each to the relay's
+/// hand-off port on the loopback address, the one `handoff` holds at the time.
 pub async fn serve(
-    ingress: TlsIngress,
+    tls: Option<TlsIngress>,
+    quic: Option<QuicIngress>,
     handoff: Arc<AtomicU16>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
@@ -98,8 +132,13 @@ pub async fn serve(
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            () = &mut shutdown => return Ok(()),
-            accepted = ingress.listener.accept() => {
+            () = &mut shutdown => {
+                if let Some(q) = &quic {
+                    q.endpoint.close(0u32.into(), b"shutdown");
+                }
+                return Ok(());
+            }
+            accepted = accept_tcp(tls.as_ref()), if tls.is_some() => {
                 let Ok((stream, peer)) = accepted else { continue };
                 if counts.open.load(Ordering::Acquire) >= MAX_TLS_CONNECTIONS
                     || counts.waiting.load(Ordering::Acquire) >= MAX_UNAUTHENTICATED
@@ -113,10 +152,145 @@ pub async fn serve(
                 // round trip more
                 drop(stream.set_nodelay(true));
                 let counted = Counted::new(counts.clone());
-                tokio::spawn(connection(stream, ingress.acceptor.clone(), handoff.clone(), counted));
+                let acceptor = tls.as_ref().and_then(|t| t.acceptor.clone());
+                tokio::spawn(connection(stream, acceptor, handoff.clone(), counted));
+            }
+            incoming = accept_quic(quic.as_ref()), if quic.is_some() => {
+                let Some(incoming) = incoming else {
+                    return Ok(());
+                };
+                // A request is one datagram, and its source may be forged. Only a sender that
+                // returns the token sent to its address takes a place, as only one that answers
+                // does over TCP; until then nothing is kept for it
+                if !incoming.remote_address_validated() {
+                    drop(incoming.retry());
+                    continue;
+                }
+                if counts.open.load(Ordering::Acquire) >= MAX_TLS_CONNECTIONS
+                    || counts.waiting.load(Ordering::Acquire) >= MAX_UNAUTHENTICATED
+                {
+                    tracing::debug!(peer = %incoming.remote_address(), "too many QUIC connections; refusing");
+                    incoming.refuse();
+                    continue;
+                }
+                let counted = Counted::new(counts.clone());
+                tokio::spawn(quic_connection(incoming, handoff.clone(), counted));
             }
         }
     }
+}
+
+/// One QUIC connection: completes the TLS 1.3/QUIC handshake and finds that the path to the member
+/// takes full-size packets, both within [`HANDSHAKE_TIMEOUT`], and then bridges RFC 9221 datagrams
+/// to the relay's loopback hand-off socket. What the member sends before waits in the connection.
+async fn quic_connection(incoming: quinn::Incoming, handoff: Arc<AtomicU16>, counted: Counted) {
+    let ready = async {
+        let conn = incoming.await.ok()?;
+        full_size(&conn).await;
+        Some(conn)
+    };
+    let Ok(Some(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, ready).await else {
+        return;
+    };
+    quic_messages(conn, handoff, counted).await;
+}
+
+/// Bridges one QUIC connection's unreliable datagrams both ways through a dedicated loopback UDP
+/// socket to the relay's hand-off port. Because `send_datagram` is non-blocking, both directions
+/// run in a single task without an extra reader task or queue allocation.
+async fn quic_messages(conn: quinn::Connection, handoff: Arc<AtomicU16>, mut counted: Counted) {
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await else {
+        conn.close(0u32.into(), b"handoff bind failed");
+        return;
+    };
+    nett_mesh::sockbuf::enlarge_receive_buffer(&socket);
+    let relay =
+        move || SocketAddr::new(Ipv4Addr::LOCALHOST.into(), handoff.load(Ordering::Acquire));
+    let mut authenticated = false;
+    let auth_deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
+    let mut keepalive = tokio::time::interval(KEEPALIVE);
+    keepalive.tick().await;
+    let mut buf = vec![0u8; MAX_MESSAGE];
+    let mut turn = nett_transport::Turn::default();
+    loop {
+        tokio::select! {
+            got = conn.read_datagram() => {
+                turn.took(1).await;
+                match got {
+                    Ok(data) if !data.is_empty() && data.len() <= MAX_MESSAGE => {
+                        let to = relay();
+                        if socket.try_send_to(&data, to).is_err() {
+                            drop(socket.send_to(&data, to).await);
+                        }
+                    }
+                    Ok(_) => {
+                        let to = relay();
+                        if socket.try_send_to(&MEMBER_ALIVE, to).is_err() {
+                            drop(socket.send_to(&MEMBER_ALIVE, to).await);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            ready = socket.readable() => {
+                if ready.is_err() {
+                    continue;
+                }
+                let expected = relay();
+                let mut closed = false;
+                for _ in 0..queue::SEND_QUEUE {
+                    match socket.try_recv_from(&mut buf) {
+                        Ok((len, from)) if from == expected => {
+                            if !authenticated {
+                                authenticated = true;
+                                counted.answered();
+                            }
+                            match conn.send_datagram(Bytes::copy_from_slice(&buf[..len])) {
+                                Ok(()) => {}
+                                // Longer than any packet of the mesh is
+                                Err(quinn::SendDatagramError::TooLarge)
+                                    if takes_full_size(&conn) =>
+                                {
+                                    tracing::debug!(
+                                        len,
+                                        max = ?conn.max_datagram_size(),
+                                        "dropped QUIC datagram exceeding path MTU"
+                                    );
+                                }
+                                // The connection is gone, or its path got too narrow for
+                                // full-size packets and the member has to use another
+                                Err(_) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => continue,
+                    }
+                }
+                if closed {
+                    break;
+                }
+                // The connection sends what was queued before the next packets push it out
+                tokio::task::yield_now().await;
+            }
+            () = tokio::time::sleep_until(auth_deadline), if !authenticated => {
+                break;
+            }
+            _ = keepalive.tick(), if authenticated => {
+                // QUIC handles its own transport-level PING/ACK keepalives and idle timeout
+                // (MEMBER_IDLE), so tell the daemon relay that this standby connection is alive
+                let to = relay();
+                if socket.try_send_to(&MEMBER_ALIVE, to).is_err() {
+                    drop(socket.send_to(&MEMBER_ALIVE, to).await);
+                }
+            }
+        }
+    }
+    conn.close(0u32.into(), b"closed");
+    drop(socket.send_to(&[], relay()).await);
 }
 
 /// One connection: the TLS handshake when nett-relay serves TLS itself, and the WebSocket handshake,
@@ -264,13 +438,32 @@ async fn messages<S: AsyncRead + AsyncWrite + Unpin>(
 /// The server configuration for the relay's own certificate (design/mesh.md section 5.3): TLS 1.3
 /// only, with ring as the crypto backend.
 pub fn cert_acceptor(cert: &crate::cert::RelayCert) -> Result<TlsAcceptor, TlsSetupError> {
-    cert_config(cert).map(TlsAcceptor::from)
+    cert_config(cert, Vec::new()).map(|c| TlsAcceptor::from(Arc::new(c)))
 }
 
-fn cert_config(cert: &crate::cert::RelayCert) -> Result<Arc<rustls::ServerConfig>, TlsSetupError> {
+/// The QUIC server configuration for the relay's own certificate (ADR 0042): TLS 1.3 only, ALPN
+/// `h3`, zero QUIC streams (datagrams only), and bounded per-connection buffers.
+pub fn quic_server_config(
+    cert: &crate::cert::RelayCert,
+) -> Result<quinn::ServerConfig, TlsSetupError> {
+    let tls = cert_config(cert, vec![QUIC_ALPN.to_vec()])?;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+        .map_err(|e| TlsSetupError(e.to_string()))?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(Arc::new(nett_transport::quic::transport()));
+    config.max_incoming(MAX_UNAUTHENTICATED);
+    config.incoming_buffer_size(QUIC_INCOMING_BUFFER);
+    config.incoming_buffer_size_total(MAX_UNAUTHENTICATED as u64 * QUIC_INCOMING_BUFFER);
+    Ok(config)
+}
+
+fn cert_config(
+    cert: &crate::cert::RelayCert,
+    alpn: Vec<Vec<u8>>,
+) -> Result<rustls::ServerConfig, TlsSetupError> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TlsSetupError(e.to_string()))?
         .with_no_client_auth()
@@ -279,7 +472,8 @@ fn cert_config(cert: &crate::cert::RelayCert) -> Result<Arc<rustls::ServerConfig
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_der().to_vec())),
         )
         .map_err(|e| TlsSetupError(e.to_string()))?;
-    Ok(Arc::new(config))
+    config.alpn_protocols = alpn;
+    Ok(config)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -323,7 +517,7 @@ mod tests {
             };
             let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(serve(ingress, handoff, async {
+            let server = tokio::spawn(serve(Some(ingress), None, handoff, async {
                 drop(stopped.await);
             }));
             let check = TlsCheck::Fingerprint(cert.fingerprint());
@@ -378,7 +572,7 @@ mod tests {
     fn by_domain_the_member_names_the_relay_and_trusts_only_the_systems_cas() {
         use nett_transport::client::{ConnectError, connect, connector};
         let (cert, _dir) = entry();
-        let config = cert_config(&cert).expect("config");
+        let config = Arc::new(cert_config(&cert, Vec::new()).expect("config"));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -436,7 +630,7 @@ mod tests {
             };
             let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(serve(ingress, handoff, async {
+            let server = tokio::spawn(serve(Some(ingress), None, handoff, async {
                 drop(stopped.await);
             }));
             let tcp = TcpStream::connect(addr).await.expect("tcp");
@@ -601,7 +795,7 @@ mod tests {
             };
             let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(serve(ingress, handoff, async {
+            let server = tokio::spawn(serve(Some(ingress), None, handoff, async {
                 drop(stopped.await);
             }));
             // Connections that say nothing wait for their handshake; the entry counts each as it
@@ -741,6 +935,7 @@ mod tests {
                     }],
                     interface: None,
                     obfs: vec![],
+                    quic: vec![],
                 },
                 probes: std::net::UdpSocket::bind("127.0.0.1:0").expect("probes"),
                 asked: AtomicUsize::new(0),
@@ -780,6 +975,277 @@ mod tests {
         });
     }
 
+    /// End-to-end QUIC relay entry (ADR 0042): `nett-transport`'s QUIC client connects to
+    /// `nett-relay`'s QUIC entry with ALPN `h3` and pinned fingerprint, authenticates with a
+    /// relay probe, exchanges full 1312 B WireGuard-sized datagrams without MTU truncation,
+    /// announces close with an empty datagram on hand-off, and rejects a wrong fingerprint.
+    #[test]
+    fn quic_relay_carries_full_mtu_datagrams_and_announces_close() {
+        use nett_core::transport::{QuicTarget, RELAY_PROBE, RELAY_REPLY, TransportConfig};
+        let (cert, _dir) = entry();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
+            let server_cfg = quic_server_config(&cert).expect("quic server config");
+            let endpoint = quic_endpoint("127.0.0.1:0".parse().expect("addr"), server_cfg)
+                .expect("quic endpoint");
+            let server_addr = endpoint.local_addr().expect("server addr");
+            let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(serve(
+                None,
+                Some(QuicIngress { endpoint }),
+                handoff,
+                async {
+                    drop(stopped.await);
+                },
+            ));
+
+            let wireguard = UdpSocket::bind("127.0.0.1:0").await.expect("wireguard");
+            let prober = UdpSocket::bind("127.0.0.1:0").await.expect("prober");
+            let listen = std::net::UdpSocket::bind("127.0.0.1:0")
+                .and_then(|s| s.local_addr())
+                .expect("free port");
+            let mesh = Arc::new(ProbingMesh {
+                config: TransportConfig {
+                    wireguard_port: wireguard.local_addr().expect("addr").port(),
+                    targets: vec![],
+                    interface: None,
+                    obfs: vec![],
+                    quic: vec![QuicTarget {
+                        listen,
+                        connect: server_addr,
+                        fingerprint: cert.fingerprint(),
+                    }],
+                },
+                probes: std::net::UdpSocket::bind("127.0.0.1:0").expect("probes"),
+                asked: AtomicUsize::new(0),
+            });
+            let (stop_fwd, stopped_fwd) = tokio::sync::oneshot::channel::<()>();
+            let forwarding = tokio::spawn(nett_transport::forward::run(
+                mesh,
+                Arc::default(),
+                async move {
+                    drop(stopped_fwd.await);
+                },
+            ));
+
+            // Wait until the loopback port is opened and send an authenticating probe
+            let mut buf = [0u8; 2048];
+            let (len, from) = loop {
+                prober
+                    .send_to(&[RELAY_PROBE, 1, 2, 3], listen)
+                    .await
+                    .expect("probe");
+                if let Ok(Ok(got)) =
+                    tokio::time::timeout(Duration::from_millis(100), relay.recv_from(&mut buf))
+                        .await
+                {
+                    break got;
+                }
+            };
+            assert_eq!(&buf[..len], &[RELAY_PROBE, 1, 2, 3]);
+
+            // Relay reply routes back to prober
+            relay.send_to(&[RELAY_REPLY, 9], from).await.expect("reply");
+            let (len, _) = tokio::time::timeout(Duration::from_secs(2), prober.recv_from(&mut buf))
+                .await
+                .expect("reply in time")
+                .expect("recv");
+            assert_eq!(&buf[..len], &[RELAY_REPLY, 9]);
+
+            // Full 1312 B WireGuard data packet passes both ways without TooLarge truncation
+            let mut big = vec![4u8; 1312];
+            big[1] = 0x55;
+            wireguard.send_to(&big, listen).await.expect("send big");
+            let (len, pkt_from) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
+                    .await
+                    .expect("big in time")
+                    .expect("recv");
+            assert_eq!((len, pkt_from, buf[1]), (1312, from, 0x55));
+
+            relay.send_to(&buf[..len], from).await.expect("echo big");
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(2), wireguard.recv_from(&mut buf))
+                    .await
+                    .expect("echo in time")
+                    .expect("recv");
+            assert_eq!((len, buf[1]), (1312, 0x55));
+
+            // Wrong certificate fingerprint is rejected by pinned verifier
+            let bad_cfg = nett_transport::quic::client_config(
+                nett_core::transport::CertFingerprint([0xff; 32]),
+            )
+            .expect("bad cfg");
+            let bad_ep =
+                nett_transport::quic::client_endpoint(server_addr, None, bad_cfg).expect("bad ep");
+            let bad_connect = bad_ep
+                .connect(server_addr, &server_addr.ip().to_string())
+                .expect("connect");
+            let bad_res = tokio::time::timeout(Duration::from_secs(3), bad_connect)
+                .await
+                .expect("finished");
+            assert!(bad_res.is_err(), "wrong fingerprint must be rejected");
+
+            // Stopping the forwarder closes the client endpoint; server announces close on shutdown
+            drop(stop_fwd);
+            forwarding.await.expect("forwarding stopped");
+            stop.send(()).expect("entry running");
+            server.await.expect("task").expect("serve");
+        });
+    }
+
+    /// A connection request costs its sender one datagram from an address that need not be its own,
+    /// so it takes none of the places for connections not yet authenticated: TLS and QUIC share
+    /// them, and a member that needs either still gets in.
+    #[test]
+    fn requests_from_forged_addresses_take_no_places() {
+        let (cert, _dir) = entry();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
+            let endpoint = quic_endpoint(
+                "127.0.0.1:0".parse().expect("addr"),
+                quic_server_config(&cert).expect("config"),
+            )
+            .expect("endpoint");
+            let quic_addr = endpoint.local_addr().expect("addr");
+            let tls = TlsIngress {
+                listener: tls_listener("127.0.0.1:0".parse().expect("addr")).expect("listener"),
+                acceptor: Some(cert_acceptor(&cert).expect("acceptor")),
+            };
+            let tls_addr = tls.listener.local_addr().expect("addr");
+            let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
+            let server = tokio::spawn(serve(
+                Some(tls),
+                Some(QuicIngress { endpoint }),
+                handoff,
+                std::future::pending(),
+            ));
+
+            // The first datagram of a real connection, caught by a socket that answers nothing, and
+            // sent on from more addresses than there are places; nobody there reads the answers
+            let config = nett_transport::quic::client_config(cert.fingerprint()).expect("config");
+            let mut request = [0u8; 2048];
+            let mut forged = Vec::new();
+            for _ in 0..MAX_UNAUTHENTICATED + 8 {
+                let silent = UdpSocket::bind("127.0.0.1:0").await.expect("silent");
+                let client = nett_transport::quic::client_endpoint(quic_addr, None, config.clone())
+                    .expect("client");
+                let _connecting = client
+                    .connect(silent.local_addr().expect("addr"), "127.0.0.1")
+                    .expect("connect");
+                let (len, _) = silent.recv_from(&mut request).await.expect("request");
+                let from = UdpSocket::bind("127.0.0.1:0").await.expect("forged");
+                from.send_to(&request[..len], quic_addr)
+                    .await
+                    .expect("send");
+                forged.push(from);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let client =
+                nett_transport::quic::client_endpoint(quic_addr, None, config).expect("client");
+            let quic = client.connect(quic_addr, "127.0.0.1").expect("connect");
+            let quic = tokio::time::timeout(Duration::from_secs(5), quic).await;
+            assert!(
+                matches!(quic, Ok(Ok(_))),
+                "a member gets in over QUIC: {quic:?}"
+            );
+            let check = TlsCheck::Fingerprint(cert.fingerprint());
+            let connector = nett_transport::client::connector(&check).expect("connector");
+            let tls = tokio::time::timeout(
+                Duration::from_secs(5),
+                nett_transport::client::connect(tls_addr, &check, None, &connector),
+            )
+            .await;
+            assert!(matches!(tls, Ok(Ok(_))), "a member gets in over TLS");
+            server.abort();
+        });
+    }
+
+    /// nett-relay acknowledges a probe itself: the member hears the line work while the relay behind
+    /// it answers nothing, as while its daemon restarts, and hears nothing once the entry is gone.
+    #[test]
+    fn a_member_hears_the_line_while_the_relay_answers_nothing() {
+        use nett_transport::quic::heard;
+        let (cert, _dir) = entry();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay");
+            let endpoint = quic_endpoint(
+                "127.0.0.1:0".parse().expect("addr"),
+                quic_server_config(&cert).expect("config"),
+            )
+            .expect("endpoint");
+            let addr = endpoint.local_addr().expect("addr");
+            let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
+            let server = tokio::spawn(serve(
+                None,
+                Some(QuicIngress { endpoint }),
+                handoff,
+                std::future::pending(),
+            ));
+            // Packets to the entry go through this socket, which can stop passing them on
+            let line = UdpSocket::bind("127.0.0.1:0").await.expect("line");
+            let line_addr = line.local_addr().expect("addr");
+            let (cut, mut is_cut) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let (mut buf, mut member) = ([0u8; 2048], None);
+                loop {
+                    tokio::select! {
+                        got = line.recv_from(&mut buf) => {
+                            let Ok((len, from)) = got else { continue };
+                            let to = if from == addr { member } else { member = Some(from); Some(addr) };
+                            if let Some(to) = to {
+                                drop(line.send_to(&buf[..len], to).await);
+                            }
+                        }
+                        _ = &mut is_cut => break,
+                    }
+                }
+            });
+            let config = nett_transport::quic::client_config(cert.fingerprint()).expect("config");
+            let client = nett_transport::quic::client_endpoint(line_addr, None, config)
+                .expect("client");
+            let conn = client
+                .connect(line_addr, "127.0.0.1")
+                .expect("connect")
+                .await
+                .expect("connected");
+            full_size(&conn).await;
+            let pause = || tokio::time::sleep(Duration::from_millis(300));
+            pause().await;
+
+            let before = heard(&conn);
+            conn.send_datagram(Bytes::from_static(&[nett_core::transport::RELAY_PROBE, 1]))
+                .expect("sent");
+            let mut buf = [0u8; 64];
+            relay.recv_from(&mut buf).await.expect("the relay gets it");
+            pause().await;
+            assert!(heard(&conn) > before, "the line works");
+
+            cut.send(()).expect("line");
+            pause().await;
+            let before = heard(&conn);
+            conn.send_datagram(Bytes::from_static(&[nett_core::transport::RELAY_PROBE, 2]))
+                .expect("sent");
+            pause().await;
+            assert_eq!(heard(&conn), before, "nothing comes back");
+            server.abort();
+        });
+    }
+
     /// A burst longer than the queues at both ends crosses whole, each way, on a connection that
     /// takes it: each end lets the connection send what it queued before it queues more.
     #[test]
@@ -803,10 +1269,11 @@ mod tests {
             let connect = listener.local_addr().expect("addr");
             let handoff = Arc::new(AtomicU16::new(relay.local_addr().expect("addr").port()));
             let server = tokio::spawn(serve(
-                TlsIngress {
+                Some(TlsIngress {
                     listener,
                     acceptor: Some(cert_acceptor(&cert).expect("acceptor")),
-                },
+                }),
+                None,
                 handoff,
                 std::future::pending(),
             ));
@@ -823,6 +1290,7 @@ mod tests {
                     }],
                     interface: None,
                     obfs: vec![],
+                    quic: vec![],
                 },
                 probes: std::net::UdpSocket::bind("127.0.0.1:0").expect("probes"),
                 asked: AtomicUsize::new(0),

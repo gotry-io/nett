@@ -17,7 +17,10 @@ use nett_mesh::helper::{FETCH_INTERVAL, HelperSource, RelayAssignment, TlsEntry,
 use tokio::sync::mpsc;
 
 use crate::cert::{CertError, RelayCert};
-use crate::entry::{TlsIngress, TlsSetupError, cert_acceptor, tls_listener};
+use crate::entry::{
+    QuicIngress, TlsIngress, TlsSetupError, cert_acceptor, quic_endpoint, quic_server_config,
+    tls_listener,
+};
 use crate::relay::{AssignedMember, AssignmentError, Relay};
 use crate::server::{ASSIGNMENT_QUEUE, Assignment, ObfsIngress, serve};
 
@@ -184,13 +187,12 @@ async fn open(
             port,
             source,
         })?;
-    let handoff = match assignment.tls_port {
-        Some(_) => {
-            let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            nett_mesh::sockbuf::enlarge_receive_buffer(&socket);
-            Some(socket)
-        }
-        None => None,
+    let handoff = if assignment.tls_port.is_some() || assignment.quic_port.is_some() {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        nett_mesh::sockbuf::enlarge_receive_buffer(&socket);
+        Some(socket)
+    } else {
+        None
     };
     let obfs = match &assignment.obfs {
         Some(doc) => {
@@ -203,6 +205,7 @@ async fn open(
     tracing::info!(
         udp = port,
         tls = ?assignment.tls_port,
+        quic = ?assignment.quic_port,
         obfs = ?assignment.obfs.as_ref().map(|o| o.port),
         members = first.members.len(),
         links = first.connections.len(),
@@ -234,10 +237,17 @@ async fn follow(
         if next == current {
             continue;
         }
-        if (next.port, next.tls_port) != (current.port, current.tls_port)
+        if (next.port, next.tls_port, next.quic_port)
+            != (current.port, current.tls_port, current.quic_port)
             || next.obfs != current.obfs
         {
-            tracing::info!(udp = next.port, tls = ?next.tls_port, obfs = ?next.obfs.as_ref().map(|o| o.port), "relay ports changed; opening the new ones");
+            tracing::info!(
+                udp = next.port,
+                tls = ?next.tls_port,
+                quic = ?next.quic_port,
+                obfs = ?next.obfs.as_ref().map(|o| o.port),
+                "relay ports changed; opening the new ones"
+            );
             let _ = reopen.try_send(());
             return;
         }
@@ -291,37 +301,56 @@ pub async fn run_entry(
             () = tokio::time::sleep(FETCH_INTERVAL) => {}
         }
     };
-    let ingress = match entry.proxied {
-        Some(addr) => TlsIngress {
-            listener: tls_listener(addr)
-                .map_err(|source| ServiceError::Proxied { addr, source })?,
-            acceptor: None,
-        },
-        None => TlsIngress {
-            listener: tls_listener(SocketAddr::new(
-                Ipv6Addr::UNSPECIFIED.into(),
-                entry.tls_port,
-            ))
-            .map_err(|source| ServiceError::Bind {
-                what: "the TLS",
-                port: entry.tls_port,
-                source,
-            })?,
-            acceptor: Some(cert_acceptor(&cert)?),
-        },
+    let tls = if entry.tls_port == 0 {
+        None
+    } else {
+        Some(match entry.proxied {
+            Some(addr) => TlsIngress {
+                listener: tls_listener(addr)
+                    .map_err(|source| ServiceError::Proxied { addr, source })?,
+                acceptor: None,
+            },
+            None => TlsIngress {
+                listener: tls_listener(SocketAddr::new(
+                    Ipv6Addr::UNSPECIFIED.into(),
+                    entry.tls_port,
+                ))
+                .map_err(|source| ServiceError::Bind {
+                    what: "the TLS",
+                    port: entry.tls_port,
+                    source,
+                })?,
+                acceptor: Some(cert_acceptor(&cert)?),
+            },
+        })
+    };
+    let quic = match entry.quic_port {
+        Some(port) => {
+            let config = quic_server_config(&cert)?;
+            let endpoint =
+                quic_endpoint(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port), config)
+                    .map_err(|source| ServiceError::Bind {
+                        what: "the QUIC",
+                        port,
+                        source,
+                    })?;
+            Some(QuicIngress { endpoint })
+        }
+        None => None,
     };
     tracing::info!(
         tls = entry.tls_port,
+        quic = ?entry.quic_port,
         proxied = ?entry.proxied,
         handoff = entry.handoff_port,
-        "relay TLS entry started"
+        "relay entry started"
     );
     let handoff = Arc::new(AtomicU16::new(entry.handoff_port));
     let (changed_tx, mut changed) = mpsc::channel::<()>(1);
     let watcher = tokio::spawn(watch(
         helpers,
         fingerprint,
-        (entry.tls_port, entry.proxied),
+        (entry.tls_port, entry.proxied, entry.quic_port),
         handoff.clone(),
         changed_tx,
     ));
@@ -332,7 +361,7 @@ pub async fn run_entry(
             Some(()) = changed.recv() => ended = Ended::PortsChanged,
         }
     };
-    let served = crate::entry::serve(ingress, handoff, stop).await;
+    let served = crate::entry::serve(tls, quic, handoff, stop).await;
     watcher.abort();
     served?;
     Ok(ended)
@@ -340,11 +369,11 @@ pub async fn run_entry(
 
 /// Asks the daemon again every 5 seconds, which also keeps the fingerprint reported, and follows its
 /// hand-off port, which changes when the daemon restarts; a change of where nett-relay listens, or
-/// the end of the TLS entry, ends nett-relay.
+/// the end of the TLS/QUIC entry, ends nett-relay.
 async fn watch(
     helpers: PathBuf,
     fingerprint: CertFingerprint,
-    listen: (u16, Option<SocketAddr>),
+    listen: (u16, Option<SocketAddr>, Option<u16>),
     handoff: Arc<AtomicU16>,
     changed: mpsc::Sender<()>,
 ) {
@@ -353,7 +382,7 @@ async fn watch(
     loop {
         tick.tick().await;
         match fetch_answer(&helpers, fingerprint).await {
-            Some(Some(next)) if (next.tls_port, next.proxied) == listen => {
+            Some(Some(next)) if (next.tls_port, next.proxied, next.quic_port) == listen => {
                 if handoff.swap(next.handoff_port, Ordering::AcqRel) != next.handoff_port {
                     tracing::info!(
                         handoff = next.handoff_port,
@@ -364,7 +393,7 @@ async fn watch(
             // The daemon is unreachable or busy, or restarting: keep serving what it gave
             None => {}
             Some(_) => {
-                tracing::info!("the relay's TLS entry changed; restarting");
+                tracing::info!("the relay's entry ports changed; restarting");
                 let _ = changed.try_send(());
                 return;
             }

@@ -966,6 +966,7 @@ fn relay_site(dir: &Path) -> (SiteDir, State) {
         }),
         proxy: None,
         obfs_port: None,
+        quic_port: None,
     };
     state
         .set_relay(&name("r2"), Some(role(Some(443))), key, PADDING)
@@ -1024,6 +1025,9 @@ fn connections_go_through_every_relay_udp_first() {
                 }
                 Candidate::RelayTls { relay, address, .. } => {
                     format!("tls {} {address}", state.name_of(relay).expect("name"))
+                }
+                Candidate::RelayQuic { relay, address, .. } => {
+                    format!("quic {} {address}", state.name_of(relay).expect("name"))
                 }
                 Candidate::RelayObfs { relay, address, .. } => {
                     format!("obfs {} {address}", state.name_of(relay).expect("name"))
@@ -1139,6 +1143,7 @@ fn a_relay_behind_a_proxy_is_checked_by_its_domain() {
             listen: listen.map(|l| l.parse().expect("address")),
         }),
         obfs_port: None,
+        quic_port: None,
     };
     let key = state.relay_key.expect("relay key");
     let set = |state: &mut State, role| state.set_relay(&name("r1"), Some(role), key, PADDING);
@@ -1257,6 +1262,7 @@ fn through(state: &State, candidates: &[Candidate]) -> Vec<String> {
                     relay, endpoint, ..
                 } => ("udp", relay, endpoint),
                 Candidate::RelayObfs { relay, address, .. } => ("obfs", relay, address),
+                Candidate::RelayQuic { relay, address, .. } => ("quic", relay, address),
                 Candidate::RelayTls { relay, address, .. } => ("tls", relay, address),
                 _ => return None,
             };
@@ -1485,6 +1491,7 @@ fn ports_among_the_loopback_ports_stay_valid() {
         fingerprint: None,
         proxy: None,
         obfs_port: Some(41851),
+        quic_port: None,
     };
     state
         .set_relay(
@@ -1506,52 +1513,81 @@ fn ports_among_the_loopback_ports_stay_valid() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// When UDP and obfuscated paths fill a connection's candidates, a TLS path still stays among them:
-/// TLS is what passes where all UDP is dropped.
+/// When UDP and obfuscated paths fill a connection's candidates, QUIC and TLS paths still stay
+/// among them: QUIC passes where non-443 UDP is dropped, and TLS passes where all UDP is dropped.
 #[test]
 fn the_candidate_limit_keeps_a_tls_path() {
     let (_dir_tmp, dir) = temp_dir("relay-obfs-limit");
     let (site, mut state) = relay_site(&dir);
-    state
-        .add(
-            name("r3"),
-            MachineOptions {
-                public: true,
-                ipv4: Some("198.51.100.3".parse().expect("ip")),
-                keys: Some(keys(6)),
-                ..MachineOptions::default()
-            },
-            new_node_id().expect("id"),
-        )
-        .expect("add r3");
-    let role = crate::state::RelayRole {
-        port: 41822,
-        tls_port: None,
-        fingerprint: None,
-        proxy: None,
-        obfs_port: Some(30003),
+    for (n, ip, k, obfs) in [
+        ("r3", "198.51.100.3", 6u8, 30003u16),
+        ("r4", "198.51.100.4", 7u8, 30004u16),
+    ] {
+        state
+            .add(
+                name(n),
+                MachineOptions {
+                    public: true,
+                    ipv4: Some(ip.parse().expect("ip")),
+                    keys: Some(keys(k)),
+                    ..MachineOptions::default()
+                },
+                new_node_id().expect("id"),
+            )
+            .expect("add relay");
+        let role = crate::state::RelayRole {
+            port: 41822,
+            tls_port: None,
+            fingerprint: None,
+            proxy: None,
+            obfs_port: Some(obfs),
+            quic_port: None,
+        };
+        state
+            .set_relay(
+                &name(n),
+                Some(role),
+                crate::state::RelayKey([0; 32]),
+                PADDING,
+            )
+            .expect("relay");
+    }
+    offer_obfs(&mut state, "r1", 30001);
+    offer_obfs(&mut state, "r2", 30002);
+    // Give r2 QUIC as well so both QUIC and TLS would fall past the 8-candidate limit (1 punch +
+    // 4 obfs + 4 udp) unless kept.
+    let r2_role = crate::state::RelayRole {
+        quic_port: Some(443),
+        ..state
+            .machine(&name("r2"))
+            .expect("r2")
+            .relay
+            .clone()
+            .expect("relay")
     };
     state
         .set_relay(
-            &name("r3"),
-            Some(role),
+            &name("r2"),
+            Some(r2_role),
             crate::state::RelayKey([0; 32]),
             PADDING,
         )
-        .expect("r3 relays");
-    offer_obfs(&mut state, "r1", 30001);
-    offer_obfs(&mut state, "r2", 30002);
+        .expect("r2 quic");
     signed(&site, &mut state);
     let mac = desired(&state, &name("mac")).expect("ok").expect("signed");
     let paths = through(&state, path(&mac, &state, "nas"));
-    assert_eq!(paths.len(), 5, "{paths:?}");
+    assert_eq!(paths.len(), 7, "{paths:?}");
+    assert!(
+        paths.iter().any(|p| p.starts_with("quic ")),
+        "a QUIC path stays: {paths:?}"
+    );
     assert!(
         paths.iter().any(|p| p.starts_with("tls ")),
         "a TLS path stays: {paths:?}"
     );
     assert_eq!(
         paths.iter().filter(|p| p.starts_with("obfs ")).count(),
-        3,
+        4,
         "{paths:?}"
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -1624,6 +1660,7 @@ fn the_deciding_end_reaches_a_relay_machine_through_its_own_relay() {
         ),
         proxy: None,
         obfs_port: None,
+        quic_port: None,
     };
     let key = state.relay_key.expect("relay key");
     state
@@ -1664,6 +1701,7 @@ fn relays_need_a_public_machine_and_their_own_port() {
         fingerprint: None,
         proxy: None,
         obfs_port: None,
+        quic_port: None,
     };
     let key = crate::state::RelayKey([1; 32]);
     assert!(
@@ -1731,6 +1769,7 @@ fn relay_changes_are_listed_with_the_paths_they_change() {
             ),
             proxy: None,
             obfs_port: Some(30000),
+            quic_port: None,
         }),
         crate::state::RelayKey([2; 32]),
         PADDING,
@@ -1903,6 +1942,7 @@ fn lan_paths_leave_the_relays_their_room() {
                 ),
                 proxy: None,
                 obfs_port: None,
+                quic_port: None,
             }),
             crate::state::RelayKey([2; 32]),
             PADDING,
@@ -1956,6 +1996,7 @@ fn run_relay(state: &mut State, n: &str) {
                 fingerprint: None,
                 proxy: None,
                 obfs_port: None,
+                quic_port: None,
             }),
             crate::state::RelayKey([7; 32]),
             PADDING,
@@ -2602,6 +2643,7 @@ fn served_ports_are_signed_listed_with_who_reaches_them_and_bounded() {
                 fingerprint: None,
                 proxy: None,
                 obfs_port: None,
+                quic_port: None,
             }),
             crate::state::RelayKey([7; 32]),
             PADDING,

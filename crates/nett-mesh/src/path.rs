@@ -190,10 +190,12 @@ const OBFS_PREFERENCE_MS: f64 = 5.0;
 const BLOCK_SILENCE: Duration = Duration::from_secs(5 * 60);
 /// ...or once it fails again this soon after it was left; past this the suspicion lapses.
 const BLOCK_WINDOW: Duration = Duration::from_secs(60 * 60);
+const QUIC_PENALTY_MS: f64 = 15.0;
 const TLS_PENALTY_MS: f64 = 20.0;
 
 /// Path types, from best to worst (section 8.2): obfuscated UDP to the peer's own obfuscated port
-/// before the plain direct path, and through a relay obfuscated UDP before UDP before TLS.
+/// before the plain direct path, and through a relay obfuscated UDP before UDP before QUIC before
+/// TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathKind {
@@ -204,6 +206,8 @@ pub enum PathKind {
     /// Obfuscated UDP via a relay (design/obfuscation.md section 5).
     RelayObfs,
     Relay,
+    /// QUIC datagram transport via a relay (ADR 0042).
+    RelayQuic,
     /// TLS transport via a relay (design/mesh.md section 5.3).
     RelayTls,
 }
@@ -212,7 +216,7 @@ impl PathKind {
     pub fn via_relay(self) -> bool {
         matches!(
             self,
-            PathKind::Relay | PathKind::RelayObfs | PathKind::RelayTls
+            PathKind::Relay | PathKind::RelayObfs | PathKind::RelayQuic | PathKind::RelayTls
         )
     }
 
@@ -221,6 +225,7 @@ impl PathKind {
         match self {
             PathKind::Lan | PathKind::Direct | PathKind::Relay => PathTransport::Udp,
             PathKind::DirectObfs | PathKind::RelayObfs => PathTransport::Obfs,
+            PathKind::RelayQuic => PathTransport::Quic,
             PathKind::RelayTls => PathTransport::Tls,
         }
     }
@@ -335,6 +340,7 @@ impl PathStats {
             PathKind::Lan | PathKind::DirectObfs | PathKind::Direct => 0.0,
             PathKind::RelayObfs => RELAY_PENALTY_MS - OBFS_PREFERENCE_MS,
             PathKind::Relay => RELAY_PENALTY_MS,
+            PathKind::RelayQuic => RELAY_PENALTY_MS + QUIC_PENALTY_MS,
             PathKind::RelayTls => RELAY_PENALTY_MS + TLS_PENALTY_MS,
         };
         self.rtt_ms.map(|rtt| rtt + self.jitter_ms + type_penalty)

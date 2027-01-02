@@ -95,7 +95,7 @@ jobs:
           # The resource budget applies to release builds: release, statically linked musl (hard
           # rule 14, architecture.md section 13.1)
           - name: 21-resources
-            run: resources --duration 600 --topology crates/nett-lab/topologies/fallback.toml
+            run: resources --duration 600 --topology crates/nett-lab/topologies/quic-fallback.toml
             musl: true
     name: ${{ matrix.name }}
     env:

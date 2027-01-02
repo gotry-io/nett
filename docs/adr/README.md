@@ -47,6 +47,7 @@ One record per decision with a long-term architectural impact: context, decision
 | [0039](0039-post-quantum-key-exchange.md) | Post-quantum key exchange | Accepted |
 | [0040](0040-post-quantum-signatures.md) | Post-quantum signatures, identities and Hub backups | Accepted |
 | [0041](0041-linux-segmentation-offloads.md) | Linux segmentation offloads for the userspace data plane and relay | Accepted |
+| [0042](0042-quic-relay-transport.md) | QUIC relay transport over UDP 443 | Accepted |
 
 Template:
 

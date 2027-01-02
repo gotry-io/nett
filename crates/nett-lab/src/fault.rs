@@ -157,6 +157,47 @@ pub fn block_udp_upstream(underlay: &Underlay, name: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Blocks all of a node's UDP upstream of it except UDP to/from `allow_port` (e.g. port 443 for
+/// HTTP/3 / QUIC relay testing, ADR 0042). Lifted by [`unblock_udp_upstream`].
+pub fn block_udp_except_port_upstream(
+    underlay: &Underlay,
+    name: &str,
+    allow_port: u16,
+) -> anyhow::Result<()> {
+    let (ns, port) = underlay
+        .switch_port(name)
+        .with_context(|| format!("no link for `{name}`"))?;
+    let rules = if ns == crate::net::INET_NETNS {
+        format!(
+            "table bridge {FAULT_TABLE} {{\n\
+             chain drop_udp {{\n\
+             type filter hook forward priority 0;\n\
+             iifname \"{port}\" udp dport != {allow_port} drop\n\
+             oifname \"{port}\" udp sport != {allow_port} drop\n\
+             }}\n\
+             }}\n"
+        )
+    } else {
+        let ip = underlay.node(name).context("planned node")?.ipv4;
+        format!(
+            "table inet {FAULT_TABLE} {{\n\
+             chain drop_udp {{\n\
+             type filter hook forward priority 0;\n\
+             ip saddr {ip} udp dport != {allow_port} drop\n\
+             ip daddr {ip} udp sport != {allow_port} drop\n\
+             }}\n\
+             }}\n"
+        )
+    };
+    run_with_input(
+        "ip",
+        ["netns", "exec", &ns, "nft", "-f", "-"],
+        Some(rules.as_bytes()),
+        COMMAND_TIMEOUT,
+    )?;
+    Ok(())
+}
+
 /// A censor upstream of a node behind a NAT router that identifies WireGuard (design/prototype.md
 /// scenario 32): once the node sends a UDP packet that starts like a WireGuard message (type 1-4 and
 /// three zero bytes), everything the node sends to that address and port is dropped for an hour, as

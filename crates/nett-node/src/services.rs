@@ -32,7 +32,10 @@ pub struct Wants {
 impl Wants {
     pub fn of(doc: &DesiredMeshDoc) -> Self {
         Self {
-            relay_tls: doc.relay.as_ref().is_some_and(|r| r.tls_port.is_some()),
+            relay_tls: doc
+                .relay
+                .as_ref()
+                .is_some_and(|r| r.tls_port.is_some() || r.quic_port.is_some()),
         }
     }
 }
@@ -95,7 +98,7 @@ mod systemd {
         if !optional.contains(&RELAY) {
             if wants.relay_tls {
                 problems.push(
-                    "this machine's relay serves TLS, whose entry nett does not run on Synology DSM; give the relay --no-tls"
+                    "this machine's relay serves TLS or QUIC, whose entry nett does not run on Synology DSM; give the relay --no-tls --no-quic"
                         .to_owned(),
                 );
             }
@@ -255,6 +258,7 @@ mod tests {
             fingerprint,
             proxy: None,
             obfs_port: None,
+            quic_port: None,
         };
         state
             .set_relay(
@@ -279,6 +283,24 @@ mod tests {
                         domain: "relay.example.com".parse().expect("domain"),
                         listen: None,
                     }),
+                    ..role(None)
+                }),
+                RelayKey([9; 32]),
+                nett_mesh::config::ObfsPadding { min: 16, max: 200 },
+            )
+            .expect("relay");
+        sign(&mut state);
+        assert_eq!(
+            Wants::of(&desired(&state, "vps")),
+            Wants { relay_tls: true }
+        );
+        // A relay over QUIC only still needs nett-relay
+        state
+            .set_relay(
+                &name("vps"),
+                Some(RelayRole {
+                    tls_port: None,
+                    quic_port: Some(443),
                     ..role(None)
                 }),
                 RelayKey([9; 32]),

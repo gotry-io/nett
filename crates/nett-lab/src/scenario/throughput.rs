@@ -32,6 +32,7 @@ pub fn throughput(
     out: &Path,
     seconds: u64,
     rate_mbit: Option<u32>,
+    loss_percent: Option<f32>,
 ) -> anyhow::Result<Report> {
     let topo = Topology::load(topology)?;
     let underlay = Underlay::plan(&topo)?;
@@ -61,15 +62,23 @@ pub fn throughput(
     std::thread::sleep(Duration::from_millis(500));
     let plane = if a.userspace { "userspace" } else { "kernel" };
     report.record("data plane", plane.to_owned());
-    if let Some(mbit) = rate_mbit {
+    if rate_mbit.is_some() || loss_percent.is_some() {
         let netem = crate::fault::Netem {
-            rate_kbit: Some(mbit.saturating_mul(1000)),
+            rate_kbit: rate_mbit.map(|m| m.saturating_mul(1000)),
+            loss_percent,
             ..crate::fault::Netem::default()
         };
         crate::fault::set_link(&lab.underlay, &a.name, &netem)?;
+        let mut desc = Vec::new();
+        if let Some(mbit) = rate_mbit {
+            desc.push(format!("{mbit} Mbit/s"));
+        }
+        if let Some(loss) = loss_percent {
+            desc.push(format!("{loss}% loss"));
+        }
         report.record(
             "link",
-            format!("{mbit} Mbit/s each way on {}'s link", a.name),
+            format!("{} each way on {}'s link", desc.join(", "), a.name),
         );
     }
     for (path, target) in [

@@ -36,6 +36,8 @@ pub const DEFAULT_LISTEN_PORT: u16 = 41820;
 pub const DEFAULT_RELAY_PORT: u16 = 41822;
 /// Default TCP port of a relay's TLS transport.
 pub const DEFAULT_RELAY_TLS_PORT: u16 = 443;
+/// Default UDP port of a relay's QUIC transport (ADR 0042).
+pub const DEFAULT_RELAY_QUIC_PORT: u16 = 443;
 /// Default TCP port nett-relay listens on for a reverse proxy in front of it, on the machine's mesh
 /// IPv4 address (design/mesh.md section 5.3).
 pub const DEFAULT_RELAY_PROXIED_PORT: u16 = 41823;
@@ -174,6 +176,9 @@ pub struct RelayRole {
     /// does not offer it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_port: Option<u16>,
+    /// UDP port of the QUIC transport (ADR 0042); absent when the relay does not offer QUIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
 }
 
 /// A relay behind the machine's reverse proxy (design/mesh.md section 5.3).
@@ -268,13 +273,31 @@ impl Machine {
             && Some(port) != self.obfs_port
     }
 
+    /// `port` can carry its relay's QUIC transport (ADR 0042): it is none of the relay port, the
+    /// WireGuard port, the obfuscated ports, and the ports nett itself uses on the host.
+    pub fn relay_quic_port_free(
+        &self,
+        default: u16,
+        relay_port: u16,
+        relay_obfs_port: Option<u16>,
+        port: u16,
+    ) -> bool {
+        port != 0
+            && port != relay_port
+            && Some(port) != relay_obfs_port
+            && !is_reserved_port(port)
+            && Some(port) != self.listen_port(default)
+            && Some(port) != self.obfs_port
+    }
+
     /// `port` can be the machine's own obfuscated port: it is none of the WireGuard port, the relay's
     /// ports and the ports nett itself uses on the host.
     pub fn obfs_port_free(&self, default: u16, port: u16) -> bool {
-        let mut relay = self
-            .relay
-            .iter()
-            .flat_map(|r| std::iter::once(r.port).chain(r.obfs_port));
+        let mut relay = self.relay.iter().flat_map(|r| {
+            std::iter::once(r.port)
+                .chain(r.obfs_port)
+                .chain(r.quic_port)
+        });
         port != 0
             && !is_reserved_port(port)
             && Some(port) != self.listen_port(default)
@@ -302,6 +325,14 @@ impl Machine {
                 .or(self.learned.relay_fingerprint)
                 .map(TlsCheck::Fingerprint),
         }
+    }
+
+    /// Certificate fingerprint members verify the relay's QUIC entry against (ADR 0042): QUIC is
+    /// always served directly by nett-relay, using the given fingerprint or the one learned by the
+    /// Hub.
+    pub fn relay_quic_fingerprint(&self) -> Option<CertFingerprint> {
+        let relay = self.relay.as_ref()?;
+        relay.fingerprint.or(self.learned.relay_fingerprint)
     }
 
     /// Where nett-relay listens for the reverse proxy in front of it, when there is one.
@@ -742,7 +773,7 @@ impl State {
                              it; give it a TLS port instead of --no-tls"
                         )));
                     }
-                    if relay.fingerprint.is_some() {
+                    if relay.fingerprint.is_some() && relay.quic_port.is_none() {
                         return Err(SiteError::invalid(format!(
                             "machine `{name}`: a relay behind a reverse proxy is checked by its \
                              domain, so it takes no fingerprint"
@@ -776,6 +807,15 @@ impl State {
                                 .to_owned(),
                         ));
                     }
+                }
+                if let Some(quic) = relay.quic_port
+                    && !m.relay_quic_port_free(self.listen_port, relay.port, relay.obfs_port, quic)
+                {
+                    return Err(SiteError::invalid(format!(
+                        "machine `{name}`: the relay's QUIC port {quic} is 0, the relay port, \
+                         the WireGuard port, an obfuscated port, or one nett itself uses on the \
+                         host; pick another with --quic-port"
+                    )));
                 }
                 if self.relay_key.is_none() {
                     return Err(SiteError::invalid(

@@ -191,15 +191,21 @@ pub(crate) fn overview(doc: &StatusDoc, now: Timestamp) -> String {
             (Some(tls), None) => parts.push(format!("TLS {tls}")),
             (None, _) => {}
         }
+        if let Some(quic) = relay.quic_port {
+            parts.push(format!("QUIC {quic}"));
+        }
         parts.push(format!("{} members, {} links", relay.members, relay.links));
-        // Only a relay that serves TLS has nett-relay in front of it (ADR 0032)
-        if relay.tls_port.is_some() {
+        // Only a relay that serves TLS or QUIC has nett-relay in front of it (ADR 0032, ADR 0042)
+        if relay.tls_port.is_some() || relay.quic_port.is_some() {
             parts.push(match relay.fetched_at {
                 Some(at) => format!("nett-relay asked for its ports {}", ago(at, now)),
                 None => "nett-relay has not asked for its ports".to_owned(),
             });
-            // Behind a proxy the members check the proxy's certificate, not nett-relay's own
-            if let Some(f) = relay.fingerprint.filter(|_| relay.proxied.is_none()) {
+            // Behind a proxy without QUIC, members check the proxy's certificate, not nett-relay's own
+            if let Some(f) = relay
+                .fingerprint
+                .filter(|_| relay.proxied.is_none() || relay.quic_port.is_some())
+            {
                 parts.push(format!("certificate {f}"));
             }
         }
@@ -493,6 +499,7 @@ fn kind_label(kind: PathKindDoc, relay: Option<&NodeRef>, punched: bool) -> Stri
         PathKindDoc::DirectObfs => "direct (obfs)".to_owned(),
         PathKindDoc::Relay => with_node("relay", relay),
         PathKindDoc::RelayObfs => format!("{} (obfs)", with_node("relay", relay)),
+        PathKindDoc::RelayQuic => format!("{} (quic)", with_node("relay", relay)),
         PathKindDoc::RelayTls => format!("{} (tls)", with_node("relay", relay)),
         PathKindDoc::Other => "-".to_owned(),
     }

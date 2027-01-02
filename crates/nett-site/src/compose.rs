@@ -21,7 +21,7 @@ use crate::SiteError;
 use crate::state::{Device, Machine, RelayKey, RelayRole, Selector, State};
 
 /// Most candidate paths of one connection besides its LAN direct paths (design/mesh.md section 6).
-pub const MAX_CANDIDATES: usize = 6;
+pub const MAX_CANDIDATES: usize = 8;
 
 /// A pair of machines that need a connection, sorted by node ID.
 pub type Pair = (NodeId, NodeId);
@@ -138,6 +138,17 @@ pub fn candidates(state: &State, me: &Machine, peer: &Machine) -> Vec<Candidate>
                 padding,
                 token,
             },
+            RelayVia::Quic => {
+                let Some(fingerprint) = path.relay.relay_quic_fingerprint() else {
+                    continue;
+                };
+                Candidate::RelayQuic {
+                    relay,
+                    address,
+                    fingerprint,
+                    token,
+                }
+            }
             RelayVia::Tls => Candidate::RelayTls {
                 relay,
                 address,
@@ -166,11 +177,13 @@ pub struct RelayPath<'a> {
 }
 
 /// How a relay path reaches the relay: its UDP relay port, its obfuscated port with the site's
-/// padding range, or TLS, where the relay's machine says how its certificate is checked.
+/// padding range, QUIC over UDP (ADR 0042), or TLS, where the relay's machine says how its
+/// certificate is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayVia {
     Udp,
     Obfs(nett_mesh::config::ObfsPadding),
+    Quic,
     Tls,
 }
 
@@ -186,6 +199,7 @@ impl RelayVia {
         match self {
             RelayVia::Udp => PathTransport::Udp,
             RelayVia::Obfs(_) => PathTransport::Obfs,
+            RelayVia::Quic => PathTransport::Quic,
             RelayVia::Tls => PathTransport::Tls,
         }
     }
@@ -239,6 +253,7 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
                 [
                     obfs_path(state, r, ip, role),
                     udp_path(r, ip, role),
+                    quic_path(r, ip, role),
                     tls_path(r, ip, role),
                 ]
             })
@@ -252,23 +267,41 @@ pub fn relay_paths<'a>(state: &'a State, a: &Machine, b: &Machine) -> Vec<RelayP
     let obfs = relays
         .iter()
         .filter_map(|(r, ip, role)| obfs_path(state, r, *ip, role));
+    let quic = relays
+        .iter()
+        .filter_map(|(r, ip, role)| quic_path(r, *ip, role));
     let tls = relays
         .iter()
         .filter_map(|(r, ip, role)| tls_path(r, *ip, role));
-    let mut all: Vec<RelayPath> = own.chain(obfs).chain(udp).chain(tls).collect();
+    let mut all: Vec<RelayPath> = own.chain(obfs).chain(udp).chain(quic).chain(tls).collect();
     if let Some(choice) = state.path_choice(&pair(&a.node_id, &b.node_id)) {
         let chosen = Chosen::of(choice);
         all.sort_by_key(|p| !p.chosen(&chosen));
     }
+    let is_quic = |p: &RelayPath| matches!(p.via, RelayVia::Quic);
     let is_tls = |p: &RelayPath| matches!(p.via, RelayVia::Tls);
     let mut chosen: Vec<RelayPath> = all.iter().take(room).copied().collect();
-    // TLS is what still passes where all UDP is dropped, so the limit does not cut every TLS path
+    // QUIC stays when any relay offers it (passes where non-443 UDP is dropped), and TLS stays
+    // because it still passes where all UDP is dropped; keep TLS second so room == 1 keeps TLS.
+    if room > 0
+        && !chosen.iter().any(is_quic)
+        && let Some(quic) = all.iter().find(|p| is_quic(p))
+        && let Some(i) = chosen.iter().rposition(|p| !is_tls(p))
+    {
+        chosen.remove(i);
+        chosen.push(*quic);
+    }
     if room > 0
         && !chosen.iter().any(is_tls)
         && let Some(tls) = all.iter().find(|p| is_tls(p))
     {
-        chosen.pop();
-        chosen.push(*tls);
+        if let Some(i) = chosen.iter().rposition(|p| !is_quic(p)) {
+            chosen.remove(i);
+            chosen.push(*tls);
+        } else if !chosen.is_empty() {
+            chosen.pop();
+            chosen.push(*tls);
+        }
     }
     chosen
 }
@@ -293,6 +326,18 @@ fn obfs_path<'a>(
         ip,
         port: role.obfs_port?,
         via: RelayVia::Obfs(state.obfs_padding?),
+    })
+}
+
+/// A QUIC path once members know the relay's certificate fingerprint: with a Hub, once the Hub
+/// learned it (ADR 0042).
+fn quic_path<'a>(r: &'a Machine, ip: IpAddr, role: &RelayRole) -> Option<RelayPath<'a>> {
+    r.relay_quic_fingerprint()?;
+    Some(RelayPath {
+        relay: r,
+        ip,
+        port: role.quic_port?,
+        via: RelayVia::Quic,
     })
 }
 
@@ -425,6 +470,7 @@ fn relay_doc(state: &State, me: &Machine) -> Option<RelayDoc> {
         port: role.port,
         tls_port: role.tls_port,
         proxied: me.relay_proxied(),
+        quic_port: role.quic_port,
         members,
         links,
         devices,

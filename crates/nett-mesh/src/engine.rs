@@ -674,6 +674,7 @@ impl<D: DataPlane> Engine<D> {
             .tls_targets()
             .iter()
             .map(|t| (t.listen, t.connect))
+            .chain(desired.quic_targets().iter().map(|t| (t.listen, t.connect)))
             .chain(desired.obfs_targets().iter().map(|t| (t.listen, t.connect)))
             .collect();
         let relay = |id: &NodeId| KeyId::of(id.as_str().as_bytes());
@@ -789,6 +790,7 @@ impl<D: DataPlane> Engine<D> {
             &desired.paths,
             Loopbacks {
                 tls: desired.tls_endpoints(),
+                quic: desired.quic_endpoints(),
                 obfs: desired.obfs_endpoints(),
                 peer_obfs: (!inline).then(|| desired.peer_obfs_endpoints()),
             },
@@ -808,6 +810,7 @@ impl<D: DataPlane> Engine<D> {
         self.tls_endpoints = desired
             .tls_endpoints()
             .values()
+            .chain(desired.quic_endpoints().values())
             .chain(desired.obfs_endpoints().values())
             .chain(peer_obfs)
             .copied()
@@ -1134,6 +1137,7 @@ impl<D: DataPlane> Engine<D> {
                     .targets
                     .iter()
                     .map(|t| t.listen)
+                    .chain(config.quic.iter().map(|t| t.listen))
                     .chain(config.obfs.iter().map(|t| t.listen))
                     .collect();
                 ports.prepare(&listen);
@@ -1169,6 +1173,7 @@ impl<D: DataPlane> Engine<D> {
             RelayAssignment {
                 port: doc.port,
                 tls_port: doc.tls_port,
+                quic_port: doc.quic_port,
                 proxied: doc.proxied,
                 members: doc
                     .members
@@ -1224,9 +1229,13 @@ impl<D: DataPlane> Engine<D> {
         now: Instant,
     ) -> Option<crate::helper::EntryListen> {
         let relay = self.relay.as_ref()?;
+        if relay.tls_port.is_none() && relay.quic_port.is_none() {
+            return None;
+        }
         let listen = crate::helper::EntryListen {
-            tls_port: relay.tls_port?,
+            tls_port: relay.tls_port,
             proxied: relay.proxied,
+            quic_port: relay.quic_port,
         };
         self.relay_fetched = Some((fingerprint, now));
         Some(listen)
@@ -1807,6 +1816,7 @@ impl<D: DataPlane> Engine<D> {
         let relay = self.relay.as_ref().map(|a| RelayStatus {
             port: a.port,
             tls_port: a.tls_port,
+            quic_port: a.quic_port,
             proxied: a.proxied,
             members: a.members.len(),
             links: a.links.len(),
@@ -1886,9 +1896,10 @@ impl<D: DataPlane> Engine<D> {
     fn shown_endpoint(&self, route: &Route, kind: PathKind) -> SocketAddr {
         let endpoint = route.endpoint();
         match kind {
-            PathKind::RelayTls | PathKind::RelayObfs | PathKind::DirectObfs => {
-                self.tls_relays.get(&endpoint).copied().unwrap_or(endpoint)
-            }
+            PathKind::RelayTls
+            | PathKind::RelayQuic
+            | PathKind::RelayObfs
+            | PathKind::DirectObfs => self.tls_relays.get(&endpoint).copied().unwrap_or(endpoint),
             _ => endpoint,
         }
     }
@@ -1943,6 +1954,7 @@ fn kind_doc(kind: PathKind) -> PathKindDoc {
         PathKind::Relay => PathKindDoc::Relay,
         PathKind::DirectObfs => PathKindDoc::DirectObfs,
         PathKind::RelayObfs => PathKindDoc::RelayObfs,
+        PathKind::RelayQuic => PathKindDoc::RelayQuic,
         PathKind::RelayTls => PathKindDoc::RelayTls,
     }
 }
@@ -2191,6 +2203,7 @@ mod tests {
             port: 41822,
             tls_port: None,
             proxied: None,
+            quic_port: None,
             members: [1, 2]
                 .map(|n| RelayMemberDoc {
                     node: node_id(n),
@@ -2483,6 +2496,7 @@ mod tests {
             port: 41822,
             tls_port: Some(443),
             proxied: None,
+            quic_port: None,
             members: [1, 2]
                 .map(|n| crate::config::RelayMemberDoc {
                     node: node_id(n),
@@ -4136,6 +4150,7 @@ mod tests {
             port: 41822,
             tls_port: Some(443),
             proxied: None,
+            quic_port: None,
             members: [1, 2]
                 .map(|n| RelayMemberDoc {
                     node: node_id(n),

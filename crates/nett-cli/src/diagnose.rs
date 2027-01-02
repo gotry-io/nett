@@ -368,8 +368,8 @@ pub fn check_status(doc: &StatusDoc, now: nett_trust::encoding::Timestamp) -> Ve
         ));
     }
     if let Some(relay) = &doc.relay {
-        // Only a relay that serves TLS has nett-relay in front of it (ADR 0032)
-        let served = relay.tls_port.is_none()
+        // Only a relay that serves TLS or QUIC has nett-relay in front of it (ADR 0032, ADR 0042)
+        let served = (relay.tls_port.is_none() && relay.quic_port.is_none())
             || relay
                 .fetched_at
                 .is_some_and(|t| now.unix_seconds() - t.unix_seconds() <= RELAY_FRESH_SECS);
@@ -417,6 +417,7 @@ fn check_peer(peer: &PeerStatus) -> Option<Finding> {
     let advice = if failing(&[
         PathKindDoc::Relay,
         PathKindDoc::RelayObfs,
+        PathKindDoc::RelayQuic,
         PathKindDoc::RelayTls,
     ]) && failing(&[
         PathKindDoc::Direct,
@@ -1076,6 +1077,7 @@ mod tests {
             port: 41822,
             tls_port: Some(443),
             proxied: None,
+            quic_port: None,
             members: 2,
             links: 1,
             fingerprint: None,
@@ -1096,6 +1098,7 @@ mod tests {
             port: 41822,
             tls_port: None,
             proxied: None,
+            quic_port: None,
             members: 2,
             links: 1,
             fingerprint: None,

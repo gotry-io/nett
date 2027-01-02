@@ -90,7 +90,13 @@ const USAGE: &str = "usage:
   nett-lab run recovery-key --topology hub-restart.toml --nett <path/to/nett> --out <dir>
       (the recovery key of a site with P-256 keys is replaced twice while one member is away; no
       connection stops, and a Hub restored from an older backup follows)
-  nett-lab run throughput --topology <direct.toml|relay-only.toml|relay-obfs-only.toml> --nett <path/to/release/nett> --out <dir> [--duration SECONDS] [--rate MBIT/S]
+  nett-lab run quic-fallback --topology quic-fallback.toml --nett <path/to/nett> --out <dir>
+      (scenario 44: with UDP only on port 443 the pair moves to QUIC, to TLS when the path gets too
+      narrow for it or all UDP is blocked, and back to direct)
+  nett-lab run throughput --topology <topology> --nett <path/to/release/nett> --out <dir>
+      [--duration SECONDS] [--rate MBIT/S] [--loss PERCENT]
+      (the topology chooses the path: direct.toml, relay-only.toml, relay-obfs-only.toml,
+      relay-quic-only.toml or relay-tls-only.toml)
       (--rate limits the first node's link both ways)
       (iperf3 over the underlying network and the mesh; add --userspace a --userspace b to compare)
   nett-lab run faster-relay --topology failover.toml --nett <path/to/nett> --out <dir>
@@ -153,6 +159,7 @@ fn run() -> anyhow::Result<bool> {
     // Scenarios that measure memory only when asked tell from this whether --duration was given
     let mut duration_given = false;
     let mut rate_mbit = None::<u32>;
+    let mut loss_percent = None::<f32>;
     let mut clock_skew_ms = 0i64;
     let mut bytes = None::<u64>;
     let mut key = None::<String>;
@@ -178,6 +185,7 @@ fn run() -> anyhow::Result<bool> {
                 duration_given = true;
             }
             Long("rate") => rate_mbit = Some(parser.value()?.string()?.parse()?),
+            Long("loss") => loss_percent = Some(parser.value()?.string()?.parse()?),
             Long("clock-skew") => clock_skew_ms = parser.value()?.string()?.parse()?,
             Long("bytes") => bytes = Some(parser.value()?.string()?.parse()?),
             Long("key") => key = Some(parser.value()?.string()?),
@@ -307,9 +315,15 @@ fn run() -> anyhow::Result<bool> {
                     &out,
                     std::time::Duration::from_secs(if duration_given { duration_s } else { 600 }),
                 )?,
-                "throughput" => {
-                    scenario::throughput(&topology, &nett()?, &out, duration_s, rate_mbit)?
-                }
+                "quic-fallback" => scenario::quic_fallback(&topology, &nett()?, &out)?,
+                "throughput" => scenario::throughput(
+                    &topology,
+                    &nett()?,
+                    &out,
+                    duration_s,
+                    rate_mbit,
+                    loss_percent,
+                )?,
                 "faster-relay" => scenario::faster_relay(&topology, &nett()?, &out)?,
                 "relay-port-block" => scenario::relay_port_block(&topology, &nett()?, &out)?,
                 "wireguard-block" => scenario::wireguard_block(&topology, &nett()?, &out)?,

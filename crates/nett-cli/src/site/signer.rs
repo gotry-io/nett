@@ -248,7 +248,12 @@ pub fn replace(dir: &Path, recovery: Option<&Path>, yes: bool) -> anyhow::Result
         return Ok(());
     }
     match &hub {
-        Some(hub) => crate::hub::require_hybrid(hub, &state)?,
+        Some(hub) => crate::hub::require_release(
+            hub,
+            &state,
+            crate::hub::HYBRID_SINCE,
+            "the new recovery key",
+        )?,
         None if anchors.kind() == KeyKind::Earlier => outln!(
             "Every machine needs nett 0.20 or later before it gets this change: an earlier release \
              refuses it."

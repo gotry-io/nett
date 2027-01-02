@@ -148,7 +148,7 @@ It works like a navigation app: there are multiple candidate paths and multiple 
 │ Linux uses kernel WireGuard; platforms without the kernel        │
 │ module use a Rust userspace implementation                       │
 ├─ Transport layer: pluggable (delivers encrypted packets) ────────┤
-│ UDP (default) · obfuscated UDP · TCP/TLS 443 · QUIC 443 (later)  │
+│ UDP (default) · obfuscated UDP · QUIC 443 · TCP/TLS 443          │
 │                                                                  │
 ├─ Path layer: the mesh (path selection, ADR 0013) ────────────────┤
 │ Candidate paths: LAN direct · public direct · via relay ·        │
@@ -255,7 +255,7 @@ nett contains no AI logic. AI, like any other external program, uses nett only t
 | Hub | Rust: axum, SQLite + sqlx, utoipa, rustls; webauthn-rs and rust-embed are added with the web console (ADR 0024) |
 | node | Rust: tokio (single-threaded), tokio-tungstenite, prost, hyper; rustls-platform-verifier (the operating system verifies a Hub's public certificate and the website's, design/hub.md section 4); WireGuard is managed through netlink against the kernel implementation (only the few message types used are encoded; no netlink library) |
 | Shared by all components | serde, serde_json; ring (signature verification, hashing, HMAC, HKDF, also the crypto backend of rustls); x25519-dalek (derives the keys for direct probing between members from the mesh private key; ring cannot import an existing private key); ml-kem (ML-KEM-768 for the key exchanges of ADR 0039 and the Hub's backups, which ring does not have); slh-dsa (the second signature of ADR 0040, which ring does not have); rustix (system calls for netlink and raw sockets; nftables rules are also installed through netlink, without calling the `nft` command); lexopt (command-line parsing) |
-| The relay (in the nett daemon) and nett-relay | The relay: blake2 (computes `mac1` per the WireGuard protocol), quinn later (QUIC); nett-relay: tokio, rustls (via tokio-rustls), tokio-tungstenite (WebSocket for the TLS transport entry) |
+| The relay (in the nett daemon) and nett-relay | The relay: blake2 (computes `mac1` per the WireGuard protocol); nett-relay: tokio, rustls (via tokio-rustls), tokio-tungstenite (WebSocket for the TLS transport entry), quinn (the QUIC transport entry, ADR 0042) |
 | TLS transport (in the nett daemon) | Rust: rustls (via tokio-rustls, verifying certificates by fingerprint), tokio-tungstenite, on the daemon's tokio runtime |
 | Userspace WireGuard | The `noise` layer of gotatun, for platforms without the kernel module (design/userspace.md section 3) |
 | Command line | The live views (`nett top`, `nett site top`): ratatui with its crossterm backend (design/top.md section 8) |

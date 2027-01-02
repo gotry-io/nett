@@ -58,6 +58,22 @@ pub struct TransportConfig {
     /// Relays reached over the obfuscated UDP transport (design/obfuscation.md section 2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub obfs: Vec<ObfsTarget>,
+    /// Relays reached over the QUIC transport (ADR 0042).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quic: Vec<QuicTarget>,
+}
+
+/// One relay reached over the QUIC transport (UDP 443, RFC 9221 datagrams, ADR 0042).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicTarget {
+    /// Port on this machine's loopback address: WireGuard and the mesh send packets destined for
+    /// this relay here.
+    pub listen: SocketAddr,
+    /// The relay's public QUIC address (IP + UDP port, default 443).
+    pub connect: SocketAddr,
+    /// Pinned SHA-256 fingerprint of the relay's self-signed TLS certificate (hard rule 11).
+    pub fingerprint: CertFingerprint,
 }
 
 /// One relay reached over the obfuscated UDP transport.
@@ -222,9 +238,12 @@ impl TransportConfig {
         if self.wireguard_port == 0 {
             return Err(TransportConfigError::WireguardPort);
         }
-        if self.targets.len() > MAX_TARGETS || self.obfs.len() > MAX_TARGETS {
+        if self.targets.len() > MAX_TARGETS
+            || self.obfs.len() > MAX_TARGETS
+            || self.quic.len() > MAX_TARGETS
+        {
             return Err(TransportConfigError::TooManyTargets(
-                self.targets.len().max(self.obfs.len()),
+                self.targets.len().max(self.obfs.len()).max(self.quic.len()),
             ));
         }
         let listens: Vec<SocketAddr> = self
@@ -232,6 +251,7 @@ impl TransportConfig {
             .iter()
             .map(|t| t.listen)
             .chain(self.obfs.iter().map(|t| t.listen))
+            .chain(self.quic.iter().map(|t| t.listen))
             .collect();
         for (i, listen) in listens.iter().enumerate() {
             if !listen.ip().is_loopback() {
@@ -385,6 +405,7 @@ mod tests {
             targets: vec![target("127.0.0.1:41830"), target("127.0.0.1:41831")],
             interface: None,
             obfs: vec![],
+            quic: vec![],
         };
         assert_eq!(ok.validate(), Ok(()));
         let public = TransportConfig {
@@ -414,6 +435,7 @@ mod tests {
             targets: vec![],
             interface: None,
             obfs: vec![],
+            quic: vec![],
         };
         let json = serde_json::to_string(&config).expect("json");
         assert_eq!(json, r#"{"wireguard_port":41820,"targets":[]}"#);
@@ -438,6 +460,7 @@ mod tests {
                 key: ObfsKeyBytes([0x5a; 32]),
                 padding: ObfsPadding { min: 0, max: 64 },
             }],
+            quic: vec![],
         };
         let json = serde_json::to_string(&config).expect("json");
         assert!(json.contains(r#""key":"<redacted>""#), "{json}");

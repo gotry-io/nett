@@ -76,6 +76,7 @@ impl State {
             m.relay.as_ref().is_some_and(|r| match transport {
                 None | Some(PathTransport::Udp) => true,
                 Some(PathTransport::Obfs) => r.obfs_port.is_some(),
+                Some(PathTransport::Quic) => r.quic_port.is_some(),
                 Some(PathTransport::Tls) => r.tls_port.is_some(),
             })
         };
@@ -84,6 +85,10 @@ impl State {
         };
         match (&choice.way, choice.transport) {
             (None, None) => Err("choose a way, a transport or both".to_owned()),
+            (Some(PathWay::Direct), Some(PathTransport::Quic)) => Err(
+                "QUIC goes through a relay: choose --relay <machine>, or --transport quic alone"
+                    .to_owned(),
+            ),
             (Some(PathWay::Direct), Some(PathTransport::Tls)) => Err(
                 "TLS goes through a relay: choose --relay <machine>, or --transport tls alone"
                     .to_owned(),

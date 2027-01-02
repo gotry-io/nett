@@ -40,6 +40,8 @@ pub fn socket_path(status: &Path) -> PathBuf {
 pub struct RelayAssignment {
     pub port: u16,
     pub tls_port: Option<u16>,
+    /// UDP port of the QUIC entry in nett-relay (ADR 0042).
+    pub quic_port: Option<u16>,
     /// Behind a reverse proxy, the local address nett-relay listens on for it.
     pub proxied: Option<SocketAddr>,
     pub members: Vec<AssignedMember>,
@@ -57,24 +59,27 @@ pub struct AssignedMember {
     pub obfs: Option<crate::config::ObfsPortDoc>,
 }
 
-/// What nett-relay needs to serve the relay's TLS entry (design/mesh.md section 5.3): the TCP port to
-/// serve TLS on, or behind a reverse proxy the local address to listen on for it, and the loopback
-/// port of the relay in the daemon it hands each connection to.
+/// What nett-relay needs to serve the relay's TLS and QUIC entries (design/mesh.md section 5.3,
+/// ADR 0042): `tls_port` is 0 when only QUIC is enabled; `proxied` is the local address behind a
+/// reverse proxy; `quic_port` is the public UDP port for QUIC; `handoff_port` is the loopback port
+/// of the relay in the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsEntry {
     pub tls_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxied: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
     pub handoff_port: u16,
 }
 
-/// Where nett-relay takes the relay's TLS connections: the TLS port, and behind a reverse proxy the
-/// local address it listens on for the proxy instead.
+/// Where nett-relay takes the relay's TLS and/or QUIC connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryListen {
-    pub tls_port: u16,
+    pub tls_port: Option<u16>,
     pub proxied: Option<SocketAddr>,
+    pub quic_port: Option<u16>,
 }
 
 /// The mesh behind the helper socket, the relay and the transports.
@@ -214,8 +219,9 @@ fn tls_entry(
     };
     let handoff_port = handoff.load(Ordering::Acquire);
     (handoff_port != 0).then_some(Some(TlsEntry {
-        tls_port: listen.tls_port,
+        tls_port: listen.tls_port.unwrap_or(0),
         proxied: listen.proxied,
+        quic_port: listen.quic_port,
         handoff_port,
     }))
 }
@@ -298,6 +304,7 @@ mod tests {
                 port: 41822,
                 tls_port: Some(443),
                 proxied: None,
+                quic_port: None,
                 members: vec![AssignedMember {
                     public_key: X25519PublicKey::from_bytes([1; 32]),
                     address: None,
@@ -312,8 +319,9 @@ mod tests {
         fn tls_entry(&self, fingerprint: CertFingerprint) -> Option<Option<EntryListen>> {
             self.seen.lock().expect("lock").push(fingerprint);
             self.answer.unwrap_or(Some(Some(EntryListen {
-                tls_port: 443,
+                tls_port: Some(443),
                 proxied: Some(PROXIED.parse().expect("addr")),
+                quic_port: None,
             })))
         }
 
@@ -333,6 +341,7 @@ mod tests {
         let entry = TlsEntry {
             tls_port: 443,
             proxied: None,
+            quic_port: None,
             handoff_port: 50123,
         };
         assert_eq!(
@@ -356,8 +365,9 @@ mod tests {
             tls_entry(&source, handoff, fingerprint)
         };
         let listen = EntryListen {
-            tls_port: 443,
+            tls_port: Some(443),
             proxied: None,
+            quic_port: None,
         };
         assert_eq!(ask(None, &handoff), None, "the desired state is not read");
         assert_eq!(ask(Some(Some(listen)), &handoff), None, "no hand-off port");
@@ -408,6 +418,7 @@ mod tests {
                     Some(TlsEntry {
                         tls_port: 443,
                         proxied: Some(PROXIED.parse().expect("addr")),
+                        quic_port: None,
                         handoff_port: 50123
                     })
                 );

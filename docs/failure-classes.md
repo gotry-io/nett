@@ -12,7 +12,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: every measurement that chooses a path is taken on the port, transport and route the traffic it judges uses, and a reply counts only when it comes back the way its probe went. A path's state shown to the user is the measurement of that path as it carries traffic.
 
-**Breaks when** a probe leaves from another socket than the tunnel (a network can treat ports differently, mesh.md section 7.1); when one end's probes stand in for a leg only the other end sees (the leg from a relay to the peer); when a value measured before a switch is shown after it; when what the Hub sees of two machines stands in for whether a path between them works (the address each reaches it from says nothing once the Hub is on their network); when a probe passes a guard that WireGuard's packets do not; when a value read on the machine stands in for one measured outside it (the address of its socket to the Hub for the address others reach it at).
+**Breaks when** a probe leaves from another socket than the tunnel (a network can treat ports differently, mesh.md section 7.1); when one end's probes stand in for a leg only the other end sees (the leg from a relay to the peer); when a value measured before a switch is shown after it; when what the Hub sees of two machines stands in for whether a path between them works (the address each reaches it from says nothing once the Hub is on their network); when a probe passes a guard that WireGuard's packets do not; when a value read on the machine stands in for one measured outside it (the address of its socket to the Hub for the address others reach it at); when a probe is smaller than what the traffic sends, and passes a path that takes no full-size packet.
 
 **Where it holds**
 
@@ -24,6 +24,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - Whether a LAN path works is found by probing it: every LAN address a peer reports is a candidate whatever the Hub sees of the two, an authenticated probe is answered from any address, the address the peer's probes come from is learned when another NAT sits inside the LAN, and both `dial-only` ends probe their LAN paths (mesh.md sections 6 and 7);
 - A peer's obfuscated port is probed the way the tunnel reaches it, wrapped from the WireGuard port on the userspace data plane and through the obfuscated transport's loopback port on kernel WireGuard, and a reply counts only when it comes back that way; a probe on this machine's obfuscated port is answered through that port, so a peer that probes both of its ports measures each (obfuscation.md section 6);
 - A direct or through probe that comes in from a transport's loopback port the data plane guards gets no answer, as WireGuard gets nothing from there; the prober takes the guarded ports from the engine when the data plane takes them (mesh.md section 5.3);
+- A path over QUIC, which cannot fragment or resize a packet, is used only while it takes a full-size one: the connection measures its path's packet size before it carries anything, and closes when the path gets narrower (mesh.md section 5.3.1);
 - The byte counts two ends compare to find the traffic's loss are read when the question and its answer pass, so they count the same packets (mesh.md section 7);
 - A machine's public address is the one the Hub sees when that is globally reachable, and the machine's own report, its socket's address, only when the Hub sees it from the same network; which addresses are globally reachable follows the IANA special-purpose registries (hub.md section 5).
 
@@ -62,6 +63,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-hub:global_addresses_follow_the_special_purpose_registries`
 - `nett-mesh:status_reports_peers_paths_and_no_secrets` (initial byte counters establish a baseline)
 - `lab:admission` (both nodes see a counter change and report a connected peer with a path)
+- `lab:quic-fallback` (transfers complete after the path narrows under a QUIC connection)
 - `lab:wgport`, `lab:relay-far-leg`, `lab:relay-port-block`
 
 ## 2. What is derived from a source follows it when it changes
@@ -254,7 +256,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - The Hub handles a bounded number of connections, each in a task of its own off the loop that accepts them, with a time limit on its TLS handshake and on its request head; a connection carries one request, so none is kept open idle; the Hub reads a few link requests at a time, each within a time limit; and when it stops, a connection that has sent nothing ends and the requests being answered get a bounded time (hub.md sections 4 and 8, protocol.md section 11);
 - The Hub reads a node's session while what it sends waits for the node's connection, with a bound on what waits and a time limit on a connection that takes nothing; nett-node gives a message up after a time limit (protocol.md sections 8 and 11);
 - Each way of a TLS relay connection goes on by itself, at the member and at nett-relay, so a full upstream does not hold up the download (mesh.md section 5.3);
-- A TLS relay connection on which nothing comes back is replaced by the member after 15 seconds and dropped by nett-relay after 75 (mesh.md section 5.3); the Hub's sessions have their own keepalive (protocol.md section 8), and forwarded connections TCP's (mesh.md section 12.1);
+- A TLS or QUIC relay connection on which nothing comes back is replaced by the member after 15 seconds and dropped by nett-relay after 75, and one whose relay alone answers nothing, as while its daemon restarts, is kept (mesh.md sections 5.3 and 5.3.1); the Hub's sessions have their own keepalive (protocol.md section 8), and forwarded connections TCP's (mesh.md section 12.1);
 - nett-node's reconnect wait starts over after a session that outlasted the longest wait (protocol.md section 8);
 - Key requests of a pair that starts go round its paths, and the wait grows with each round, not with each request (mesh.md section 4.3);
 - A TLS relay connection that closes after it ran for more than a second is replaced with the next packet, and the mesh sends the probe that authenticates a new connection when the TLS transport asks, rather than at its next probe of that relay (mesh.md section 5.3);
@@ -292,6 +294,8 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-transport:a_relay_connection_that_is_only_quiet_is_kept`
 - `nett-transport:a_relay_connection_that_is_slow_is_kept`
 - `nett-relay:a_member_gone_silent_gives_up_its_place`
+- `nett-transport:a_connection_is_silent_when_nothing_follows_a_probe`
+- `nett-relay:a_member_hears_the_line_while_the_relay_answers_nothing`
 - `nett-node:reconnecting_starts_over_after_a_lasting_session`
 - `nett-relay:a_closed_relay_connection_is_replaced_at_once_and_authenticated_on_request`
 - `nett-mesh:a_new_tls_connection_gets_its_probe_at_once`
@@ -505,7 +509,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 - Both ends of a TLS relay connection turn Nagle's algorithm off: the TLS transport when it connects, nett-relay when it accepts (mesh.md section 5.3);
 - A served port's forwarder turns it off on both of its connections;
-- A TLS relay connection that falls behind sends its newest packets: each end's send queue keeps 32 and drops the oldest, and the probe that opens the connection goes first and is never dropped (mesh.md section 5.3). The loop that fills the queue lets the connection take each batch before the next;
+- A TLS relay connection that falls behind sends its newest packets: each end's send queue keeps 32 and drops the oldest, and the probe that opens the connection goes first and is never dropped (mesh.md section 5.3). The loop that fills the queue lets the connection take each batch before the next, and the same holds for a QUIC connection (section 5.3.1);
 - Every socket that carries tunnel traffic asks for a 1 MiB receive buffer: the WireGuard port socket, the relay's sockets, and the transports' loopback ports and the obfuscated transport's socket to its relay (userspace.md section 4);
 - What waits for a TLS relay connection is dropped after 10 seconds (mesh.md section 5.3);
 - The mesh opens each new loopback port of the transports before it points WireGuard at it, and the transports take it from there; targets that stay keep their task and connection when others change (mesh.md section 5.3);
@@ -674,12 +678,13 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 
 **Holds**: what a program's bounds let it hold at once (connections, sockets) is sized from the use it serves and fits in the limits the system and the service manager give its process, and a limit the program may raise itself is raised before the bound is needed rather than inherited from a default sized for other programs. At a full bound, a connection nett carries for another program waits for a place instead of being refused (hard rule 14).
 
-**Breaks when** a bound is sized on its own, or fails what arrives beyond it. launchd starts a service with 256 open files, fewer than the connections of the served ports need at two descriptors each: a daemon that keeps that limit runs out well below its bound and resets each connection beyond that unread, as when a web page loads a hundred files at once. A bound in bytes is sized for what it held when it was set, and what goes in grows: with signatures of 11 KB, a Hub backup limited to 4 MiB would have stopped at about 130 signed artifacts. A bound that closes each connection beyond it fails the same way at a busier moment: the reverse proxy in front of the port answers the request with an error, where waiting only makes the page load more slowly. A queue in front of the bound that is shorter than it loses what the bound would hold: in a burst longer than the queue, such as the 128 of the standard library, some connections are open on the member and absent on the gateway until the member sends again or closes them.
+**Breaks when** a bound is sized on its own, or fails what arrives beyond it. launchd starts a service with 256 open files, fewer than the connections of the served ports need at two descriptors each: a daemon that keeps that limit runs out well below its bound and resets each connection beyond that unread, as when a web page loads a hundred files at once. A bound in bytes is sized for what it held when it was set, and what goes in grows: with signatures of 11 KB, a Hub backup limited to 4 MiB would have stopped at about 130 signed artifacts. A bound that closes each connection beyond it fails the same way at a busier moment: the reverse proxy in front of the port answers the request with an error, where waiting only makes the page load more slowly. A queue in front of the bound that is shorter than it loses what the bound would hold: in a burst longer than the queue, such as the 128 of the standard library, some connections are open on the member and absent on the gateway until the member sends again or closes them. A bound on connections counts requests whose sender anyone can forge, and a handful of datagrams keeps out everyone else.
 
 **Where it holds**
 
 - Each nett service raises its soft limit on open files to the hard limit when it starts, and knows what its bounds hold at once; a hard limit below that is listed as a problem by the nett daemon and logged as an error by nett-relay and the Hub (architecture.md section 13.2, status.md section 6).
 - Served ports forward 1024 connections at once, and one beyond waits until another closes; the relay's public entry and the Hub refuse a connection over their bound at once, since their clients are nett's own programs, which retry (architecture.md section 13.2).
+- A QUIC connection request takes one of nett-relay's places only once its sender has returned the token sent to its address, as one over TCP has by completing the handshake (mesh.md section 5.3.1).
 - A smart gateway without nftables forwards 1024 connections at once, within the same bound as served ports, and drops the first packet of one beyond, so the member's TCP sends it again until a place frees (mesh.md section 10.2).
 - nett asks for a listen queue as long as the bound for a served port and for the forwarding port, so a burst of handshakes the bound lets through waits in it, up to the system's own cap (4096 by default on Linux, 128 on macOS); behind a shorter queue the system answers the burst with SYN cookies and drops a final ACK that finds the queue full, and the client stays connected to nothing until it sends again (architecture.md section 13.2).
 - A bound on what holds signed artifacts is sized for hybrid signatures, 11 KB each: the desired state and the trust store hold 256 members, and a Hub backup, which holds the site twice, 100 members and 50 devices (mesh.md section 17, hub.md section 8.2).
@@ -690,6 +695,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-mesh:a_service_started_with_launchds_limit_forwards_every_connection_its_bound_allows`
 - `nett-mesh:a_connection_beyond_the_bound_waits_until_one_closes`
 - `nett-relay:a_connection_over_the_bound_is_closed_as_it_is_accepted`
+- `nett-relay:requests_from_forged_addresses_take_no_places`
 - `nett-relay:the_relay_bounds_its_own_handshake_work`
 - `nett-mesh:a_desired_relay_list_stops_at_the_site_member_limit`
 - `nett-hub:connections_over_the_limit_are_closed_as_they_are_accepted`
@@ -713,7 +719,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - A backup key of the earlier kind stays in use, and what was sealed to it opens, until `nett site backup-key` replaces it. The new kind reaches only a Hub that knows it (hub.md section 8.2);
 - A field an earlier release does not know goes beside what it reads: the SLH-DSA signature in a `ProgramPart` of its own, and beside the program on the website rather than in the release manifest, which refuses unknown fields (release.md section 7);
 - The records of an upgrade written by another version are read, by the program that takes over and by the one that takes back (release.md section 7);
-- A site keeps keys of the earlier kind, and every program reads both kinds, until `nett site recovery-key` replaces them. The new kind reaches only a Hub and machines that know it: the command asks the Hub which release each one runs, and changes nothing while one is older or has never connected (site.md section 3.2). A token for a site with earlier keys has the form earlier releases read;
+- A site keeps keys of the earlier kind, and every program reads both kinds, until `nett site recovery-key` replaces them. The new kind reaches only a Hub and machines that know it: the command asks the Hub which release each one runs, and changes nothing while one is older or has never connected (site.md section 3.2). `nett site relay --quic` asks the same before QUIC enters a site (site.md section 4.1). A token for a site with earlier keys has the form earlier releases read;
 - What machines ask each other anew is a message of its own, which an earlier release ignores, and the asker goes on without the answer (mesh.md section 7.2);
 - What the command line asks a Hub anew is a request of its own, which a Hub on an earlier release answers with 404, and the command goes on with what that Hub holds (release.md section 7).
 
@@ -722,7 +728,7 @@ Guards are written as `<crate>:<test function>`, `lab:<scenario>` (a `nett-lab r
 - `nett-site:a_site_of_an_earlier_release_is_read_and_written_back_the_same` (a file 0.18.0 wrote)
 - `nett-trust:a_backup_of_an_earlier_release_still_opens` (a backup 0.18.0 sealed)
 - `nett-trust:a_hybrid_site_of_0_20_is_still_read` (key files, a handover, a token's secret and admission material 0.20.0 made)
-- `nett-cli:hybrid_keys_wait_for_every_member`
+- `nett-cli:what_an_earlier_release_cannot_read_waits_for_every_member`
 - `nett-proto:the_enrollment_key_round_trips_and_stays_out_of_debug_output`
 - `nett-hub:a_new_machine_joins_a_site_of_the_earlier_kind`
 - `lab:recovery-key`

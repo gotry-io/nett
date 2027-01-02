@@ -148,6 +148,9 @@ pub struct DeviceStatus {
 pub struct RelayStatus {
     pub port: u16,
     pub tls_port: Option<u16>,
+    /// UDP port of the QUIC entry in nett-relay (ADR 0042).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
     /// Behind a reverse proxy, the local address nett-relay listens on for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxied: Option<std::net::SocketAddr>,
@@ -296,6 +299,7 @@ pub enum PathKindDoc {
     DirectObfs,
     Relay,
     RelayObfs,
+    RelayQuic,
     RelayTls,
     #[serde(other)]
     Other,

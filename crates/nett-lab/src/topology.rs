@@ -175,6 +175,8 @@ pub fn with_userspace(
 pub enum Over {
     Udp,
     Obfs,
+    /// QUIC to nett-relay over UDP (ADR 0042), checked by its certificate's fingerprint.
+    Quic,
     /// TLS to nett-relay, checked by its certificate's fingerprint.
     Tls,
     /// TLS to the reverse proxy on the relay's machine, checked by the relay's domain
@@ -187,14 +189,20 @@ impl Over {
     pub fn tls(self) -> bool {
         matches!(self, Over::Tls | Over::Proxy)
     }
+
+    /// Needs `nett-relay` and the relay's certificate (TLS, reverse proxy, or QUIC).
+    pub fn needs_cert(self) -> bool {
+        matches!(self, Over::Tls | Over::Proxy | Over::Quic)
+    }
 }
 
-/// Candidates `relay:<relay>`, `relay-obfs:<relay>`, `relay-tls:<relay>` and `relay-proxy:<relay>`:
-/// the relay's name, and how the candidate reaches it.
+/// Candidates `relay:<relay>`, `relay-obfs:<relay>`, `relay-quic:<relay>`, `relay-tls:<relay>` and
+/// `relay-proxy:<relay>`: the relay's name, and how the candidate reaches it.
 pub fn relay_of(candidate: &str) -> Option<(&str, Over)> {
     [
         ("relay:", Over::Udp),
         ("relay-obfs:", Over::Obfs),
+        ("relay-quic:", Over::Quic),
         ("relay-tls:", Over::Tls),
         ("relay-proxy:", Over::Proxy),
     ]

@@ -33,6 +33,7 @@ mod lossy_direct;
 mod machine_obfs;
 mod port_block;
 mod port_change;
+mod quic_fallback;
 mod recovery_key;
 mod relay_proxy;
 mod serve;
@@ -55,6 +56,7 @@ pub use lossy_direct::lossy_direct;
 pub use machine_obfs::{machine_obfs, obfs_restart};
 pub use port_block::relay_port_block;
 pub use port_change::port_change;
+pub use quic_fallback::quic_fallback;
 pub use recovery_key::recovery_key;
 pub use relay_proxy::relay_proxy;
 pub use serve::serve;
@@ -4330,9 +4332,9 @@ pub(crate) const RELAY_BUDGET_KIB: u64 = 5 * 1024;
 const RESOURCE_BULK: u64 = 128 * 1024 * 1024;
 
 /// Scenario 21 (design/prototype.md section 6.3): first runs under load (direct, switch to a UDP
-/// relay, then switch to TLS, transfer one block of data through the relay and through TLS, then
-/// return to direct), then stops the load, idles for `idle`, and measures each process's RSS and
-/// PSS. Uses a release build.
+/// relay, to QUIC where the link has such a path, then to TLS, transfer one block of data through
+/// each, then return to direct), then stops the load, idles for `idle`, and measures each process's
+/// RSS and PSS. Uses a release build.
 pub fn resources(
     topology: &Path,
     nett: &Path,
@@ -4370,13 +4372,30 @@ pub fn resources(
         port += 1;
         report.record(
             &format!("load:{what}"),
-            format!("{result:?}; {} Mbit/s", result.mbps()),
+            format!(
+                "{result:?}; {} Mbit/s on {:?}",
+                result.mbps(),
+                nett_mesh::status::query(&a.dir.join("mesh.sock"))
+                    .ok()
+                    .and_then(|doc| doc.peers.into_iter().find_map(|p| p.path))
+                    .map(|path| path.kind),
+            ),
         );
         Ok(())
     };
     load(&mut lab, "direct")?;
     fault::block_udp_with("b", &[a_egress.into()])?;
     load(&mut lab, "relay")?;
+    if topo
+        .links
+        .iter()
+        .flat_map(|l| &l.candidates)
+        .any(|c| c.starts_with("relay-quic:"))
+    {
+        fault::block_udp_except_port_upstream(&lab.underlay, "a", material::RELAY_QUIC_PORT)?;
+        load(&mut lab, "quic")?;
+        fault::unblock_udp_upstream(&lab.underlay, "a")?;
+    }
     fault::block_udp_upstream(&lab.underlay, "a")?;
     load(&mut lab, "tls")?;
     fault::unblock_udp_upstream(&lab.underlay, "a")?;

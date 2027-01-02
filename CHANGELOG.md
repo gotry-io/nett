@@ -4,9 +4,16 @@ User-visible changes by version. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+- A relay can also be reached over QUIC, for networks that let UDP through only on port 443:
+  `nett site relay <machine> --quic`, with UDP 443 (or `--quic-port`) open in the machine's firewall.
+  Machines on such a network move to it on their own, which spares them the stalls of TLS on a lossy
+  line, and go on to TLS where all UDP is blocked. Turn it on once the Hub and every machine run
+  0.21: an earlier release cannot read it, and the command names the machines that do not
+  (ADR 0042).
 - On Linux, relays, obfuscated connections and machines without kernel WireGuard carry more traffic
   with less CPU: packets cross between nett and the system in large blocks where the kernel offers it
   (ADR 0041).
+- A connection between two machines takes up to 8 paths into account instead of 6.
 
 ## [0.20.1] - 2026-12-29
 

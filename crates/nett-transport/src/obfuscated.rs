@@ -195,14 +195,22 @@ async fn connected(relay: SocketAddr, interface: Option<u32>) -> std::io::Result
 }
 
 #[cfg(target_os = "macos")]
-fn bind_to_interface(socket: &std::net::UdpSocket, index: u32, v6: bool) -> std::io::Result<()> {
+pub(crate) fn bind_to_interface(
+    socket: &std::net::UdpSocket,
+    index: u32,
+    v6: bool,
+) -> std::io::Result<()> {
     use std::os::fd::AsFd as _;
     nett_mesh::macos::bind_to_interface(socket.as_fd(), index, v6)
 }
 
 /// Only the macOS mesh names an interface.
 #[cfg(not(target_os = "macos"))]
-fn bind_to_interface(_socket: &std::net::UdpSocket, _index: u32, _v6: bool) -> std::io::Result<()> {
+pub(crate) fn bind_to_interface(
+    _socket: &std::net::UdpSocket,
+    _index: u32,
+    _v6: bool,
+) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "binding a socket to an interface is only done on macOS",

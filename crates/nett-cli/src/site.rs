@@ -28,8 +28,8 @@ use nett_site::dir::{
 use nett_site::ops::{AliasTo, MachineChange, MachineOptions, NewDevice};
 use nett_site::sign::{sign, sign_changed};
 use nett_site::state::{
-    DEFAULT_RELAY_PORT, DEFAULT_RELAY_TLS_PORT, NodeKeys, RelayProxy, RelayRole, RuleId, Selector,
-    State,
+    DEFAULT_RELAY_PORT, DEFAULT_RELAY_QUIC_PORT, DEFAULT_RELAY_TLS_PORT, NodeKeys, RelayProxy,
+    RelayRole, RuleId, Selector, State,
 };
 use nett_site::updates::{Applied, Updates};
 use nett_trust::encoding::Timestamp;
@@ -79,6 +79,7 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
                                        networks that block WireGuard
   relay <name> [--port <udp port>] [--tls <tcp port> | --no-tls] [--fingerprint <sha256:…>]
              [--domain <name>|none [--listen <address:port>]]
+             [--quic [--quic-port <udp port>] | --no-quic]
              [--obfs [--obfs-port <udp port>] | --no-obfs]
                                        run a relay on this public Linux machine (UDP 41822 and
                                        TLS 443 unless given); --off stops it. Without a Hub, give
@@ -86,8 +87,9 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
                                        --domain puts its TLS behind the machine's reverse proxy,
                                        which serves the relay under that name and forwards it to
                                        nett-relay on the machine's mesh address, TCP 41823, or on
-                                       --listen. --obfs also offers obfuscated UDP, on a random
-                                       port unless given, for networks that block WireGuard
+                                       --listen. --quic also offers QUIC over UDP (port 443 unless
+                                       given). --obfs also offers obfuscated UDP, on a random port
+                                       unless given, for networks that block WireGuard
   remove <name>                        remove a machine; rules that name it go with it
   invite <name>                        with a Hub: print the command that connects it to the Hub
                                        (a new token for a machine that has not joined yet);
@@ -101,11 +103,11 @@ pub const USAGE: &str = "usage: nett site <command> [--dir <site>]
   upgrade [<name>...] [--hub]          have the Hub check for a release and approve it: for the Hub
                                        and every machine, for the machines named, or with --hub for
                                        the Hub; nothing upgrades before it is approved
-  path <machine> <machine> [--direct | --relay <machine>] [--transport udp|obfs|tls]
+  path <machine> <machine> [--direct | --relay <machine>] [--transport udp|obfs|quic|tls]
                                        the path these two use while it works, instead of the one
                                        measurement picks: directly or through a machine's relay,
-                                       over plain UDP, obfuscated UDP or TLS, or both. When it
-                                       fails they use another and return once it works again
+                                       over plain UDP, obfuscated UDP, QUIC or TLS, or both. When
+                                       it fails they use another and return once it works again
   path <machine> <machine> --auto      leave the path to measurement again
   paths [--json]                       list the chosen paths
   alias <name> <machine> | <address> | --none
@@ -159,6 +161,7 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
     let (mut tls, mut no_tls, mut off, mut fingerprint) = (None::<String>, false, false, None);
     let (mut domain, mut listen) = (None::<String>, None::<String>);
     let (mut obfs, mut no_obfs, mut obfs_port) = (false, false, None::<String>);
+    let (mut quic, mut no_quic, mut quic_port) = (false, false, None::<String>);
     let (mut relay, mut dns, mut out) = (None::<String>, None::<String>, None::<PathBuf>);
     let (mut direct, mut auto, mut transport) = (false, false, None::<String>);
     let mut hub_only = false;
@@ -183,6 +186,9 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
             lexopt::Arg::Long("obfs") => obfs = true,
             lexopt::Arg::Long("no-obfs") => no_obfs = true,
             lexopt::Arg::Long("obfs-port") => obfs_port = Some(parser.value()?.string()?),
+            lexopt::Arg::Long("quic") => quic = true,
+            lexopt::Arg::Long("no-quic") => no_quic = true,
+            lexopt::Arg::Long("quic-port") => quic_port = Some(parser.value()?.string()?),
             lexopt::Arg::Long("off") => off = true,
             lexopt::Arg::Long("fingerprint") => fingerprint = Some(parser.value()?.string()?),
             lexopt::Arg::Long("domain") => domain = Some(parser.value()?.string()?),
@@ -402,12 +408,18 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     || listen.is_some()
                     || obfs
                     || no_obfs
-                    || obfs_port.is_some())
+                    || obfs_port.is_some()
+                    || quic
+                    || no_quic
+                    || quic_port.is_some())
             {
                 bail!("--off takes no other options");
             }
             if no_tls && tls.is_some() {
                 bail!("--tls and --no-tls do not go together");
+            }
+            if no_quic && (quic || quic_port.is_some()) {
+                bail!("--quic and --no-quic do not go together");
             }
             // `none` goes back to serving TLS itself; names are case-insensitive
             let domain: Option<Option<DomainName>> = domain
@@ -422,7 +434,10 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 .map(str::parse)
                 .transpose()
                 .context("--listen takes an address and port, such as 127.0.0.1:41823")?;
-            if matches!(domain, Some(Some(_))) && (no_tls || fingerprint.is_some()) {
+            let enabling_quic = quic || quic_port.is_some();
+            if matches!(domain, Some(Some(_)))
+                && (no_tls || (fingerprint.is_some() && !enabling_quic))
+            {
                 bail!(
                     "a relay behind a reverse proxy serves TLS through it and is checked by its \
                      domain: --domain goes with neither --no-tls nor --fingerprint"
@@ -441,6 +456,11 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 .map(str::parse)
                 .transpose()
                 .context("--obfs-port")?;
+            let quic_port: Option<u16> = quic_port
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .context("--quic-port")?;
             let enabling_obfs = obfs || obfs_port.is_some();
             let padding = new_obfs_padding()?;
             let port: Option<u16> = port
@@ -458,6 +478,21 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                 .map(str::parse)
                 .transpose()
                 .context("--fingerprint")?;
+            if enabling_quic {
+                match SiteHub::load(&dir)? {
+                    Some(hub) => crate::hub::require_release(
+                        &hub,
+                        &SiteDir::open(&dir)?.load()?,
+                        crate::hub::QUIC_SINCE,
+                        "QUIC on a relay",
+                    )?,
+                    None => outln!(
+                        "Every machine needs nett 0.{} or later before it gets this change: an \
+                         earlier release refuses it.",
+                        crate::hub::QUIC_SINCE
+                    ),
+                }
+            }
             let key = new_relay_key()?;
             let shown = name.clone();
             let change: Change = Box::new(move |s| {
@@ -499,6 +534,15 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                     // A relay that moves behind a proxy takes the proxy's usual port, not the
                     // one it served TLS on beside it
                     let entering = proxy.is_some() && now.is_none_or(|r| r.proxy.is_none());
+                    let quic_port = if no_quic {
+                        None
+                    } else if enabling_quic {
+                        quic_port
+                            .or(now.and_then(|r| r.quic_port))
+                            .or(Some(DEFAULT_RELAY_QUIC_PORT))
+                    } else {
+                        now.and_then(|r| r.quic_port)
+                    };
                     Some(RelayRole {
                         port,
                         tls_port: if no_tls {
@@ -508,12 +552,13 @@ pub fn run(mut parser: lexopt::Parser) -> anyhow::Result<()> {
                         } else {
                             tls.or(now.map_or(Some(DEFAULT_RELAY_TLS_PORT), |r| r.tls_port))
                         },
-                        // Behind a proxy the members check its domain, never a fingerprint
+                        // Behind a proxy without QUIC, members check the proxy's domain only
                         fingerprint: fingerprint
                             .or(now.and_then(|r| r.fingerprint))
-                            .filter(|_| proxy.is_none()),
+                            .filter(|_| proxy.is_none() || quic_port.is_some()),
                         proxy,
                         obfs_port,
+                        quic_port,
                     })
                 };
                 Ok(s.set_relay(&name, role, key, padding)?)
@@ -812,10 +857,15 @@ fn reached_by_device(state: &State, device: &nett_core::id::DeviceId) -> Vec<Str
 }
 
 fn path_transport(text: &str) -> anyhow::Result<PathTransport> {
-    [PathTransport::Udp, PathTransport::Obfs, PathTransport::Tls]
-        .into_iter()
-        .find(|t| t.label() == text)
-        .with_context(|| format!("`{text}` is not udp, obfs or tls"))
+    [
+        PathTransport::Udp,
+        PathTransport::Obfs,
+        PathTransport::Quic,
+        PathTransport::Tls,
+    ]
+    .into_iter()
+    .find(|t| t.label() == text)
+    .with_context(|| format!("`{text}` is not udp, obfs, quic or tls"))
 }
 
 /// `nett site paths`: the paths the user chose (design/mesh.md section 8.6).

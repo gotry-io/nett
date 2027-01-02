@@ -76,6 +76,8 @@ pub const LISTEN_PORT: u16 = 41820;
 pub const RELAY_PORT: u16 = 41900;
 /// TLS entry of nett-relay (design/mesh.md section 5.3).
 pub const RELAY_TLS_PORT: u16 = 443;
+/// QUIC entry of nett-relay (ADR 0042).
+pub const RELAY_QUIC_PORT: u16 = 443;
 
 /// Obfuscated port of nett-relay in lab runs (design/obfuscation.md section 2).
 pub const RELAY_OBFS_PORT: u16 = 41910;
@@ -493,15 +495,23 @@ pub fn generate(
     // certificate either way, as the nett service creates one (design/mesh.md section 5.3)
     let mut fingerprints: BTreeMap<String, CertFingerprint> = BTreeMap::new();
     let mut proxied: BTreeSet<String> = BTreeSet::new();
+    let mut tls_relays: BTreeSet<String> = BTreeSet::new();
+    let mut quic_entries: BTreeSet<String> = BTreeSet::new();
     for (relay, over) in topo
         .links
         .iter()
         .flat_map(|l| &l.candidates)
         .filter_map(|c| relay_of(c))
-        .filter(|(_, over)| over.tls())
+        .filter(|(_, over)| over.needs_cert())
     {
+        if over.tls() {
+            tls_relays.insert(relay.to_owned());
+        }
         if over == Over::Proxy {
             proxied.insert(relay.to_owned());
+        }
+        if over == Over::Quic {
+            quic_entries.insert(relay.to_owned());
         }
         if fingerprints.contains_key(relay) {
             continue;
@@ -550,17 +560,19 @@ pub fn generate(
             padding: OBFS_PADDING,
         })
     };
-    // Relays with a TLS entry, and whether each is behind a reverse proxy
-    let tls_entries: BTreeMap<String, bool> = fingerprints
-        .keys()
-        .map(|relay| (relay.clone(), proxied.contains(relay)))
-        .collect();
+    let entries = RelayEntries {
+        tls: tls_relays
+            .iter()
+            .map(|relay| (relay.clone(), proxied.contains(relay)))
+            .collect(),
+        quic: quic_entries,
+    };
     let relays = relay_docs(
         topo,
         addresses,
         &nodes,
         &tokens,
-        &tls_entries,
+        &entries,
         &obfs_keys,
         &machine_port,
     )?;
@@ -635,6 +647,15 @@ pub fn generate(
                             ),
                             key: ObfsSecret(*obfs_keys.get(relay)?),
                             padding: OBFS_PADDING,
+                            token: ProbeToken(tokens[&(node.name.clone(), relay.to_owned())]),
+                        }),
+                        Some((relay, Over::Quic)) => Some(Candidate::RelayQuic {
+                            relay: nodes.iter().find(|n| n.name == relay)?.node_id.clone(),
+                            address: SocketAddr::new(
+                                addresses.public_ipv4(relay)?.into(),
+                                RELAY_QUIC_PORT,
+                            ),
+                            fingerprint: *fingerprints.get(relay)?,
                             token: ProbeToken(tokens[&(node.name.clone(), relay.to_owned())]),
                         }),
                         Some((relay, Over::Tls)) => Some(Candidate::RelayTls {
@@ -840,17 +861,25 @@ fn random_token() -> [u8; 32] {
     token
 }
 
+/// Relays with a TLS and/or QUIC entry in `nett-relay`.
+struct RelayEntries {
+    /// Relays with a TLS entry, and whether each sits behind a reverse proxy.
+    tls: BTreeMap<String, bool>,
+    /// Relays with a QUIC entry.
+    quic: BTreeSet<String>,
+}
+
 /// The relay section of each relay node's desired state (design/mesh.md section 5.2), as the site
 /// composes it: the connections through it, the address of the `public` end, and each member's
 /// token; the TLS port when it serves TLS, and behind a reverse proxy the address nett-relay listens
-/// on for it; the obfuscated port when it offers one. The relay runs in the node's nett daemon (ADR
-/// 0032).
+/// on for it; the QUIC port when it serves QUIC; the obfuscated port when it offers one. The relay
+/// runs in the node's nett daemon (ADR 0032).
 fn relay_docs(
     topo: &Topology,
     addresses: &dyn Addresses,
     nodes: &[LabNode],
     tokens: &BTreeMap<(String, String), [u8; 32]>,
-    tls_entries: &BTreeMap<String, bool>,
+    entries: &RelayEntries,
     obfs_keys: &BTreeMap<String, [u8; 32]>,
     machine_port: &dyn Fn(&str) -> Option<ObfsPortDoc>,
 ) -> anyhow::Result<BTreeMap<String, RelayDoc>> {
@@ -895,13 +924,18 @@ fn relay_docs(
             relay.name.clone(),
             RelayDoc {
                 port: RELAY_PORT,
-                tls_port: tls_entries
+                tls_port: entries
+                    .tls
                     .contains_key(&relay.name)
                     .then_some(RELAY_TLS_PORT),
-                proxied: (tls_entries.get(&relay.name) == Some(&true))
+                proxied: (entries.tls.get(&relay.name) == Some(&true))
                     .then(|| nodes.iter().find(|n| n.name == relay.name))
                     .flatten()
                     .map(|n| SocketAddr::new(n.mesh_ipv4.into(), DEFAULT_RELAY_PROXIED_PORT)),
+                quic_port: entries
+                    .quic
+                    .contains(&relay.name)
+                    .then_some(RELAY_QUIC_PORT),
                 members,
                 links,
                 devices: vec![],
@@ -1034,8 +1068,8 @@ pub fn generate_remote(topo: &Topology, out: &Path) -> anyhow::Result<Generated>
         topo.links
             .iter()
             .flat_map(|l| &l.candidates)
-            .all(|c| !relay_of(c).is_some_and(|(_, over)| over.tls())),
-        "real-machine topologies do not support `relay-tls:` or `relay-proxy:` candidates yet"
+            .all(|c| !relay_of(c).is_some_and(|(_, over)| over.needs_cert())),
+        "real-machine topologies do not support `relay-tls:`, `relay-quic:` or `relay-proxy:` candidates yet"
     );
     generate(topo, topo, out, false)
 }

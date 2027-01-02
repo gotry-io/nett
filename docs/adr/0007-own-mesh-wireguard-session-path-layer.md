@@ -20,7 +20,7 @@ No existing solution fully satisfies this:
 nett builds its own mesh, in three layers:
 
 - **Session layer: WireGuard**, responsible only for encryption. Linux uses the kernel implementation; platforms without a kernel module use a Rust userspace implementation. No other encryption protocol is maintained alongside.
-- **Transport layer: pluggable**. UDP is the default; where WireGuard is blocked, obfuscated UDP carries it (ADR 0030), and when UDP is restricted, TCP/TLS 443 is used; QUIC is added later. Encrypted packets are placed into these transports, and WireGuard itself is unchanged.
+- **Transport layer: pluggable**. UDP is the default; where WireGuard is blocked, obfuscated UDP carries it (ADR 0030), and when UDP is restricted, QUIC on UDP 443 (ADR 0042) or TCP/TLS 443 is used. Encrypted packets are placed into these transports, and WireGuard itself is unchanged.
 - **Path layer: the mesh** in the nett daemon (ADR 0013). For each pair of nodes it maintains candidate paths (direct LAN, direct public, through a relay, multi-hop relay), measures continuously, selects by score with hysteresis, and switches quickly when a path degrades. A switch only updates the peer address of the WireGuard session; the session and upper-layer connections are unaffected.
 
 Supporting rules:

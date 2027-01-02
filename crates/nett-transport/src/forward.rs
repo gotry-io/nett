@@ -7,7 +7,6 @@
 //! (the relay authenticates it from this): a new connection with no probe waiting asks the mesh
 //! for one, and until it arrives other packets are held in a bounded queue.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -17,7 +16,8 @@ use std::time::{Duration, Instant};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 use nett_core::transport::{
-    MAX_MESSAGE, ObfsTarget, RELAY_PROBE, RELAY_REPLY, TlsCheck, TlsTarget, TransportConfig,
+    MAX_MESSAGE, ObfsTarget, QuicTarget, RELAY_PROBE, RELAY_REPLY, TlsCheck, TlsTarget,
+    TransportConfig,
 };
 use nett_mesh::helper::HelperSource;
 use nett_mesh::loopback::LoopbackPorts;
@@ -31,34 +31,17 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::client;
 use crate::queue::{self, SEND_QUEUE};
+pub use crate::standby::KEEPALIVE;
+use crate::standby::{ANSWER_TIMEOUT, Failures, Held, RECONNECT_DELAY};
+#[cfg(test)]
+use crate::standby::{HELD_FOR, REPEAT_WARNING};
 
-/// WebSocket keepalive interval (design/mesh.md section 5.3).
-pub const KEEPALIVE: Duration = Duration::from_secs(25);
-/// Connections to a relay start at most this often: one that closes after it ran for longer, as when
-/// a reverse proxy in front of the relay reloads, is replaced with the next packet, and one that
-/// failed is tried again no sooner.
-const RECONNECT_DELAY: Duration = Duration::from_secs(1);
-/// While a relay keeps failing for the same reason, the failure is logged again at warn this long
-/// after it last was.
-const REPEAT_WARNING: Duration = Duration::from_secs(600);
 /// After a relay's loopback port failed, for example while another process still holds it, it is
 /// opened again after a delay that starts here and doubles up to [`REOPEN_MAX`].
 const REOPEN_DELAY: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
-/// Number of packets held before the connection is authenticated: they go to the connection's send
-/// queue, which keeps as many.
-const MAX_HELD: usize = SEND_QUEUE;
-/// How long a packet is worth holding: the mesh counts a probe as lost after 10 seconds and sends a
-/// key request anew, WireGuard its handshake after 5, and a relay takes no probe older than 30
-/// (design/mesh.md section 7.2).
-const HELD_FOR: Duration = Duration::from_secs(10);
 /// The queue of messages a connection hands to the forwarding task.
 const EVENT_QUEUE: usize = 256;
-/// A connection is replaced when nothing has come back on it for this long after a ping, or while it
-/// takes nothing more. The mesh counts a probe as lost after 10 seconds (design/mesh.md section 7),
-/// and a WireGuard peer that only receives sends a keepalive every 10: a working connection behind a
-/// deep queue is heard from sooner.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a connection that ends may take to say so: one that takes nothing more is dropped.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Maximum ready packets coalesced into one WebSocket/TLS flush (~15.7 KiB at 1312 B/packet,
@@ -95,6 +78,7 @@ pub async fn run(
     let mut asking_failed = false;
     let mut tls = Vec::new();
     let mut obfs = Vec::new();
+    let mut quic = Vec::new();
     let mut poll = tokio::time::interval(CONFIG_POLL);
     loop {
         tokio::select! {
@@ -129,15 +113,18 @@ pub async fn run(
                 });
                 tls.retain(|(t, _)| same_base && config.targets.contains(t));
                 obfs.retain(|(t, _)| same_base && config.obfs.contains(t));
+                quic.retain(|(t, _)| same_base && config.quic.contains(t));
                 let wireguard = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), config.wireguard_port);
                 let start = |target: Target| {
                     PortTask(tokio::spawn(target.run(wireguard, config.interface, ports.clone())))
                 };
                 start_missing(&mut tls, &config.targets, |t| start(Target::Tls(t, mesh.clone())));
                 start_missing(&mut obfs, &config.obfs, |t| start(Target::Obfs(t)));
+                start_missing(&mut quic, &config.quic, |t| start(Target::Quic(t, mesh.clone())));
                 tracing::info!(
                     targets = config.targets.len(),
                     obfuscated = config.obfs.len(),
+                    quic = config.quic.len(),
                     "transport config applied"
                 );
                 current = Some(config);
@@ -180,11 +167,12 @@ async fn loopback_port(ports: &LoopbackPorts, listen: SocketAddr) -> std::io::Re
     }
 }
 
-/// A configured port lives until its target is removed. Only TLS needs to ask
-/// the mesh for a fresh authentication probe when it reconnects.
+/// A configured port lives until its target is removed. TLS and QUIC ask
+/// the mesh for a fresh authentication probe when they reconnect.
 pub(crate) enum Target {
     Tls(TlsTarget, Arc<dyn HelperSource + Sync>),
     Obfs(ObfsTarget),
+    Quic(QuicTarget, Arc<dyn HelperSource + Sync>),
 }
 
 impl Target {
@@ -197,6 +185,7 @@ impl Target {
         let (listen, stopped) = match &self {
             Self::Tls(t, _) => (t.listen, "TLS transport for this relay stopped"),
             Self::Obfs(t) => (t.listen, "obfuscated transport for this port stopped"),
+            Self::Quic(t, _) => (t.listen, "QUIC transport for this relay stopped"),
         };
         let mut delay = REOPEN_DELAY;
         loop {
@@ -208,6 +197,9 @@ impl Target {
                     }
                     Self::Obfs(t) => {
                         crate::obfuscated::forward(t, wireguard, interface, socket).await
+                    }
+                    Self::Quic(t, mesh) => {
+                        crate::quic::forward(t, wireguard, interface, socket, mesh.as_ref()).await
                     }
                 },
                 Err(error) => Err(error),
@@ -242,42 +234,6 @@ struct Link {
     tx: queue::Sender<Out>,
     /// A relay probe has already been sent on this connection.
     authenticated: bool,
-}
-
-/// The attempts to connect to one relay that failed since it was last connected. The mesh's probes
-/// of the relay pace the attempts, every second while it looks for a path (design/mesh.md section
-/// 7), so a relay that keeps failing for one reason is logged at warn when that reason appears and
-/// again every [`REPEAT_WARNING`], and each attempt at debug.
-#[derive(Debug, Default)]
-struct Failures {
-    /// The reason last logged at warn, and when.
-    warned: Option<(String, Instant)>,
-    /// Failed attempts since that warning.
-    since_warning: u32,
-    /// Failed attempts since the last connection.
-    total: u32,
-}
-
-impl Failures {
-    /// Records an attempt that failed for `reason`; when it is to be logged at warn, returns the
-    /// attempts that failed since the warning before it, this one included.
-    fn failed(&mut self, reason: &str, now: Instant) -> Option<u32> {
-        self.total = self.total.saturating_add(1);
-        self.since_warning = self.since_warning.saturating_add(1);
-        let due = self.warned.as_ref().is_none_or(|(last, at)| {
-            last != reason || now.saturating_duration_since(*at) >= REPEAT_WARNING
-        });
-        if !due {
-            return None;
-        }
-        self.warned = Some((reason.to_owned(), now));
-        Some(std::mem::take(&mut self.since_warning))
-    }
-
-    /// A connection was made: returns how many attempts failed before it, and starts over.
-    fn connected(&mut self) -> u32 {
-        std::mem::take(self).total
-    }
 }
 
 async fn forward_tls(
@@ -410,35 +366,6 @@ async fn forward_tls(
                 }
             }
         }
-    }
-}
-
-/// The packets waiting for a connection, in arrival order.
-#[derive(Default)]
-struct Held(VecDeque<(Instant, Vec<u8>)>);
-
-impl Held {
-    fn push(&mut self, data: Vec<u8>, now: Instant) {
-        self.expire(now);
-        if self.0.len() >= MAX_HELD {
-            self.0.pop_front();
-        }
-        self.0.push_back((now, data));
-    }
-
-    /// The oldest relay probe still worth sending.
-    fn take_probe(&mut self, now: Instant) -> Option<Vec<u8>> {
-        self.expire(now);
-        let probe = self
-            .0
-            .iter()
-            .position(|(_, d)| d.first() == Some(&RELAY_PROBE))?;
-        self.0.remove(probe).map(|(_, data)| data)
-    }
-
-    fn expire(&mut self, now: Instant) {
-        self.0
-            .retain(|(at, _)| now.saturating_duration_since(*at) < HELD_FOR);
     }
 }
 
@@ -786,6 +713,7 @@ mod tests {
             }],
             interface: None,
             obfs: vec![],
+            quic: vec![],
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let forwarding = tokio::spawn(run(
@@ -851,6 +779,7 @@ mod tests {
             }],
             interface: None,
             obfs: vec![],
+            quic: vec![],
         };
         let mesh = Arc::new(Mesh(config.into()));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -905,6 +834,7 @@ mod tests {
             targets: vec![],
             interface: None,
             obfs,
+            quic: vec![],
         };
         let mesh = Arc::new(Mesh(config(vec![first.clone()]).into()));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -941,6 +871,7 @@ mod tests {
             }],
             interface: None,
             obfs: vec![],
+            quic: vec![],
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let forwarding = tokio::spawn(run(

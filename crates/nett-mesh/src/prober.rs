@@ -160,6 +160,7 @@ enum CandidateMeta {
 pub enum Via {
     Udp,
     Obfs,
+    Quic,
     Tls,
 }
 
@@ -389,6 +390,8 @@ fn relay_probe(via: Via, to: SocketAddr, data: Vec<u8>) -> Outgoing {
 pub struct Loopbacks<'a> {
     /// Each TLS relay's ([`crate::config::DesiredMesh::tls_endpoints`]).
     pub tls: &'a BTreeMap<NodeId, SocketAddr>,
+    /// Each QUIC relay's ([`crate::config::DesiredMesh::quic_endpoints`]).
+    pub quic: &'a BTreeMap<NodeId, SocketAddr>,
     /// Each obfuscated relay's ([`crate::config::DesiredMesh::obfs_endpoints`]).
     pub obfs: &'a BTreeMap<NodeId, SocketAddr>,
     /// Each peer's obfuscated port's on kernel WireGuard
@@ -405,6 +408,7 @@ impl Loopbacks<'static> {
     /// No transport's loopback ports, and peers' obfuscated ports reached on the WireGuard socket.
     pub const NONE: Self = Self {
         tls: &NO_LOOPBACK,
+        quic: &NO_LOOPBACK,
         obfs: &NO_LOOPBACK,
         peer_obfs: None,
     };
@@ -445,6 +449,12 @@ fn routes(
                 token,
                 Via::Obfs,
             )),
+            Candidate::RelayQuic { relay, token, .. } => Some(relay_route(
+                relay,
+                *loopbacks.quic.get(relay)?,
+                token,
+                Via::Quic,
+            )),
             Candidate::RelayTls { relay, token, .. } => Some(relay_route(
                 relay,
                 *loopbacks.tls.get(relay)?,
@@ -468,6 +478,7 @@ fn relay_route(
     let kind = match via {
         Via::Udp => PathKind::Relay,
         Via::Obfs => PathKind::RelayObfs,
+        Via::Quic => PathKind::RelayQuic,
         Via::Tls => PathKind::RelayTls,
     };
     (
@@ -724,12 +735,12 @@ impl Prober {
                 else {
                     continue;
                 };
-                // Over UDP the relay is measured for the peer; over TLS a follower keeps its standby
-                // connection; obfuscated UDP has no connection to keep
+                // Over UDP the relay is measured for the peer; over TLS and QUIC a follower keeps
+                // its standby connection; obfuscated UDP has no connection to keep
                 match via {
                     Via::Udp => {}
-                    Via::Tls if follows_together => {}
-                    Via::Tls | Via::Obfs => continue,
+                    Via::Tls | Via::Quic if follows_together => {}
+                    Via::Tls | Via::Quic | Via::Obfs => continue,
                 }
                 self.monitored
                     .entry((*relay, *via))
@@ -985,7 +996,7 @@ impl Prober {
         now: Instant,
         now_ms: u64,
     ) -> Option<Outgoing> {
-        let (owner, relay, key) = self.peers.iter().find_map(|(id, p)| {
+        let (owner, relay, key, via) = self.peers.iter().find_map(|(id, p)| {
             p.meta
                 .iter()
                 .zip(&p.routes)
@@ -994,28 +1005,21 @@ impl Prober {
                         CandidateMeta::Relay {
                             relay,
                             key,
-                            via: Via::Tls,
+                            via: via @ (Via::Tls | Via::Quic),
                         },
                         Route::Relay { endpoint, .. },
-                    ) if *endpoint == listen => Some((id.clone(), *relay, key.clone())),
+                    ) if *endpoint == listen => Some((id.clone(), *relay, key.clone(), *via)),
                     _ => None,
                 })
         })?;
-        let wire = self.remember(
-            &owner,
-            Pending::Monitor {
-                relay,
-                via: Via::Tls,
-            },
-            now,
-        )?;
+        let wire = self.remember(&owner, Pending::Monitor { relay, via }, now)?;
         let probe = OuterProbe {
             kind: RELAY_PROBE,
             key_id: self.own_key_id,
             seq: wire,
             sent_ms: now_ms,
         };
-        Some(relay_probe(Via::Tls, listen, probe.encode(&key).to_vec()))
+        Some(relay_probe(via, listen, probe.encode(&key).to_vec()))
     }
 
     pub fn own_nat(&self, now: Instant) -> crate::punch::OwnInfo {

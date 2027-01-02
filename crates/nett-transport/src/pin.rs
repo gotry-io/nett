@@ -9,21 +9,32 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::TlsConnector;
 
+/// TLS 1.3 client configuration trusting only a certificate with the configured SHA-256
+/// fingerprint.
+pub fn client_config(
+    provider: Arc<CryptoProvider>,
+    fingerprint: CertFingerprint,
+) -> Result<rustls::ClientConfig, rustls::Error> {
+    let verifier = Arc::new(PinnedCertificate {
+        fingerprint,
+        algorithms: provider.signature_verification_algorithms,
+    });
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
+}
+
 /// Trust only a certificate with the configured SHA-256 fingerprint.
 pub fn connector(
     provider: Arc<CryptoProvider>,
     fingerprint: CertFingerprint,
 ) -> Result<TlsConnector, rustls::Error> {
-    let verifier = Arc::new(PinnedCertificate {
+    Ok(TlsConnector::from(Arc::new(client_config(
+        provider,
         fingerprint,
-        algorithms: provider.signature_verification_algorithms,
-    });
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
+    )?)))
 }
 
 /// Verifies the server certificate by fingerprint; the handshake signature is still verified with

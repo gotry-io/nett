@@ -492,6 +492,7 @@ async fn device_credentials_are_verified_and_revocations_kept() {
                 fingerprint: None,
                 proxy: None,
                 obfs_port: None,
+                quic_port: None,
             }),
             nett_site::state::RelayKey([7; 32]),
             nett_mesh::config::ObfsPadding { min: 8, max: 64 },
