@@ -1,6 +1,6 @@
 # 0011. nett-relay: independent low-privilege relay and transport entry point
 
-- Status: accepted (the relay runs in the nett daemon and nett-relay is its public TCP entry, see 0032)
+- Status: accepted (the relay runs in the nett daemon and nett-relay is its public TLS and QUIC entry, see 0032 and 0042)
 - Date: 2026-10-12
 
 ## Context
@@ -9,7 +9,7 @@ The self-built mesh (ADR 0007) needs relay forwarding, transport entry points su
 
 ## Decision
 
-A relay on `public` nodes, in two parts (ADR 0032): the nett daemon forwards packets and answers probes over UDP, and an independent process, **nett-relay**, runs with low privileges as its public TCP entry:
+A relay on `public` nodes, in two parts (ADR 0032): the nett daemon forwards packets and answers probes over UDP, and an independent process, **nett-relay**, runs with low privileges as its public TLS and QUIC entry:
 
 | Function | Description |
 |---|---|

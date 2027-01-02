@@ -16,8 +16,8 @@ What comparable products do:
 ## Decision
 
 - **The relay runs in the nett daemon**: forwarding between members on the links its assignment lists, the relay port and the relay's obfuscated port, by the rules of mesh.md section 5, with the assignment taken from the mesh in the same process. It forwards only between admitted members (hard rule 4) and takes no management action;
-- **Public TCP stays outside**: nett-relay keeps its name and becomes the relay's public TCP entry. It terminates TLS (mesh.md section 5.3) and hands each connection's messages to the relay in the nett daemon over the loopback address. It runs with low privileges, holds no mesh private key and has no management privileges; it runs only on a machine whose relay serves TLS;
-- **Hard rules 1 and 2** read: the relay in the nett daemon forwards only between admitted members on the links its assignment lists; the nett daemon listens publicly only on UDP (its WireGuard port and, where the machine offers them, its obfuscated port and its relay's ports), answering only authenticated packets; all public TCP listening is done by separate low-privilege processes (nett-relay, Edge).
+- **Public TCP stays outside**: nett-relay keeps its name and becomes the relay's public TLS and QUIC entry. It terminates both (mesh.md sections 5.3 and 5.3.1, ADR 0042) and hands each connection's messages to the relay in the nett daemon over the loopback address. It runs with low privileges, holds no mesh private key and has no management privileges; it runs only on a machine whose relay serves TLS or QUIC;
+- **Hard rules 1 and 2** read: the relay in the nett daemon forwards only between admitted members on the links its assignment lists; the nett daemon listens publicly only on UDP (its WireGuard port and, where the machine offers them, its obfuscated port and its relay's ports), answering only authenticated packets; all public TCP listening, and listening on the relay's QUIC port, is done by separate low-privilege processes (nett-relay, Edge).
 
 ## Rationale
 
@@ -32,7 +32,7 @@ What comparable products do:
 
 ## Consequences
 
-- A machine that relays over UDP only runs one process and one service; a machine whose relay serves TLS runs nett-relay beside the daemon;
+- A machine that relays over UDP only runs one process and one service; a machine whose relay serves TLS or QUIC runs nett-relay beside the daemon;
 - The daemon's memory includes the relay's tables, within its budget (hard rule 14); the relay's bindings are kept across a restart of the daemon as they were across one of nett-relay;
 - On upgrade, a machine whose relay serves no TLS loses its `nett-relay.service` (release.md section 8);
 - ADR 0011's forwarding model, assignment and binding rules stay; its process split gives way to this one.

@@ -15,7 +15,7 @@ This document is the overall design of nett: what runs on each machine, how the 
 │   nett-relay by host                                             │
 │ nett-hub: public API · authentication · desired state · audit    │
 │           SQLite · node gateway                                  │
-│ nett-relay: the relay's public TCP entry (low privilege)         │
+│ nett-relay: the relay's TLS and QUIC entry (low privilege)       │
 │ nett daemon: the mesh, nett-node                                 │
 └───────────────┬──────────────────────────────────────────────────┘
                 │ Control: WebSocket over TLS + Protobuf (node connects out)
@@ -46,7 +46,7 @@ The ingress plane depends on the mesh data plane. The control plane can use the 
 | **nett daemon** | The one nett service on every machine (`nett daemon`, ADR 0013): runs the mesh, the relay on a machine that relays (ADR 0032) and, once the machine has a Hub, nett-node, below | Running a shell; accessing Docker; running AI logic | Root; on Linux with only `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, on a file system that is read-only except its directory, the program and nett's units (section 13.2); TUN permission on userspace platforms | Only UDP: the WireGuard port, and where the machine offers them its obfuscated port and its relay's ports |
 | **nett-node** (in the nett daemon) | Control agent, on a thread of its own: enrolls, connects to the Hub; hands signed material to the mesh in the same process and starts and stops nett-relay; reports inventory and link status; upgrades (section 3) | Listening on any port; executing arbitrary commands; deciding privileges on its own | The daemon's | No |
 | **The mesh** (in the nett daemon) | WireGuard configuration, path layer (measurement, path selection, switchover), DNS, access rules and address translation, admission material verification, the TLS transport (ciphertext only); keeps working while nett-node is stopped (ADR 0013) | Connecting to the Hub; executing external commands | The daemon's: `CAP_NET_ADMIN` and `CAP_NET_RAW` for WireGuard, nftables and probing on the WireGuard port (ADR 0021), `CAP_NET_BIND_SERVICE` for DNS on the mesh address | Only the WireGuard port: answers only authenticated probes and, like the kernel implementation, does not respond to unauthenticated packets |
-| **nett-relay** | The relay's public TCP entry: terminates the TLS transport and hands its messages to the relay in the nett daemon over the loopback address (ADR 0032) | Decrypting mesh traffic; holding a mesh private key; any management function | Low | Yes (TCP) |
+| **nett-relay** | The relay's public TLS and QUIC entry: terminates both transports and hands their messages to the relay in the nett daemon over the loopback address (ADR 0032) | Decrypting mesh traffic; holding a mesh private key; any management function | Low | Yes (TCP; UDP for QUIC) |
 | **Edge** | A reverse proxy the user runs on the ingress node (any implementation): terminates TLS and forwards requests to services through the mesh by domain name; nett does not generate or manage its configuration (section 8) | Any management function | Low | Yes |
 | **Signing tool** (`nett site`) | Maintains the site on the user's own computer; computes, displays and signs changes that raise privileges (design/site.md) | Running as a daemon; connecting to nodes directly | Holds this computer's signing key or the recovery key | No |
 
@@ -184,7 +184,7 @@ Path selection:
 
 - **Every `public` Linux machine can relay** (`dial-only` nodes and phones cannot relay for other nodes). The user chooses which ones do (`nett site relay`), and measurement picks among them for each pair; relay choice from a line quality matrix and traffic limits per relay come in M2 (design/mesh.md section 18).
 - **A relay only forwards encrypted packets and cannot see the content**, so end-to-end encryption is unaffected.
-- Relaying runs in the nett daemon of a `public` machine that relays (ADR 0032), with bounded tables, and consumes resources only while forwarding traffic; the separate low-privilege process nett-relay terminates its public TCP.
+- Relaying runs in the nett daemon of a `public` machine that relays (ADR 0032), with bounded tables, and consumes resources only while forwarding traffic; the separate low-privilege process nett-relay terminates its TLS and QUIC.
 - Each relay uses a single UDP port. On an entry node, such as the Hub host, its TLS entry shares 443 with the websites: the reverse proxy hands the relay's domain off to nett-relay by host, and members verify the proxy's certificate against that domain (section 4, ADR 0011).
 
 ### 6.5 Network reachability
